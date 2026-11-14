@@ -29,9 +29,8 @@
 //     keep most assertions green while testing nothing at all — which is exactly
 //     why `deploy.sh` appends its PATH instead of prepending it.
 //
-// Measured (2026-11-13, this box, `--no-file-parallelism`, committed run): 273 s for
-// the whole file — 43 scenarios at 0.47–4.1 s each, and the 42-mutant battery in
-// 191 s. Run it with:
+// Measured (2026-11-14 22:28–22:35 IST, this box, `--no-file-parallelism`, committed run): 441 s for
+// the whole file — 50 scenarios at 0.42–12.9 s each, and the 53-mutant battery in 309 s. Run it with:
 //   pnpm vitest run scripts/deployScript.test.mjs --no-file-parallelism
 // On Windows that command dies inside pnpm's own dependency check (EPERM while
 // renaming esbuild) without running a single test, so measure with the binary:
@@ -778,11 +777,30 @@ const SCENARIOS = [
     // The containment case: a copy-on-write checkout, a NAS whose git returned the
     // same tree, a developer box. The fingerprint must compare, find no change,
     // and say nothing — an unconditional re-exec would be an infinite loop, and
-    // "nothing moved, so nothing changed" is what 39 of these 42 scenarios run as.
+    // "nothing moved, so nothing changed" is what 46 of these 50 scenarios run as.
     expect: { rc: 0,
       out: ["DEPLOYMENT COMPLETE"],
       notOut: ["The fast-forward rewrote deploy.sh", "run 2 of 2", "changed AGAIN"],
       callCounts: { "git merge --ff-only": 1 } },
+  }],
+
+  ["R4-a-rehearsal-that-moves-the-script-still-rehearses", {
+    selfCopy: true, args: ["--check"],
+    // R1's flag surviving is the whole claim, and R1 cannot make it: `--check` is
+    // a no-op when the handover is never reached. On the clinic's box at 21:33 IST
+    // 2026-11-14 a rehearsal fast-forwarded a batch that changed deploy.sh, and
+    // the fresh bash started with NO arguments (the parse loop had already shifted
+    // them away, and `main "$@"` was therefore called with none) — so the
+    // "REHEARSAL (no deploy)" run pinned a rollback tag, built api/web/schema-verify
+    // and recreated the containers. A rehearsal must rehearse whatever the
+    // checkout did to the script.
+    expect: { rc: 0,
+      out: ["REHEARSAL (no deploy)", "run 2 of 2", "REHEARSAL COMPLETE",
+            "still running the images from"],
+      notOut: ["DEPLOYMENT COMPLETE", "Pinning rollback tags", "Stamping the build identity"],
+      // Read as the SECOND run's behaviour: no tag, no build, no recreate.
+      notCalls: [PIN, BUILD, UP],
+      callCounts: { "git merge --ff-only": 2 } },
   }],
 
   ["V1-downtime-stops-where-the-clinic-comes-back", {
@@ -1040,6 +1058,17 @@ const MUTANTS = [
     to: "self_fingerprint() { printf 'constant'; }", count: 1,
     killedBy: ["R1-moved-script-hands-the-run-to-the-new-text"] },
 
+  // The handover's ARGUMENTS. `$@` is empty inside main() because the parse loop
+  // shifted the real argv away before `main "$@"` was called, so the literal
+  // `exec bash "$SELF_SRC" "$@"` is the shape that deployed the clinic on
+  // 2026-11-14 while its operator was rehearsing. R4 is the only scenario that
+  // both holds a flag and reaches the handover — which is why this mutant was
+  // decorative until now.
+  { id: "RW5", note: "the handover loses its arguments, so a --check rehearsal deploys",
+    from: '      exec bash "$SELF_SRC" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}',
+    to: '      exec bash "$SELF_SRC" "$@"', count: 1,
+    killedBy: ["R4-a-rehearsal-that-moves-the-script-still-rehearses"] },
+
   // The deploy lock's own bookkeeping. A leaked /tmp/care-deploy.lock is not
   // untidiness — `recover-after-daemon-restart.sh` refuses to act while it exists,
   // so a leak disarms the clinic's recovery until a human notices. These four are
@@ -1176,6 +1205,6 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     // nothing was proven about it.
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
-    expect(MUTANTS.length).toBe(52);
+    expect(MUTANTS.length).toBe(53);
   }, BATTERY_TIMEOUT_MS);
 });
