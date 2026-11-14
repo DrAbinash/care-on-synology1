@@ -145,6 +145,10 @@ die() {
 }
 
 # ── Arguments ────────────────────────────────────────────────────────────────
+# Keep the raw argv: the loop below shifts every flag away, so `"$@"` is empty for
+# the rest of the script — and step 3 hands the run to a fresh bash when the
+# fast-forward replaced this file, which would then start with no arguments at all.
+ORIG_ARGS=("$@")
 REHEARSE=0
 TARGET_REF="origin/main"
 TARGET_GIVEN=0
@@ -482,7 +486,14 @@ main() {
       # papers over by trusting a pid.
       rm -f /tmp/care-deploy.lock/pid
       rmdir /tmp/care-deploy.lock 2>/dev/null || true
-      exec bash "$SELF_SRC" "$@"
+      # ORIG_ARGS, not "$@": the parse loop shifted the real argv away before main()
+      # was even called, so `"$@"` here is empty and the handover would start a
+      # run with no arguments at all. Measured on the clinic's box 2026-11-14
+      # 21:33 IST: `deploy.sh --check` re-exec'd as a real deploy, built every
+      # image, pinned a rollback tag and cut the clinic over — a rehearsal that
+      # deployed. The same loss would swap a named commit target for origin/main;
+      # only --approve-destructive fails safe, by asking the operator twice.
+      exec bash "$SELF_SRC" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
     fi
   fi
 
