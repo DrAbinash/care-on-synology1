@@ -99,12 +99,22 @@ const KNOWN_PERSONAL_ENDPOINTS: KnownPersonalEndpoint[] = [
   { file: "day-close.ts", localPath: "/my-drawer-status", fullPath: "/api/day-close/my-drawer-status" },
   { file: "day-close.ts", localPath: "/my-list", fullPath: "/api/day-close/my-list" },
   { file: "day-close.ts", localPath: "/my-post-closure-activity", fullPath: "/api/day-close/my-post-closure-activity" },
+  // How many times this cashier pressed Close in the filtered range — the rows
+  // behind the "drawer closes" strip on My Daily Summary. Covered in sw.js by
+  // the /api/day-close/my- prefix above; registered so the family stays listed
+  // even though the handler scopes via session.subjectName, which the marker
+  // scan below does not look for.
+  { file: "day-close.ts", localPath: "/my-drawer-closes", fullPath: "/api/day-close/my-drawer-closes" },
   // Registered by hand: the marker scan below cannot see it. The handler scopes
   // by req.params.userName and its access check lives in requireOwnerOrAdmin, so
   // no PERSONAL_IDENTITY_MARKERS token appears inside the handler body — yet the
   // response is another person's live cash totals, exactly like the two admin
   // drawer endpoints already listed.
   { file: "day-close.ts", localPath: "/staff-preview/:userName", fullPath: "/api/day-close/staff-preview/" },
+  // Also by hand for the same reason: another staff member's close-by-close
+  // cash history, scoped by req.params.userName and gated in
+  // requireOwnerOrAdmin, so the marker scan is blind to it.
+  { file: "day-close.ts", localPath: "/staff-drawer-closes/:userName", fullPath: "/api/day-close/staff-drawer-closes/" },
   // Also by hand: the handler reads no caller identity at all (it returns EVERY
   // staff member's drawer to any owner/admin), so the marker scan has nothing to
   // see. It is registered because of who must NOT be able to read it from cache
