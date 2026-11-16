@@ -129,12 +129,14 @@ describe("defaultModeState — live Queue | Viewer | Report targets", () => {
     expect(s.rightCollapsed).toBe(true);
   });
 
-  it("Split defaults are reporting-biased (~1/3 viewer, ~2/3 report) with queue collapsed", () => {
+  it("Split defaults are the calm 55/45 band of the queue-free strip, queue collapsed", () => {
     const s = defaultModeState("split");
     expect(s.leftCollapsed).toBe(true);
-    expect(s.viewerPct).toBeGreaterThanOrEqual(30);
-    expect(s.viewerPct).toBeLessThanOrEqual(36);
-    expect(s.reportPct).toBeGreaterThanOrEqual(60);
+    expect(s.viewerPct).toBeGreaterThanOrEqual(50);
+    expect(s.viewerPct).toBeLessThanOrEqual(56);
+    expect(s.reportPct).toBeGreaterThanOrEqual(41);
+    expect(s.reportPct).toBeLessThanOrEqual(47);
+    expect(s.viewerPct!).toBeGreaterThan(s.reportPct!);
   });
 
   it("Viewer Focus gives the OHIF column more width than Split", () => {
