@@ -438,7 +438,7 @@ export function WorkspaceFooter({ vm }: { vm: RadiologyWorkspaceVm }) {
             className="rounded bg-emerald-100/70 border border-emerald-200 px-1.5 py-0.5 text-emerald-800 hover:bg-emerald-200/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500"
             title="Ctrl+Shift+Enter"
           >
-            <kbd className="font-mono">⌃⇧↵</kbd> save &amp; next
+            <kbd className="font-mono">⌃⇧↵</kbd> save & next
           </button>
           <button
             type="button"

@@ -6,6 +6,12 @@
 import type { RadiologyWorkspaceVm } from "./types";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/fetchApi";
 import VoiceCommandBar from "@/components/radiology/VoiceCommandBar";
 import SmartDictationPanel from "@/components/radiology/SmartDictationPanel";
@@ -45,7 +51,7 @@ import {
   PanelRightClose, PanelRightOpen,
   CheckCircle2, Save, Printer, RefreshCw,
   Maximize2, Columns2, Monitor, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
-  Trash2, MonitorPlay, Plus, Undo2, Link2,
+  Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal,
 } from "lucide-react";
 
 
@@ -461,55 +467,82 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
   return (
     <>
       {/* ─── Top chrome ─── */}
-      <header className="flex items-center gap-4 border-b border-emerald-200/60 px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
-        <div className="flex items-center gap-2">
+      {/* ─── Top chrome — CALM LAYOUT 2026-11-16 ───
+          Three clusters left to right: identity/status (what am I reporting
+          on, is it saved), clinical actions (navigate, dictate, save), and
+          layout controls (modes, panels). Document-delivery and workstation
+          actions (Print, Share, Hope, Teaching, Park, Voice, palette, Link
+          Study, Verify) moved into the overflow menu — they stay reachable
+          and keyboard-navigable without owning bar width on a laptop. */}
+      <header className="flex items-center gap-2 xl:gap-3 border-b border-emerald-200/60 px-3 xl:px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
+        <div className="flex items-center gap-2 shrink-0">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-emerald-400 via-emerald-500 to-emerald-700 shadow-md shadow-emerald-500/30 ring-1 ring-emerald-300/50">
             <Brain className="h-4 w-4 text-white" />
           </div>
-          <div>
+          <div className="hidden 2xl:block">
             <div className="text-xs font-bold leading-none bg-gradient-to-r from-emerald-700 to-emerald-600 bg-clip-text text-transparent">Z.ai RadReporting</div>
             <div className="text-[9px] text-emerald-600/70 leading-none mt-0.5 font-medium">World's best reporting workspace</div>
           </div>
         </div>
-        <div className="h-5 w-px bg-border mx-1" />
-        {/* Layout modes — Report / Split / Viewer (legacy) */}
-        <div className="flex items-center rounded-md border border-emerald-200 overflow-hidden text-[10px] shadow-sm" data-testid="layout-mode-selector">
-          {([
-            { mode: "reportFocus" as const, label: "Report", icon: <Maximize2 className="h-3 w-3" />, title: "Report Focus — hide viewer" },
-            { mode: "split" as const, label: "OHIF", icon: <Columns2 className="h-3 w-3" />, title: "OHIF / WADO images + editor" },
-            { mode: "viewerFocus" as const, label: "Viewer+", icon: <Monitor className="h-3 w-3" />, title: "Larger embedded WADO / OHIF viewer" },
-            { mode: "dualScreen" as const, label: "Dual", icon: <AppWindow className="h-3 w-3" />, title: "Dual Screen — Open Study popup + full editor" },
-          ]).map((m) => (
-            <button
-              key={m.mode}
-              type="button"
-              title={m.title}
-              onClick={() => setLayoutMode(m.mode, { reenableAutoFocus: true })}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 border-r last:border-r-0 border-emerald-200/60 transition-colors ${layoutMode === m.mode ? "bg-gradient-to-b from-emerald-500 to-emerald-600 text-white shadow-sm" : "hover:bg-emerald-50 text-foreground"}`}
-              aria-pressed={layoutMode === m.mode}
-            >
-              {m.icon}{m.label}
-            </button>
-          ))}
-        </div>
-        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={goPrevStudy} title="Previous (history)">
-          <ChevronLeft className="h-3.5 w-3.5 mr-0.5" /> Prev
-        </Button>
-        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={goNextStudy} title="Next study">
-          Next <ChevronRight className="h-3.5 w-3.5 ml-0.5" />
-        </Button>
-        {isDirty && (
-          <Badge variant="outline" className="text-[9px] bg-amber-50 text-amber-800 border-amber-200" data-testid="dirty-badge">
-            Unsaved
-          </Badge>
+        <div className="h-5 w-px bg-border mx-0.5 shrink-0" />
+        {study && (
+          <div className="flex items-center gap-2 min-w-0 flex-1" data-testid="study-identity-cluster">
+            <span className="rounded px-1.5 py-0.5 text-[10px] font-bold text-white shrink-0"
+              style={{ background: study.modality === "MR" ? "oklch(0.55 0.18 280)" : study.modality === "CT" ? "oklch(0.55 0.18 220)" : study.modality === "US" ? "oklch(0.6 0.15 180)" : "oklch(0.6 0.12 60)" }}>
+              {study.modality}
+            </span>
+            <span className="text-xs font-semibold truncate">{studyNameForExport}</span>
+            {studySetup.activeProtocol && (
+              <Badge variant="outline" className="text-[9px] shrink-0 hidden xl:inline-flex" title="Auto-selected protocol from DICOM">
+                {studySetup.activeProtocol.name}
+              </Badge>
+            )}
+            {studySetup.studyRegions.length > 0 && (
+              <span className="text-[9px] text-muted-foreground shrink-0 hidden xl:inline" title="Selected study regions">
+                · {studySetup.studyRegions.join(" + ")}
+              </span>
+            )}
+            <span className="text-[10px] text-muted-foreground truncate">
+              · {canonicalDemography.patientName || study.patient?.name || "Unknown"}
+              {canonicalDemography.age
+                ? ` (${canonicalDemography.age}${canonicalDemography.sex ? `/${canonicalDemography.sex}` : ""})`
+                : canonicalDemography.sex
+                  ? ` (${canonicalDemography.sex})`
+                  : ""}
+            </span>
+            {isDirty && (
+              <Badge variant="outline" className="text-[9px] bg-amber-50 text-amber-800 border-amber-200 shrink-0" data-testid="dirty-badge">
+                Unsaved
+              </Badge>
+            )}
+            {lastSavedAt && !isDirty && (
+              <span className="text-[9px] text-muted-foreground shrink-0" title={lastSavedAt.toLocaleString()}>
+                Saved {lastSavedAt.toLocaleTimeString()}
+              </span>
+            )}
+            {findingsPct > 0 && (
+              <span className={`text-[9px] font-mono px-1 rounded shrink-0 ${findingsPct >= 80 ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+                title="Findings completion (preload fires at 80%)">{findingsPct}%</span>
+            )}
+            {/* Report flow progress dots — Technique → Findings → Impression → Recommendation */}
+            {(techniqueText.trim() || findingsText.trim() || impressionText.trim() || recommendationText.trim()) && (
+              <div className="flex items-center gap-0.5 shrink-0" title="Report section progress">
+                {([['T', techniqueText], ['F', findingsText], ['I', impressionText], ['R', recommendationText]] as const).map(([l, v], i) => (
+                  <span key={l} className={`w-1.5 h-1.5 rounded-full ${v.trim() ? "bg-emerald-500" : "bg-muted-foreground/25"}`} title={`${l === 'T' ? 'Technique' : l === 'F' ? 'Findings' : l === 'I' ? 'Impression' : 'Recommendation'}${v.trim() ? ' ✓' : ' —'}`} />
+                ))}
+              </div>
+            )}
+          </div>
         )}
-        {lastSavedAt && !isDirty && (
-          <span className="text-[9px] text-muted-foreground" title={lastSavedAt.toLocaleString()}>
-            Saved {lastSavedAt.toLocaleTimeString()}
-          </span>
-        )}
-        <div className="h-5 w-px bg-border mx-2" />
-        {/* Searchable patient jump (ported from legacy chrome) */}
+        <div className="h-5 w-px bg-border mx-0.5 shrink-0" />
+        {/* Clinical actions — navigation, dictation, voice, save */}
+        <div className="flex items-center gap-1.5 shrink-0" data-testid="clinical-actions-cluster">
+          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={goPrevStudy} title="Previous (history)">
+            <ChevronLeft className="h-3.5 w-3.5 mr-0.5" /> Prev
+          </Button>
+          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={goNextStudy} title="Next study">
+            Next <ChevronRight className="h-3.5 w-3.5 ml-0.5" />
+          </Button>
         <div className="flex items-center gap-1.5 shrink-0 mx-1" data-testid="compact-patient-picker">
           <Input
             value={patientJumpFilter}
@@ -550,83 +583,6 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
             ))}
           </select>
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-7 w-7 p-0"
-          title={leftCollapsed ? "Expand Reading Queue (Q)" : "Collapse Reading Queue (Q)"}
-          data-testid="toggle-left-panel"
-          onClick={() => (leftCollapsed ? leftPanelRef.current?.expand() : leftPanelRef.current?.collapse())}
-        >
-          {leftCollapsed ? <PanelLeftOpen className="h-3.5 w-3.5" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
-        </Button>
-        <Button
-          size="sm"
-          variant={rightCollapsed ? "outline" : "secondary"}
-          className="h-7 px-2 text-xs"
-          title={rightCollapsed ? "Open Reporting Tools" : "Close Reporting Tools"}
-          data-testid="toggle-right-panel"
-          onClick={() => {
-            if (rightCollapsed) openReportingTools(reportingToolsTab);
-            else rightPanelRef.current?.collapse();
-          }}
-        >
-          {rightCollapsed ? <PanelRightOpen className="mr-1 h-3.5 w-3.5" /> : <PanelRightClose className="mr-1 h-3.5 w-3.5" />}
-          Reporting Tools
-        </Button>
-        <div className="h-5 w-px bg-border mx-1" />
-        {study && (
-          <div className="flex items-center gap-2 min-w-0 flex-1 px-2">
-            <span className="rounded px-1.5 py-0.5 text-[10px] font-bold text-white"
-              style={{ background: study.modality === "MR" ? "oklch(0.55 0.18 280)" : study.modality === "CT" ? "oklch(0.55 0.18 220)" : study.modality === "US" ? "oklch(0.6 0.15 180)" : "oklch(0.6 0.12 60)" }}>
-              {study.modality}
-            </span>
-            <span className="text-xs font-semibold truncate">{studyNameForExport}</span>
-            {studySetup.activeProtocol && (
-              <Badge variant="outline" className="text-[9px] shrink-0" title="Auto-selected protocol from DICOM">
-                {studySetup.activeProtocol.name}
-              </Badge>
-            )}
-            {studySetup.studyRegions.length > 0 && (
-              <span className="text-[9px] text-muted-foreground shrink-0" title="Selected study regions">
-                · {studySetup.studyRegions.join(" + ")}
-              </span>
-            )}
-            <span className="text-[10px] text-muted-foreground truncate">
-              · {canonicalDemography.patientName || study.patient?.name || "Unknown"}
-              {canonicalDemography.age
-                ? ` (${canonicalDemography.age}${canonicalDemography.sex ? `/${canonicalDemography.sex}` : ""})`
-                : canonicalDemography.sex
-                  ? ` (${canonicalDemography.sex})`
-                  : ""}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant={linkedStudy ? "secondary" : "outline"}
-              className="h-6 px-2 text-[10px] shrink-0"
-              data-testid="link-study-button"
-              title={linkedStudy ? `Linked: ${linkedStudy.title}` : "Link a second study into this report"}
-              onClick={() => setLinkStudyOpen(true)}
-            >
-              <Link2 className="h-3 w-3 mr-1" />
-              {linkedStudy ? linkedStudy.title : "Link Study"}
-            </Button>
-            {findingsPct > 0 && (
-              <span className={`text-[9px] font-mono px-1 rounded ${findingsPct >= 80 ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
-                title="Findings completion (preload fires at 80%)">{findingsPct}%</span>
-            )}
-            {/* Report flow progress dots — Technique → Findings → Impression → Recommendation */}
-            {(techniqueText.trim() || findingsText.trim() || impressionText.trim() || recommendationText.trim()) && (
-              <div className="flex items-center gap-0.5 ml-1" title="Report section progress">
-                {([['T', techniqueText], ['F', findingsText], ['I', impressionText], ['R', recommendationText]] as const).map(([l, v], i) => (
-                  <span key={l} className={`w-1.5 h-1.5 rounded-full ${v.trim() ? "bg-emerald-500" : "bg-muted-foreground/25"}`} title={`${l === 'T' ? 'Technique' : l === 'F' ? 'Findings' : l === 'I' ? 'Impression' : 'Recommendation'}${v.trim() ? ' ✓' : ' —'}`} />
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-        <div className="flex items-center gap-2 shrink-0 ml-3">
           {/* Smart Dictation — six MRI examinations only (Task 15 Part E) */}
           {smartDictationEligible && (
             <Button
@@ -668,18 +624,6 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
               }}
             />
           )}
-          {/* The SLA clock is part of the optional critical-result COMMUNICATION
-              workflow. The store already refuses to start it when
-              ff_radiology_critical_result_comms is off; this second gate covers
-              a clock that was started while the flag was on and is still
-              running when an admin turns the flag off mid-session. */}
-          {criticalCommsEnabled() && criticalSlaStartedAt && <CriticalSlaTimer />}
-          <div className="flex items-center gap-1 text-[10px] text-emerald-700/80 px-2 py-1 rounded bg-emerald-50/70 border border-emerald-200/60">
-            <Activity className="h-3 w-3" />
-            <span className="font-mono">{Math.floor(sessionMin / 60)}h {sessionMin % 60}m</span>
-            <span className="text-emerald-400/60">·</span>
-            <span className="text-emerald-600 font-semibold">{completedCount} signed</span>
-          </div>
           {/* Existing VoiceCommandBar */}
           {voiceSession.enabled && (
             <VoiceCommandBar
@@ -701,148 +645,179 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void saveDraft()} disabled={!isOnline}>
             <Save className="h-3.5 w-3.5 mr-1" /> Save
           </Button>
-          {/* Paper. The same action as the one in Layout / Export, placed where it is
-              reachable the moment he decides he is done reading — which is usually
-              while the findings section is still the open one. */}
-          {canPrintLikeFinal({ onPrintLikeFinal: handlePrintLikeFinal, linkedReportId }) && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-7 px-2 text-xs"
-              onClick={() => void handlePrintLikeFinal()}
-              disabled={!isOnline || printingLikeFinal}
-              title="Print the report on the final layout — saves it first, no DRAFT watermark"
-              data-testid="btn-workspace-print"
-            >
-              {printingLikeFinal ? <RefreshCw className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Printer className="h-3.5 w-3.5 mr-1" />}
-              Print
-            </Button>
-          )}
-          {/* WhatsApp share */}
+        </div>
+        <div className="h-5 w-px bg-border mx-0.5 shrink-0" />
+        {/* Layout controls — modes and panel toggles */}
+        <div className="flex items-center gap-1.5 shrink-0" data-testid="layout-controls-cluster">
+          <div className="flex items-center rounded-md border border-emerald-200 overflow-hidden text-[10px] shadow-sm" data-testid="layout-mode-selector">
+            {([
+              { mode: "reportFocus" as const, label: "Report", icon: <Maximize2 className="h-3 w-3" />, title: "Report Focus — hide viewer" },
+              { mode: "split" as const, label: "OHIF", icon: <Columns2 className="h-3 w-3" />, title: "OHIF / WADO images + editor" },
+              { mode: "viewerFocus" as const, label: "Viewer+", icon: <Monitor className="h-3 w-3" />, title: "Larger embedded WADO / OHIF viewer" },
+              { mode: "dualScreen" as const, label: "Dual", icon: <AppWindow className="h-3 w-3" />, title: "Dual Screen — Open Study popup + full editor" },
+            ]).map((m) => (
+              <button
+                key={m.mode}
+                type="button"
+                title={m.title}
+                onClick={() => setLayoutMode(m.mode, { reenableAutoFocus: true })}
+                className={`inline-flex items-center gap-1 px-2 py-1.5 border-r last:border-r-0 border-emerald-200/60 transition-colors ${layoutMode === m.mode ? "bg-gradient-to-b from-emerald-500 to-emerald-600 text-white shadow-sm" : "hover:bg-emerald-50 text-foreground"}`}
+                aria-pressed={layoutMode === m.mode}
+              >
+                {m.icon}{m.label}
+              </button>
+            ))}
+          </div>
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 px-2 text-xs text-emerald-700"
-            onClick={handleShare}
-            title="Share report PDF via WhatsApp"
-            data-testid="btn-workspace-whatsapp-share"
+            className="h-7 w-7 p-0"
+            title={leftCollapsed ? "Expand Reading Queue (Q)" : "Collapse Reading Queue (Q)"}
+            data-testid="toggle-left-panel"
+            onClick={() => (leftCollapsed ? leftPanelRef.current?.expand() : leftPanelRef.current?.collapse())}
           >
-            <MessageCircle className="h-3.5 w-3.5 mr-1" /> Share
+            {leftCollapsed ? <PanelLeftOpen className="h-3.5 w-3.5" /> : <PanelLeftClose className="h-3.5 w-3.5" />}
           </Button>
           <Button
             size="sm"
-            variant="ghost"
+            variant={rightCollapsed ? "outline" : "secondary"}
             className="h-7 px-2 text-xs"
-            data-testid="send-report-to-hope"
-            title="Send signed report to Hope ERP"
-            disabled={!studyId || sendHopeBusy}
+            title={rightCollapsed ? "Open Reporting Tools" : "Close Reporting Tools"}
+            data-testid="toggle-right-panel"
             onClick={() => {
-              void (async () => {
-                setSendHopeBusy(true);
-                try {
-                  const reportId = linkedReportIdRef.current;
-                  const r = await api.post<{
-                    ok?: boolean;
-                    alreadySent?: boolean;
-                    error?: string;
-                    code?: string;
-                  }>("/api/internal/radiology/send-report-to-hope", {
-                    reportId: reportId ?? undefined,
-                    worklistId: studyId,
-                  });
-                  if (!r?.ok) {
+              if (rightCollapsed) openReportingTools(reportingToolsTab);
+              else rightPanelRef.current?.collapse();
+            }}
+          >
+            {rightCollapsed ? <PanelRightOpen className="mr-1 h-3.5 w-3.5" /> : <PanelRightClose className="mr-1 h-3.5 w-3.5" />}
+            Reporting Tools
+          </Button>
+        </div>
+        {/* Overflow — document delivery + workstation actions. Keyboard-navigable
+            (Radix menu); every item keeps the testid its top-bar button had. */}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="ghost" className="h-7 w-7 p-0" data-testid="topbar-more-actions" title="More report actions" aria-label="More report actions">
+              <MoreHorizontal className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuItem
+              data-testid="link-study-button"
+              title={linkedStudy ? `Linked: ${linkedStudy.title}` : "Link a second study into this report"}
+              onClick={() => setLinkStudyOpen(true)}
+            >
+              <Link2 className="h-3.5 w-3.5 mr-2" />
+              {linkedStudy ? linkedStudy.title : "Link Study"}
+            </DropdownMenuItem>
+            {/* Paper. The same action as the one in Layout / Export — one
+                implementation, one route (reportPrintRoute contract pins it). */}
+            {canPrintLikeFinal({ onPrintLikeFinal: handlePrintLikeFinal, linkedReportId }) && (
+              <DropdownMenuItem
+                data-testid="btn-workspace-print"
+                onClick={() => void handlePrintLikeFinal()}
+                disabled={!isOnline || printingLikeFinal}
+                title="Print the report on the final layout — saves it first, no DRAFT watermark"
+              >
+                {printingLikeFinal ? <RefreshCw className="h-3.5 w-3.5 mr-2 animate-spin" /> : <Printer className="h-3.5 w-3.5 mr-2" />}
+                Print
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem data-testid="btn-workspace-whatsapp-share" onClick={handleShare} title="Share report PDF via WhatsApp" className="text-emerald-700">
+              <MessageCircle className="h-3.5 w-3.5 mr-2" /> Share
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              data-testid="send-report-to-hope"
+              title="Send signed report to Hope ERP"
+              disabled={!studyId || sendHopeBusy}
+              onClick={() => {
+                void (async () => {
+                  setSendHopeBusy(true);
+                  try {
+                    const reportId = linkedReportIdRef.current;
+                    const r = await api.post<{
+                      ok?: boolean;
+                      alreadySent?: boolean;
+                      error?: string;
+                      code?: string;
+                    }>("/api/internal/radiology/send-report-to-hope", {
+                      reportId: reportId ?? undefined,
+                      worklistId: studyId,
+                    });
+                    if (!r?.ok) {
+                      toast({
+                        title: "Could not send to Hope",
+                        description: r?.error ?? "Link a Hope referral or finalize the report first.",
+                        variant: "destructive",
+                      });
+                      return;
+                    }
+                    toast({
+                      title: r.alreadySent ? "Already on Hope" : "Sent to Hope",
+                      description: "Report appears under Hope investigations for this patient.",
+                    });
+                  } catch (err) {
                     toast({
                       title: "Could not send to Hope",
-                      description: r?.error ?? "Link a Hope referral or finalize the report first.",
+                      description: err instanceof Error ? err.message : "Unknown error",
                       variant: "destructive",
                     });
-                    return;
+                  } finally {
+                    setSendHopeBusy(false);
                   }
-                  toast({
-                    title: r.alreadySent ? "Already on Hope" : "Sent to Hope",
-                    description: "Report appears under Hope investigations for this patient.",
-                  });
-                } catch (err) {
-                  toast({
-                    title: "Could not send to Hope",
-                    description: err instanceof Error ? err.message : "Unknown error",
-                    variant: "destructive",
-                  });
-                } finally {
-                  setSendHopeBusy(false);
-                }
-              })();
-            }}
-          >
-            <Hospital className="h-3.5 w-3.5 mr-1" />
-            {sendHopeBusy ? "Sending…" : "Hope"}
-          </Button>
-          {/* Teaching case */}
-          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={handleSaveTeachingCase}>
-            <Eye className="h-3.5 w-3.5 mr-1" /> Teaching
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 px-2 text-xs"
-            title="Keyboard shortcuts (?)"
-            onClick={() => setShortcutHelpOpen(true)}
-          >
-            <Keyboard className="h-3.5 w-3.5 mr-1" /> ?
-          </Button>
-          {/* New voice bar */}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 px-2 text-xs"
-            onClick={() => {
-              focusVoiceBar();
-              if (voiceSession.enabled) voiceSession.toggleListening();
-            }}
-            title="Focus Care voice bar / toggle listen (Ctrl+Shift+V)"
-          >
-            <Brain className="h-3.5 w-3.5 mr-1" /> Voice
-          </Button>
-          {/* Command palette */}
-          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => useWorkspace.getState().toggleCommandPalette()}>
-            <Sparkles className="h-3.5 w-3.5 mr-1" /> ⌘K
-          </Button>
-          {/* Park — F-38 (audit): workstation-local only. The title and the
-              toast set expectations: colleagues still see the study pending. */}
-          <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { if (studyId) { (workflow as any).park(studyId, ""); toast({ title: "Parked on this workstation", description: "Hidden from this workstation's reading queue only — colleagues still see the study as pending.", duration: 6000 }); } }} title="Park (Ctrl+Shift+K) — hides the study in THIS workstation's queue only">
-            <Pause className="h-3.5 w-3.5 mr-1" /> Park
-          </Button>
-          {/* Verify / countersign (legacy) */}
-          {canShowVerify && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 px-2 text-xs border-indigo-300 text-indigo-800"
-              disabled={verifyBusy}
-              onClick={() => void handleVerifyReport()}
-              data-testid="verify-report"
-              title={verifyGate.reason ?? "Countersign / verify"}
+                })();
+              }}
             >
-              <ShieldCheck className="h-3.5 w-3.5 mr-1" />
-              {verifyBusy ? "Verifying…" : "Verify"}
-            </Button>
-          )}
-          {/* Section progress indicator — reuses sectionStatus computed above */}
-          {(() => {
-            const keySections: ReportSectionId[] = ["history", "technique", "findings", "impression"];
-            const doneCount = keySections.filter(s => sectionStatus[s] === "done").length;
-            const totalCount = keySections.length;
-            const pct = Math.round((doneCount / totalCount) * 100);
-            const barColor = pct === 100 ? "bg-emerald-500" : pct >= 60 ? "bg-emerald-400" : pct >= 30 ? "bg-amber-400" : "bg-slate-300";
-            return (
-              <div className="flex items-center gap-1.5 mr-1" title={`${doneCount}/${totalCount} sections filled (${pct}%)`}>
-                <div className="w-16 h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                  <div className={`h-full rounded-full ${barColor} transition-all duration-300`} style={{ width: `${pct}%` }} />
-                </div>
-                <span className="text-[9px] font-mono text-muted-foreground w-6 text-right">{pct}</span>
-              </div>
-            );
-          })()}
+              <Hospital className="h-3.5 w-3.5 mr-2" />
+              {sendHopeBusy ? "Sending…" : "Hope"}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={handleSaveTeachingCase}>
+              <Eye className="h-3.5 w-3.5 mr-2" /> Teaching
+            </DropdownMenuItem>
+            {/* Park — F-38 (audit): workstation-local only. The title and the
+                toast set expectations: colleagues still see the study pending. */}
+            <DropdownMenuItem onClick={() => { if (studyId) { (workflow as any).park(studyId, ""); toast({ title: "Parked on this workstation", description: "Hidden from this workstation's reading queue only — colleagues still see the study as pending.", duration: 6000 }); } }} title="Park (Ctrl+Shift+K) — hides the study in THIS workstation's queue only">
+              <Pause className="h-3.5 w-3.5 mr-2" /> Park
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onClick={() => {
+                focusVoiceBar();
+                if (voiceSession.enabled) voiceSession.toggleListening();
+              }}
+              title="Focus Care voice bar / toggle listen (Ctrl+Shift+V)"
+            >
+              <Brain className="h-3.5 w-3.5 mr-2" /> Voice
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => useWorkspace.getState().toggleCommandPalette()}>
+              <Sparkles className="h-3.5 w-3.5 mr-2" /> Command palette
+              <span className="ml-auto text-[9px] text-muted-foreground font-mono">⌘K</span>
+            </DropdownMenuItem>
+            {/* Verify / countersign (legacy) */}
+            {canShowVerify && (
+              <DropdownMenuItem
+                data-testid="verify-report"
+                disabled={verifyBusy}
+                onClick={() => void handleVerifyReport()}
+                title={verifyGate.reason ?? "Countersign / verify"}
+                className="text-indigo-800"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 mr-2" />
+                {verifyBusy ? "Verifying…" : "Verify"}
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {/* The SLA clock is part of the optional critical-result COMMUNICATION
+            workflow. The store already refuses to start it when
+            ff_radiology_critical_result_comms is off; this second gate covers
+            a clock that was started while the flag was on and is still
+            running when an admin turns the flag off mid-session. */}
+        {criticalCommsEnabled() && criticalSlaStartedAt && <CriticalSlaTimer />}
+        <div className="hidden 2xl:flex items-center gap-1 text-[10px] text-emerald-700/80 px-2 py-1 rounded bg-emerald-50/70 border border-emerald-200/60 shrink-0">
+          <Activity className="h-3 w-3" />
+          <span className="font-mono">{Math.floor(sessionMin / 60)}h {sessionMin % 60}m</span>
+          <span className="text-emerald-400/60">·</span>
+          <span className="text-emerald-600 font-semibold">{completedCount} signed</span>
         </div>
       </header>
 
