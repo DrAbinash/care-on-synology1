@@ -341,6 +341,28 @@ type DrawerStatus = {
   closureId?: number;
 };
 
+/** /api/day-close/{my,staff-drawer-closes} — every close in the filtered range. */
+type DrawerCloseHistoryRow = {
+  id: number;
+  closureDate: string;
+  closedAt: string;
+  coveredFromTs: string | null;
+  coveredToTs: string;
+  drawerStatus: string;
+  totalExpected: number;
+  totalActual: number;
+  variance: number;
+};
+
+type DrawerCloseHistory = {
+  userName: string;
+  from: string;
+  to: string;
+  count: number;
+  truncated: boolean;
+  closes: DrawerCloseHistoryRow[];
+};
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function todayISO(): string {
@@ -632,6 +654,116 @@ function DrawerStatusCard({
             </Link>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Drawer Close History (how many times Close was pressed) ─────────────────
+//
+// One row of user_day_closures = one press of Close. The DrawerStatusCard above
+// deliberately shows only the NEWEST of them (.limit(1) in the API), so a
+// cashier who closed three times on the 15th looks like someone who closed once.
+// This strip lists every close in the range the page is filtered to — the one
+// drawer box on this screen that obeys the date filter, because "did he close
+// three times on the 15th" is a calendar-day question, not a shift-window one.
+function DrawerCloseHistoryStrip({
+  history,
+  staffLabel,
+  periodLabel,
+}: {
+  history: DrawerCloseHistory;
+  staffLabel?: string | null;
+  periodLabel: string;
+}) {
+  const whose = staffLabel?.trim() || history.userName || "My";
+
+  return (
+    <div className="bg-white dark:bg-card border-2 border-gray-300 dark:border-card-border rounded-xl shadow-md overflow-hidden">
+      <div className="px-4 py-3 bg-gradient-to-r from-slate-700 to-slate-800 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2">
+          <Receipt size={16} className="text-amber-300 shrink-0" />
+          <div>
+            <h3 className="text-sm font-extrabold text-white">{whose} — drawer closes</h3>
+            <p className="text-[11px] text-white/80" data-testid="drawer-close-history-note">
+              {periodLabel} · one line per press of Close · follows the date filter above
+            </p>
+          </div>
+        </div>
+        <span
+          className="px-2.5 py-1 rounded-full bg-white/15 text-white text-xs font-bold shrink-0 tabular-nums"
+          data-testid="drawer-close-count"
+        >
+          Closed {history.count}×
+        </span>
+      </div>
+
+      <div className="p-4">
+        {history.count === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No drawer was closed in this range. The card above still shows the live shift window,
+            which is not the same thing as a close.
+          </p>
+        ) : (
+          <>
+            <div className="w-full max-w-full min-w-0 overflow-x-auto overscroll-x-contain touch-pan-x">
+              <table className="w-full text-sm min-w-[46rem]">
+                <thead className="text-left text-[11px] text-muted-foreground uppercase border-b bg-muted/30">
+                  <tr>
+                    <th className="px-2 py-1.5">Closed at</th>
+                    <th className="px-2 py-1.5">Window covered</th>
+                    <th className="px-2 py-1.5 text-right" title="What the software collected in this slip's window">Collected</th>
+                    <th className="px-2 py-1.5 text-right" title="What was physically counted and handed over">Counted</th>
+                    <th className="px-2 py-1.5 text-right">Variance</th>
+                    <th className="px-2 py-1.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.closes.map((c) => {
+                    const cfg = DRAWER_STATUS_CONFIG[c.drawerStatus as DrawerStatusKey] ?? DRAWER_STATUS_CONFIG.closed;
+                    return (
+                      <tr key={c.id} className="border-b last:border-b-0">
+                        <td className="px-2 py-1.5 text-xs whitespace-nowrap font-medium">{fmtIst(c.closedAt)}</td>
+                        <td className="px-2 py-1.5 text-xs whitespace-nowrap text-muted-foreground">
+                          {fmtIst(c.coveredFromTs)} → {fmtIst(c.coveredToTs)}
+                        </td>
+                        <td className="px-2 py-1.5 text-right tabular-nums text-xs text-muted-foreground">{fmt(c.totalExpected)}</td>
+                        <td className="px-2 py-1.5 text-right tabular-nums text-xs font-semibold">{fmt(c.totalActual)}</td>
+                        <td className={`px-2 py-1.5 text-right tabular-nums text-xs font-semibold ${
+                          Math.abs(c.variance) < 0.005 ? "text-green-600 dark:text-green-400"
+                          : c.variance < 0 ? "text-red-600 dark:text-red-400"
+                          : "text-amber-600 dark:text-amber-400"
+                        }`}>
+                          {Math.abs(c.variance) < 0.005
+                            ? "✓"
+                            : `${c.variance < 0 ? "−" : "+"}${fmt(Math.abs(c.variance))}`}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${cfg.badgeBg} ${cfg.badgeText}`}>
+                            {cfg.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {history.truncated && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400 mt-2">
+                Showing the newest {history.count} closes in this range — there are more. Narrow the
+                dates to see the rest.
+              </p>
+            )}
+
+            <p className="text-[11px] text-muted-foreground mt-3">
+              {history.count === 1
+                ? "One close in this range, so the card above is that close."
+                : `${history.count} closes in this range. The card above shows only the newest one — each line here is its own frozen snapshot, and the money in between sits in the live window.`}
+            </p>
+          </>
+        )}
       </div>
     </div>
   );
@@ -2138,6 +2270,25 @@ export default function MyDailySummary() {
     ...FINANCIAL_QUERY_OPTIONS,
   });
 
+  // How many times this person actually pressed Close in the filtered range.
+  // Scoped by the same drawerStaffName as drawerQ, so the count always belongs
+  // to the drawer on screen, but it is deliberately the one drawer box here that
+  // READS from/to — the card above ignores the filter on purpose, and "did he
+  // close three times on the 15th" cannot be answered without it.
+  const closeHistoryQ = useQuery<DrawerCloseHistory>({
+    queryKey: ["drawer-close-history", drawerStaffName ?? "self", from, to],
+    queryFn: () => {
+      const params = new URLSearchParams({ from, to }).toString();
+      return api.get<DrawerCloseHistory>(
+        drawerStaffName
+          ? `/api/day-close/staff-drawer-closes/${encodeURIComponent(drawerStaffName)}?${params}`
+          : `/api/day-close/my-drawer-closes?${params}`,
+      );
+    },
+    enabled: !isSuperAdmin || !!staffFilter.trim(),
+    ...FINANCIAL_QUERY_OPTIONS,
+  });
+
   // Post-closure activity — scoped to the staff this page is showing.
   // All-staff (owner) view uses /staff-status merged into Staff Activity instead
   // of a single loud alert for the logged-in admin.
@@ -2990,6 +3141,15 @@ export default function MyDailySummary() {
               status={drawerQ.data}
               isOwner={isOwner}
               staffLabel={drawerStaffName}
+            />
+          )}
+
+          {/* ── How many times Close was pressed in the filtered range ── */}
+          {closeHistoryQ.data && (
+            <DrawerCloseHistoryStrip
+              history={closeHistoryQ.data}
+              staffLabel={drawerStaffName}
+              periodLabel={from === to ? from : `${from} → ${to}`}
             />
           )}
 

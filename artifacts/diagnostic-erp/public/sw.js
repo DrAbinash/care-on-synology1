@@ -123,6 +123,12 @@ const NETWORK_ONLY_PREFIXES = [
   "/api/teaching-cases/favorites",                   // per-staff favorited teaching cases
   "/api/day-close/my-",                              // per-cashier drawer/closure status — shared billing terminals
   "/api/day-close/staff-drawer-status/",             // admin viewing another staff's drawer on My Daily Summary
+  "/api/day-close/staff-drawer-closes/",             // admin viewing another staff's close-by-close cash history
+                                                      // on the same screen. Registered by hand, not discovered: the
+                                                      // guard test's marker scan cannot see it because the handler
+                                                      // scopes by req.params.userName while its gate lives in
+                                                      // requireOwnerOrAdmin — the same blind spot as /staff-preview
+                                                      // below, and the response is exactly as personal.
   "/api/day-close/staff-post-closure-activity/",     // admin viewing another staff's post-closure activity
   "/api/day-close/staff-preview/",                   // admin viewing another staff's LIVE open window (the money
                                                       // totals behind "Since last close"). Registered by hand, not

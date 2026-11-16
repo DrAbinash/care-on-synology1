@@ -9,7 +9,7 @@ import {
   voucherAuditsTable,
   expensePaymentsTable,
 } from "@workspace/db/schema";
-import { eq, and, gt, lte, desc, sql, inArray, notInArray, isNull } from "drizzle-orm";
+import { eq, and, gt, gte, lte, desc, sql, inArray, notInArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Response, NextFunction } from "express";
 import type { StaffAuthRequest } from "../middleware/requireStaffAuth";
@@ -1386,6 +1386,95 @@ dayCloseRouter.get("/staff-drawer-status/:userName", requireOwnerOrAdmin, async 
   const userName = decodeURIComponent(String(req.params.userName || "")).trim();
   if (!userName) { res.status(400).json({ error: "userName is required" }); return; }
   res.json(await buildDrawerStatusPayload(userName));
+});
+
+// ── Every drawer close in a calendar range ──────────────────────────────────
+//
+// buildDrawerStatusPayload above answers "what is this person's current frozen
+// snapshot", and it does that with `.limit(1)` — so a cashier who pressed Close
+// three times on the 15th shows one of those three and the other two are
+// invisible on My Daily Summary. This answers the separate question "how many
+// times did they close, and which closes were those", over the range the page is
+// already filtered to.
+//
+// Counted on closure_date, the IST day label stamped at close time, because that
+// is the day the clinic reconciles against — and the same frame the admin Day
+// Close screen's todayCloses list uses. Reopened closes are counted like any
+// other: the press happened, and Day Close counts it too, so the two screens
+// must agree.
+const ISO_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+// A hand-picked range can span months, and three closes a day for a quarter is
+// 200+ rows, so the list is bounded and says so rather than silently dropping
+// the tail.
+const CLOSE_HISTORY_ROW_CAP = 400;
+
+function closeHistoryRange(req: StaffAuthRequest): { from: string; to: string } | null {
+  const from = String(req.query.from ?? "").trim();
+  const to   = String(req.query.to ?? "").trim();
+  if (!ISO_DATE_ONLY.test(from) || !ISO_DATE_ONLY.test(to) || from > to) return null;
+  return { from, to };
+}
+
+async function buildCloseHistoryPayload(userName: string, from: string, to: string) {
+  const rows = await db
+    .select({
+      id:            userDayClosuresTable.id,
+      closureDate:   userDayClosuresTable.closureDate,
+      closedAt:      userDayClosuresTable.closedAt,
+      coveredFromTs: userDayClosuresTable.coveredFromTs,
+      coveredToTs:   userDayClosuresTable.coveredToTs,
+      drawerStatus:  userDayClosuresTable.drawerStatus,
+      totalExpected: userDayClosuresTable.totalExpected,
+      totalActual:   userDayClosuresTable.totalActual,
+      variance:      userDayClosuresTable.variance,
+    })
+    .from(userDayClosuresTable)
+    .where(
+      and(
+        eq(userDayClosuresTable.userName, userName),
+        gte(userDayClosuresTable.closureDate, from),
+        lte(userDayClosuresTable.closureDate, to),
+      ),
+    )
+    .orderBy(desc(userDayClosuresTable.closedAt))
+    .limit(CLOSE_HISTORY_ROW_CAP + 1);
+
+  return {
+    userName,
+    from,
+    to,
+    count: Math.min(rows.length, CLOSE_HISTORY_ROW_CAP),
+    truncated: rows.length > CLOSE_HISTORY_ROW_CAP,
+    closes: rows.slice(0, CLOSE_HISTORY_ROW_CAP).map((c) => ({
+      id: c.id,
+      closureDate: String(c.closureDate),
+      closedAt: c.closedAt,
+      coveredFromTs: c.coveredFromTs,
+      coveredToTs: c.coveredToTs,
+      drawerStatus: c.drawerStatus ?? "closed",
+      totalExpected: n(c.totalExpected),
+      totalActual: n(c.totalActual),
+      variance: n(c.variance),
+    })),
+  };
+}
+
+dayCloseRouter.get("/my-drawer-closes", async (req, res) => {
+  const session  = (req as StaffAuthRequest).staffSession;
+  const userName = session?.subjectName?.trim() ?? "";
+  if (!userName) { res.status(401).json({ error: "Not authenticated" }); return; }
+  const range = closeHistoryRange(req as StaffAuthRequest);
+  if (!range) { res.status(400).json({ error: "from and to are required as YYYY-MM-DD" }); return; }
+  res.json(await buildCloseHistoryPayload(userName, range.from, range.to));
+});
+
+dayCloseRouter.get("/staff-drawer-closes/:userName", requireOwnerOrAdmin, async (req, res) => {
+  const userName = decodeURIComponent(String(req.params.userName || "")).trim();
+  if (!userName) { res.status(400).json({ error: "userName is required" }); return; }
+  const range = closeHistoryRange(req as StaffAuthRequest);
+  if (!range) { res.status(400).json({ error: "from and to are required as YYYY-MM-DD" }); return; }
+  res.json(await buildCloseHistoryPayload(userName, range.from, range.to));
 });
 
 // List: current user's past closures.
