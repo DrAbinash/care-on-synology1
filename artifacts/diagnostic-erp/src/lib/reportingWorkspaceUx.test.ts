@@ -483,6 +483,8 @@ describe("Collapsed-section preferences", () => {
       "utf8",
     );
     expect(warningStrip).toMatch(/impression-warning-strip/);
+    expect(warningStrip).toMatch(/contradiction-banner-toggle/);
+    expect(warningStrip).toMatch(/Never auto-resolved/);
     expect(page).toMatch(/sectionsRequiringReveal/);
     expect(page).toMatch(/nextAutoRevealSection/);
     expect(page).toMatch(/isImpressionContradictionWarning/);

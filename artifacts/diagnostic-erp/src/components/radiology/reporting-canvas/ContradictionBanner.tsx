@@ -1,6 +1,11 @@
 /**
  * Contradiction + stale banners for Reporting Canvas R2.
  * Never silently resolves — surfaces validateReport / impression refresh only.
+ *
+ * Calm layout P2.11: multi-warning banners collapse to a count summary with a
+ * Show-all toggle; a single warning renders in full exactly as before. The
+ * display is all that compacts — validateReport, the sign gauntlet and the
+ * impression auto-reveal keep running regardless of the toggle state.
  */
 import { useState } from "react";
 
@@ -9,19 +14,42 @@ export function ContradictionBanner({
 }: {
   warnings: string[];
 }) {
+  const [expanded, setExpanded] = useState(false);
   if (warnings.length === 0) return null;
+  const showList = expanded || warnings.length === 1;
   return (
     <div
       className="rounded-md border border-rose-300 bg-rose-50 px-2 py-1.5 text-[10px] text-rose-950"
       data-testid="contradiction-banner"
       role="status"
     >
-      <div className="font-bold uppercase tracking-wide text-rose-800">Contradiction</div>
-      <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
-        {warnings.map((w) => (
-          <li key={w}>{w}</li>
-        ))}
-      </ul>
+      <div className="flex items-center justify-between gap-2">
+        <div className="font-bold uppercase tracking-wide text-rose-800">
+          Contradiction — {warnings.length} warning{warnings.length === 1 ? "" : "s"}
+        </div>
+        {warnings.length > 1 ? (
+          <button
+            type="button"
+            className="shrink-0 rounded border border-rose-300 bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold text-rose-900 hover:bg-rose-100"
+            aria-expanded={showList}
+            onClick={() => setExpanded((v) => !v)}
+            data-testid="contradiction-banner-toggle"
+          >
+            {showList ? "Hide list" : "Show all"}
+          </button>
+        ) : null}
+      </div>
+      {showList ? (
+        <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+          {warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      ) : (
+        <div className="mt-0.5 text-rose-900">
+          {warnings.length} findings conflict with the report — review before signing.
+        </div>
+      )}
       <p className="mt-1 text-[9px] text-rose-800/80">
         Never auto-resolved — choose Keep / Edit / Refresh intentionally.
       </p>
