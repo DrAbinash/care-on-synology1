@@ -447,7 +447,10 @@ export function WorkspaceShell({ vm }: { vm: RadiologyWorkspaceVm }) {
             ref={reportPanelRef}
             id="workspace-report"
             order={3}
-            defaultSize={showEmbeddedViewer ? (layoutMode === "viewerFocus" ? (isMobile ? 9 : 32) : 65) : 82}
+            // Split branch 44 (was 65): with the queue on its 3% strip, viewer 53 +
+            // report 44 is the calm 55/45 of the remaining band. Keep in step with
+            // DEFAULT_MODE_STATE.split and REPORTING_FOCUS_VIEWER_SHARE.
+            defaultSize={showEmbeddedViewer ? (layoutMode === "viewerFocus" ? (isMobile ? 9 : 32) : 44) : 82}
             minSize={isMobile ? 8 : 28}
           >
             {/* OWNER DECISION 2026-11-01 — viewer left, editors middle, the live

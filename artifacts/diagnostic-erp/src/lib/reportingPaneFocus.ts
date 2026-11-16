@@ -17,8 +17,12 @@ export const PHONE_REPORTING_VIEWPORT_MAX_PX = 767;
 
 export type ReportingPaneBias = "reporting" | "viewer";
 
-/** Target shares of the OHIF+Report band (queue excluded). ~1/3 : 2/3. */
-export const REPORTING_FOCUS_VIEWER_SHARE = 0.33;
+/** Target shares of the OHIF+Report band (queue excluded).
+ *  CALM LAYOUT 2026-11-16: the reporting-biased split was ~1/3 : 2/3 — on the
+ *  clinic's 1366-1920px laptops that priced the DICOM viewer at 381-614px, too
+ *  narrow to read an MR series without reaching for the full-screen route. The
+ *  calm default is ~55/45, and VIEWER_FOCUS keeps the viewer-biased 2/3 it had. */
+export const REPORTING_FOCUS_VIEWER_SHARE = 0.55;
 export const VIEWER_FOCUS_VIEWER_SHARE = 0.67;
 /** Phone: give OHIF almost the full band so images are clinically usable. */
 export const PHONE_VIEWER_FOCUS_VIEWER_SHARE = 0.88;
@@ -235,7 +239,7 @@ export function shouldIgnorePaneFocusTarget(target: EventTarget | null): boolean
 export type PaneFocusLayoutMode = "split" | "viewerFocus";
 
 /**
- * Session-only flags: after a manual splitter drag, automatic 33/67 focus must
+ * Session-only flags: after a manual splitter drag, automatic 55/45 focus must
  * not fight the radiologist until they explicitly change/reset that mode.
  * Not persisted to localStorage — byMode remains manual/intentional memory only.
  */

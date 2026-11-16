@@ -77,13 +77,16 @@ const DEFAULT_MODE_STATE: Record<WorkspaceLayoutMode, ModeLayoutState> = {
   },
   // Split / reporting-biased defaults (laptop auto-focus uses these targets;
   // wide desktop keeps last manual drag when persisted).
+  // CALM LAYOUT 2026-11-16: 33/64 starved the DICOM viewer on clinic laptops
+  // (measured 381px at 1366x768). Queue collapsed to its 3% strip leaves a 97%
+  // band; 55/45 of that band is 53/44.
   split: {
     left: 18,
     right: 26,
     leftCollapsed: true,
     rightCollapsed: true,
-    viewerPct: 33,
-    reportPct: 64,
+    viewerPct: 53,
+    reportPct: 44,
   },
   // Viewer Focus: OHIF ~2/3, report ~1/3.
   viewerFocus: {

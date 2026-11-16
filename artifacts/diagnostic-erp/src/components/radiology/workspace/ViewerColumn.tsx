@@ -499,7 +499,11 @@ export function ViewerColumn({ vm }: { vm: RadiologyWorkspaceVm }) {
                 ref={viewerPanelRef}
                 id="workspace-viewer"
                 order={2}
-                defaultSize={layoutMode === "viewerFocus" ? (isMobile ? 88 : 65) : 32}
+                // Split branch 53 (was 32): calm 55/45 — with the queue on its 3%
+                // strip, viewer 53 + report 44 is 55/45 of the remaining band.
+                // Keep in step with DEFAULT_MODE_STATE.split and
+                // REPORTING_FOCUS_VIEWER_SHARE.
+                defaultSize={layoutMode === "viewerFocus" ? (isMobile ? 88 : 65) : 53}
                 minSize={isMobile ? 45 : 22}
                 maxSize={isMobile ? 92 : 72}
               >
