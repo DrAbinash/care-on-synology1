@@ -295,6 +295,18 @@ export function resetWorkspaceLayoutStorage(userKey: string | number | null | un
   } catch { /* storage unavailable */ }
 }
 
+/**
+ * The saved sizes the workspace should mount with for `mode` — the mode's own
+ * entry when present, else the split entry. The panel defaultSize props read
+ * this so the first library layout event measures the SAVED geometry; a
+ * hardcoded mount default would be captured by `handleOuterPanelLayout` and
+ * silently overwrite the saved state (measured: queue came back expanded on
+ * every reload, and a reset survived only until the next mount).
+ */
+export function modeLayoutState(prefs: WorkspaceLayoutPrefs, mode: WorkspaceLayoutMode): ModeLayoutState {
+  return prefs.byMode[mode] ?? prefs.byMode.split;
+}
+
 export function loadWorkspaceLayoutPrefs(userKey: string | number | null | undefined): WorkspaceLayoutPrefs {
   try {
     if (typeof localStorage === "undefined") return defaultWorkspaceLayoutPrefs();

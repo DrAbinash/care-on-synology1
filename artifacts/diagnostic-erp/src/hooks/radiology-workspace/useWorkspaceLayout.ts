@@ -70,16 +70,21 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
 
   const [viewerColumnExpanded, setViewerColumnExpanded] = useState(false);
   const [reportImagesOpen, setReportImagesOpen] = useState(false);
-  const [leftCollapsed, setLeftCollapsed] = useState(false);
-  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() =>
+    loadWorkspaceLayoutPrefs(myUserId),
+  );
+  // The collapse flags start from the SAVED mode state, matching the
+  // defaultSize props the panels mount with — starting false here made the
+  // mount render disagree with the saved layout until applySavedModePanelSizes
+  // corrected it a frame later, and the first library layout event persisted
+  // the disagreement over the saved state.
+  const mountModeState = layoutPrefs.byMode[layoutPrefs.mode] ?? defaultModeState(layoutPrefs.mode);
+  const [leftCollapsed, setLeftCollapsed] = useState(mountModeState.leftCollapsed);
+  const [rightCollapsed, setRightCollapsed] = useState(mountModeState.rightCollapsed);
   const [captureBusy, setCaptureBusy] = useState(false);
   const [keyImageFilterObsId, setKeyImageFilterObsId] = useState<string | null>(null);
   const [viewerFocusMode, setViewerFocusMode] = useState(false);
   const viewerFocusRef = useRef(false);
-
-  const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() =>
-    loadWorkspaceLayoutPrefs(myUserId),
-  );
   const layoutMode = layoutPrefs.mode;
   const showEmbeddedViewer = shouldShowEmbeddedViewer(layoutMode);
   const exclusiveReportSections = shouldUseExclusiveReportSections({
