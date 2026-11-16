@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/fetchApi";
 import VoiceCommandBar from "@/components/radiology/VoiceCommandBar";
@@ -51,7 +52,7 @@ import {
   PanelRightClose, PanelRightOpen,
   CheckCircle2, Save, Printer, RefreshCw,
   Maximize2, Columns2, Monitor, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
-  Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal,
+  Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal, RotateCcw,
 } from "lucide-react";
 
 
@@ -308,6 +309,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
     reportingToolsTab,
     requestFrozenKeyImageCapture,
     requestOhifAnnotatedCapture,
+    resetToCalmLayout,
     resolveLeaveChoice,
     restoredDraftForStudyRef,
     rightCollapsed,
@@ -548,6 +550,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
             value={patientJumpFilter}
             onChange={(e) => setPatientJumpFilter(e.target.value)}
             placeholder="Search patient…"
+            aria-label="Search patient"
             className="h-7 w-36 text-[10px] px-2"
             data-testid="queue-patient-filter"
           />
@@ -673,6 +676,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
             variant="ghost"
             className="h-7 w-7 p-0"
             title={leftCollapsed ? "Expand Reading Queue (Q)" : "Collapse Reading Queue (Q)"}
+            aria-label={leftCollapsed ? "Expand Reading Queue" : "Collapse Reading Queue"}
             data-testid="toggle-left-panel"
             onClick={() => (leftCollapsed ? leftPanelRef.current?.expand() : leftPanelRef.current?.collapse())}
           >
@@ -805,6 +809,18 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
                 {verifyBusy ? "Verifying…" : "Verify"}
               </DropdownMenuItem>
             )}
+            <DropdownMenuSeparator />
+            {/* Reset to Calm Layout (P3.18): panel splits, preview fold state and
+                the AI-assistant pref go back to defaults; reload re-mounts every
+                panel. Customized layouts stay untouched until this is pressed. */}
+            <DropdownMenuItem
+              data-testid="reset-calm-layout"
+              onClick={resetToCalmLayout}
+              title="Reset panels, preview and AI assistant to the calm defaults and reload"
+            >
+              <RotateCcw className="h-3.5 w-3.5 mr-2" />
+              Reset to calm layout
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
         {/* The SLA clock is part of the optional critical-result COMMUNICATION

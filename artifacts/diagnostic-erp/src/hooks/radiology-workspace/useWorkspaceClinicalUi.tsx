@@ -1082,6 +1082,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     viewerFocusMode, setViewerFocus,
     enterReportingFocusMode, enterClinicalEditorFocus, enterViewerPaneFocus,
     handleOuterPanelLayout,
+    resetToCalmLayout,
   } = useWorkspaceLayout({
     myUserId,
     studyId,
@@ -4400,6 +4401,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     setInstantReportEnabled,
     handleUndoLastAbnormal,
     handleVerifyReport,
+    resetToCalmLayout,
     headerToggleTimerRef,
     headingCase,
     imageRefs,

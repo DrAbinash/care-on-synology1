@@ -283,6 +283,18 @@ function workspaceLayoutStorageKeyV1(userKey: string | number | null | undefined
   return `${STORAGE_PREFIX_V1}:${userKey ?? "anon"}`;
 }
 
+/**
+ * Reset to Calm Layout — removes every persisted layout slot for this user.
+ * V1 is cleared too: `loadWorkspaceLayoutPrefs` falls back to it when V2 is
+ * missing, so leaving V1 behind would resurrect the old layout on reload.
+ */
+export function resetWorkspaceLayoutStorage(userKey: string | number | null | undefined): void {
+  try {
+    localStorage.removeItem(workspaceLayoutStorageKey(userKey));
+    localStorage.removeItem(workspaceLayoutStorageKeyV1(userKey));
+  } catch { /* storage unavailable */ }
+}
+
 export function loadWorkspaceLayoutPrefs(userKey: string | number | null | undefined): WorkspaceLayoutPrefs {
   try {
     if (typeof localStorage === "undefined") return defaultWorkspaceLayoutPrefs();

@@ -10,7 +10,7 @@ import {
 import type { ImperativePanelHandle } from "react-resizable-panels";
 import type { EmbeddedViewerHandle } from "@/components/EmbeddedWadoViewer";
 import {
-  loadWorkspaceLayoutPrefs, saveWorkspaceLayoutPrefs,
+  loadWorkspaceLayoutPrefs, saveWorkspaceLayoutPrefs, resetWorkspaceLayoutStorage,
   shouldShowEmbeddedViewer, resolveLayoutModeForModality, withModalityLayoutMode,
   resolveViewerReportPcts, clampLeftPct, clampReportPct, clampViewerPct,
   defaultModeState,
@@ -20,6 +20,8 @@ import {
   type WorkspaceLayoutMode,
   type WorkspaceLayoutPrefs,
 } from "@/lib/workspaceLayoutPrefs";
+import { PREVIEW_OPEN_KEY, PREVIEW_WIDTH_KEY } from "@/lib/reportPreviewPrefs";
+import { AI_ASSISTANT_MINIMIZED_KEY } from "@/lib/aiAssistantPrefs";
 import {
   isNarrowReportingViewport,
   outerPanelPercents,
@@ -114,6 +116,23 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     });
     if (mode === "reportFocus") setViewerColumnExpanded(false);
   }, [myUserId, modality]);
+
+  /**
+   * Reset to Calm Layout (P3.18): clears this user's persisted panel split,
+   * the preview open/width prefs and the AI-assistant minimized pref, then
+   * reloads so every panel mounts on its calm default (queue folded, 53/44
+   * viewer/report band, preview folded). Reload is deliberate — panel refs
+   * and per-study state are rebuilt, not mutated mid-session.
+   */
+  const resetToCalmLayout = useCallback(() => {
+    try {
+      resetWorkspaceLayoutStorage(myUserId);
+      localStorage.removeItem(PREVIEW_OPEN_KEY);
+      localStorage.removeItem(PREVIEW_WIDTH_KEY);
+      localStorage.removeItem(AI_ASSISTANT_MINIMIZED_KEY);
+    } catch { /* storage unavailable — reload still lands on defaults */ }
+    window.location.reload();
+  }, [myUserId]);
 
   useEffect(() => {
     if (!studyId) return;
@@ -613,5 +632,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     enterClinicalEditorFocus,
     enterViewerPaneFocus,
     handleOuterPanelLayout,
+    resetToCalmLayout,
   };
 }
