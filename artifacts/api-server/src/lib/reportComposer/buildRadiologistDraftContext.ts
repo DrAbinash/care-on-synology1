@@ -9,6 +9,7 @@
  */
 import type { ComposerInputSnapshot, ComposeObservation } from "./types";
 import { isProvisionalNormalTemplate } from "./types";
+import { orderAnatomically } from "@workspace/report-quality";
 import type { CanalApComposerRecord } from "@workspace/measurements";
 
 /** One observation as the draft prompt renders it. */
@@ -379,8 +380,22 @@ export function renderRadiologistDraftContextPrompt(
 
   // The three sections below are printed in full in this same prompt, so a row whose
   // sentence is one of those sentences does not print it a second time.
+  //
+  // Rows arrive in the order the boxes were clicked. This is the prompt that WRITES
+  // Findings, and its own persona instruction says to order levels L1–L2 through L5–S1
+  // (`persona/mriSpineLumbar.ts`) — handing it the anatomy in mouse order asks the model
+  // to re-derive what the ledger already states. The preserve/refine prompt
+  // (`composeEngine.ts:188`) keeps the supplied order on purpose: that task rewrites
+  // prose he wrote, and reshuffling his sentences would read as edits he never made.
   const obsLines = observationLedgerLines(
-    ctx.observations,
+    orderAnatomically(
+      ctx.observations.map((o) => ({
+        o,
+        region: o.region,
+        level: o.level,
+        text: o.findingsText,
+      })),
+    ).map((x) => x.o),
     [
       ctx.protectedManualText.findings,
       ctx.protectedManualText.impression,

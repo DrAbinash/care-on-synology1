@@ -13,6 +13,7 @@
  */
 
 import type { SpineSegment } from "@/lib/reportingStudyContext";
+import { levelSortKey } from "@workspace/report-quality";
 
 export type ImpressionPriorityRule = {
   id: string;
@@ -334,17 +335,14 @@ function rankFor(spineSegment?: SpineSegment | null) {
  * happened to click them. `L4-L5` sorts before `L5-S1` on the L4, `T12` sorts
  * before `L1`. A line with no level in it sorts last within its tier, which is
  * where a summary sentence belongs.
+ *
+ * The table itself moved to `@workspace/report-quality` (`text/anatomicalOrder.ts`)
+ * when the report Composer started ordering the observation ledger by anatomy: the
+ * two surfaces must agree about which sentence names the higher level, and the ERP
+ * re-export keeps every caller here unchanged — the same shape `reportingRegion.ts`
+ * documents for the region vocabulary.
  */
-/** Spine order, so a tier tie resolves L2 before L5 and cervical before lumbar. */
-const LEVEL_BASES = { c: 100, t: 200, l: 300, s: 400 } as const;
-
-export function levelSortKey(line: string): number {
-  const m = /\b([ctls])\s*(\d{1,2})\b/i.exec((line ?? "").trim());
-  if (!m) return Number.MAX_SAFE_INTEGER;
-  // The character class above admits exactly these four letters.
-  const letter = m[1]!.toLowerCase() as keyof typeof LEVEL_BASES;
-  return LEVEL_BASES[letter] + Number(m[2]);
-}
+export { levelSortKey };
 
 /**
  * The one comparison every sorter here uses: clinical priority, then anatomy,

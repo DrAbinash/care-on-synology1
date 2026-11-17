@@ -223,20 +223,44 @@ describe("a typed abnormality yields the whole-examination normal, and nothing e
     expect(hasImpressionLine("Small acute infarct in the left MCA territory.")).toBe(true);
   });
 
-  // MEASURED RESIDUAL, pinned rather than papered over. The abnormality reading this yield
-  // reuses is `isAbnormalFindingsLine` — the shipped, precision-first classifier that
-  // decides which Findings lines print bold. It keys on named cues, and "restricted
-  // diffusion" is not one of them (measured with tmp classifier probe:
-  // `isAbnormalFindingsLine("Restricted diffusion in the left frontal cortex.")` is false
-  // while `assertsAbnormality(…)` is true). So a report whose ONLY abnormal statement is
-  // that sentence keeps its whole-examination normal. Widening the bolding classifier is
-  // not this change's to make: it would restyle every printed surface in the clinic and
-  // its own suite pins the current vocabulary. Named here so the gap is one measurement
-  // wide, not invisible.
-  it.fails("vocabulary gap: a finding the bolding classifier does not name leaves its normal standing", () => {
+  // CLOSED, and measured on both doors rather than on the one this file first looked at.
+  // The residual was that `statesAbnormalImpressionText` read the sentence only through
+  // `isAbnormalFindingsLine` — the precision-first classifier that decides which Findings
+  // lines print bold. It keys on named cues and "restricted diffusion" is not one of them
+  // (measured: `isAbnormalFindingsLine("Restricted diffusion in the left frontal cortex.")`
+  // false while `assertedAbnormality(…)` returns `restricted diffusion`), so this report
+  // was invisible to the yield. The bolding vocabulary is still NOT widened — that would
+  // restyle every printed surface in the clinic and its own suite pins it. What changed is
+  // that the shared clinical registry now answers this question beside it, gated so a
+  // normal format's own prose cannot arm (normalYieldShippedFormats.test.ts).
+  //
+  // The baseline control is what makes the claim worth printing. Before this change the
+  // PRESSED door concluded the infarct and left "Normal MRI of the brain. No acute
+  // intracranial abnormality." standing above it — one report asserting both, in the order
+  // the clinic reads them. After it, the press says only the abnormality.
+  it("a finding the bolding classifier does not name no longer shares its report with the normal", () => {
     openBrainStudy();
     typeFinding("Restricted diffusion in the left frontal cortex, with corresponding low signal on ADC.");
+    S().refreshImpressionFromLedger();
+    expect(hasImpressionLine("Restricted diffusion in the left frontal cortex, with corresponding low signal on ADC."),
+      "the finding he concluded is on the page").toBe(true);
+    expect(hasImpressionLine(BRAIN_NORMAL_CONCLUSION),
+      "and the examination normal it denies is not").toBe(false);
+  });
+
+  it("the unpressed pass still refuses to blank a Conclusion nobody pressed for", () => {
+    // The half that did NOT change, pinned so nobody reads the fix as bigger than it is.
+    // Mode A may name the abnormality now and may not answer "what is the impression?"
+    // with nothing (`store.ts:4935`, "A press still does it. Nobody pressed this."), so
+    // its answer here is the same refusal it made before — but the report is no longer
+    // certified: the dependency is armed, and the sign-gate says the Conclusion is
+    // unreconciled until he presses something.
+    openBrainStudy();
+    typeFinding("Restricted diffusion in the left frontal cortex, with corresponding low signal on ADC.");
+    expect(S().impressionNeedsRefresh).toBe(true);
     runAutomaticPass();
-    expect(hasImpressionLine(BRAIN_NORMAL_CONCLUSION)).toBe(false);
+    expect(hasImpressionLine(BRAIN_NORMAL_CONCLUSION),
+      "held, not silently rewritten — and held behind a needs-refresh").toBe(true);
+    expect(S().impressionNeedsRefresh).toBe(true);
   });
 });

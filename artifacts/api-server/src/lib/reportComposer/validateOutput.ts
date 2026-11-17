@@ -1983,6 +1983,76 @@ export function detectDroppedObservations(
 }
 
 /**
+ * The CONFIRMED rows this draft does not speak about, named.
+ *
+ * `detectDroppedObservations` above refuses to run on `FULL_REPORT`, and the reason is
+ * sound for the scaffold: a report being written from observations restructures its
+ * prose, so demanding every sentence reappear would fail every honest draft — which is
+ * why the template half of that gap is `omittedTemplateAnatomy`, an advisory. The
+ * other half had no owner at all. A row the radiologist SELECTED is not the format's
+ * starting document: it is a claim he made about this patient, and when a draft stops
+ * mentioning it the report is quieter about that abnormality, which a reader cannot
+ * tell from one that resolved.
+ *
+ * Advisory, one line, naming what is absent — deliberately not an error. An error
+ * discards the draft, and discarding it would delete every other finding in it to
+ * punish a restructure this rule can only guess about. What the coverage test is, is
+ * the shipped one: `sentenceCoversObservation` asks whether one sentence of the draft
+ * states this row's level (when it has one) and its morphology or two of its content
+ * words, so a faithful merge of three rows into one sentence covers all three, and a
+ * row nobody folded in is the only thing that comes back unrepresented.
+ *
+ * A row that only arrived as scaffolding never appears here: `isProvisionalNormalTemplate`
+ * is the same provenance split the prompt uses, so an auto-inserted normal cannot raise
+ * an alarm on the reports that legitimately drop it.
+ */
+export function unrepresentedSelectedObservations(
+  snapshot: ComposerInputSnapshot,
+  draft: ComposerDraftOutput,
+): string[] {
+  const output = `${draft.findings ?? ""}\n${draft.impression ?? ""}`.trim();
+  if (!output) return [];
+  const sentences = claimSentences(output);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const obs of snapshot.observations ?? []) {
+    if (isProvisionalNormalTemplate(obs)) continue;
+    const text = (obs.findingsText ?? "").trim();
+    if (!text) continue;
+    const activeClasses = activeMorphologyInText(text);
+    if (sentences.some((sentence) => sentenceCoversObservation(sentence, obs, activeClasses))) continue;
+    // The shipped test pairs the row's content with one of its level tokens, and for the
+    // hard `observation_dropped` rule that is right: there the prose was supposed to
+    // survive, so a sentence about L3-L4 must not be credited with L5-S1's finding.
+    // Composing a whole report rewrites the sentences, though, and a spanning row loses
+    // its label on the way — measured, not guessed: with the level column set the way the
+    // ERP's own level block sets it (`level: "L1-S1"` for a lumbar-lordosis row), the
+    // draft's faithful "Loss of lumbar lordosis." fails that pairing and the advisory
+    // calls a stated finding lost. So the content gets one more reading here, and only
+    // one: a sentence that claims NO level at all cannot be about the wrong level, so it
+    // may credit the row on content alone. A sentence naming a different level still
+    // cannot, which is the whole reason the pairing exists.
+    const levelBlind: ComposeObservation = { ...obs, level: null };
+    if (
+      sentences.some(
+        (sentence) =>
+          extractConservationLevels(sentence).length === 0 &&
+          sentenceCoversObservation(sentence, levelBlind, activeClasses),
+      )
+    ) {
+      continue;
+    }
+    const what = (obs.concept ?? "").replace(/_/g, " ").trim() || text.slice(0, 80);
+    const level = (obs.level ?? "").trim();
+    const label = level ? `${what} (${level})` : what;
+    if (seen.has(label)) continue;
+    seen.add(label);
+    out.push(label);
+  }
+  return out;
+}
+
+/**
  * Shorthand a radiologist dictates for a structure whose canonical name the
  * structured proposal should use. Grounding compares facts, not characters:
  * without this, a faithful row for "LF hypertrophy" is deleted because the
@@ -2456,6 +2526,16 @@ export function validateComposerOutput(
       warnings.push(
         `Normal anatomy this examination supplied is not in the draft: ${omitted.join(", ")}. `
         + "Read the examination against it — a structure the report does not mention was not shown to be normal.",
+      );
+    }
+    // The same rule read from the other side of the provenance split. Above: the
+    // format's normals the draft stopped reporting. Here: the abnormalities he
+    // selected, which the draft does not state at all.
+    const unrepresented = unrepresentedSelectedObservations(snapshot, draft);
+    if (unrepresented.length > 0) {
+      warnings.push(
+        `Selected findings that are not in this draft: ${unrepresented.join(", ")}. `
+        + "Check nothing was left out — a finding the report stops mentioning is not a finding that went away.",
       );
     }
   }
