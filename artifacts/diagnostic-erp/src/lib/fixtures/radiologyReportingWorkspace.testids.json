@@ -34,7 +34,7 @@
     "instant-report-hold",
     "instant-report-toggle",
     "layout-controls-cluster",
-    "layout-mode-selector",
+    "layout-ratio-selector",
     "leave-dirty-dialog",
     "leave-discard",
     "leave-save",
@@ -101,6 +101,8 @@
     "viewer-focus-strip"
   ],
   "dynamicJsxPatterns": [
+    "layout-mode-${m.mode}",
+    "layout-preset-${p.preset}",
     "snippet-macro-chip-${m.trigger}",
     "unowned-sibling-warning-${i}",
     "upstream-drift-line-${field.key}"

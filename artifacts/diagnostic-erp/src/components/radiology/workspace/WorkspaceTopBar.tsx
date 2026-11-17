@@ -11,7 +11,9 @@ import {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
 } from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/fetchApi";
 import VoiceCommandBar from "@/components/radiology/VoiceCommandBar";
@@ -43,6 +45,11 @@ import {
   defaultReadingQueueDatePreset,
   visibleTabRefetchInterval,
 } from "@/lib/workspaceGuards";
+import {
+  defaultModeState,
+  resolveLayoutRatioPreset,
+  type LayoutRatioPreset,
+} from "@/lib/workspaceLayoutPrefs";
 import { canPrintLikeFinal } from "@/components/radiology/ReportExportPanel";
 import { CriticalSlaTimer } from "@/components/radiology/zai-workspace/critical-sla-timer";
 import { criticalCommsEnabled } from "@/lib/criticalResultCommsFlag";
@@ -51,7 +58,7 @@ import {
   Brain, Activity, Zap, Share2, Eye, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen,
   CheckCircle2, Save, Printer, RefreshCw,
-  Maximize2, Columns2, Monitor, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
+  Maximize2, Columns2, Monitor, FileText, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
   Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal, RotateCcw,
 } from "lucide-react";
 
@@ -80,6 +87,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
     appliedFormatName,
     appliedFormatReportTitle,
     appliedNormalFormatName,
+    applyLayoutRatioPreset,
     appliedPathologyPatches,
     applyCatalogAfterConfirmRef,
     applyStagedAiProposals,
@@ -466,6 +474,16 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
     workspaceEntry,
   } = vm;
 
+  /** Which one-click ratio the panels currently match. Derived, never stored:
+   *  all three buttons share the `split` mode and differ only by the viewer
+   *  share they leave behind, so this is one read of the same field
+   *  `mountViewerPct` sizes the panel from — the highlight cannot drift from
+   *  the geometry, and a dragged width lights the preset it is closest to. */
+  const activeRatioPreset = resolveLayoutRatioPreset(
+    layoutMode,
+    layoutPrefs.byMode[layoutMode] ?? defaultModeState(layoutMode),
+  );
+
   return (
     <>
       {/* ─── Top chrome ─── */}
@@ -475,8 +493,16 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
           layout controls (modes, panels). Document-delivery and workstation
           actions (Print, Share, Hope, Teaching, Park, Voice, palette, Link
           Study, Verify) moved into the overflow menu — they stay reachable
-          and keyboard-navigable without owning bar width on a laptop. */}
-      <header className="flex items-center gap-2 xl:gap-3 border-b border-emerald-200/60 px-3 xl:px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
+          and keyboard-navigable without owning bar width on a laptop.
+
+          The remaining clusters are all `shrink-0`, so their widths add up:
+          measured at 1366 the header box is 1158px (the app nav owns 208px)
+          while its content is 1584px. A clipped control is still clickable,
+          but focusing it scrolls the overflow-hidden shell and pans the whole
+          workspace sideways. So the row wraps instead of clipping — one row
+          from ~1712px of column width, a second row for the layout controls
+          on a laptop. Nothing is ever off-screen, and nothing is hidden. */}
+      <header className="flex flex-wrap items-center gap-x-2 gap-y-1.5 xl:gap-x-3 border-b border-emerald-200/60 px-3 xl:px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
         <div className="flex items-center gap-2 shrink-0">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-emerald-400 via-emerald-500 to-emerald-700 shadow-md shadow-emerald-500/30 ring-1 ring-emerald-300/50">
             <Brain className="h-4 w-4 text-white" />
@@ -650,24 +676,39 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
           </Button>
         </div>
         <div className="h-5 w-px bg-border mx-0.5 shrink-0" />
-        {/* Layout controls — modes and panel toggles */}
+        {/* Layout controls — one-click ratios, then the panel toggles.
+            CALM LAYOUT 2026-11-17: the four mode buttons became three ratio
+            buttons. What he asks for is "more image" or "more report", not
+            "switch to mode split" — so the three are sizes written into the
+            split mode's remembered `byMode` pair, which keeps the splitter drag
+            memory, the reload behaviour and the Alt+\ of the mode they sit on.
+            The modes no ratio can express — hide the viewer, send the images to
+            a second monitor, and Viewer+ with its automatic hand-back of the
+            width when writing starts — moved one click deeper into the overflow
+            menu rather than away. See LAYOUT_RATIO_TARGETS for why the ratio
+            buttons deliberately do NOT ride those modes. */}
         <div className="flex items-center gap-1.5 shrink-0" data-testid="layout-controls-cluster">
-          <div className="flex items-center rounded-md border border-emerald-200 overflow-hidden text-[10px] shadow-sm" data-testid="layout-mode-selector">
+          <div
+            className="flex items-center rounded-md border border-emerald-200 overflow-hidden text-[10px] shadow-sm"
+            data-testid="layout-ratio-selector"
+            role="group"
+            aria-label="Viewer and report width"
+          >
             {([
-              { mode: "reportFocus" as const, label: "Report", icon: <Maximize2 className="h-3 w-3" />, title: "Report Focus — hide viewer" },
-              { mode: "split" as const, label: "OHIF", icon: <Columns2 className="h-3 w-3" />, title: "OHIF / WADO images + editor" },
-              { mode: "viewerFocus" as const, label: "Viewer+", icon: <Monitor className="h-3 w-3" />, title: "Larger embedded WADO / OHIF viewer" },
-              { mode: "dualScreen" as const, label: "Dual", icon: <AppWindow className="h-3 w-3" />, title: "Dual Screen — Open Study popup + full editor" },
-            ]).map((m) => (
+              { preset: "balanced" as LayoutRatioPreset, label: "Balanced", icon: <Columns2 className="h-3 w-3" />, title: "Balanced — about 55% images / 45% report (default)" },
+              { preset: "images" as LayoutRatioPreset, label: "Image Focus", icon: <Monitor className="h-3 w-3" />, title: "Image Focus — about 65% images / 35% report" },
+              { preset: "report" as LayoutRatioPreset, label: "Report Focus", icon: <FileText className="h-3 w-3" />, title: "Report Focus — about 40% images / 60% report" },
+            ]).map((p) => (
               <button
-                key={m.mode}
+                key={p.preset}
                 type="button"
-                title={m.title}
-                onClick={() => setLayoutMode(m.mode, { reenableAutoFocus: true })}
-                className={`inline-flex items-center gap-1 px-2 py-1.5 border-r last:border-r-0 border-emerald-200/60 transition-colors ${layoutMode === m.mode ? "bg-gradient-to-b from-emerald-500 to-emerald-600 text-white shadow-sm" : "hover:bg-emerald-50 text-foreground"}`}
-                aria-pressed={layoutMode === m.mode}
+                title={p.title}
+                data-testid={`layout-preset-${p.preset}`}
+                onClick={() => applyLayoutRatioPreset(p.preset)}
+                className={`inline-flex items-center gap-1 px-2 py-1.5 border-r last:border-r-0 border-emerald-200/60 transition-colors ${activeRatioPreset === p.preset ? "bg-gradient-to-b from-emerald-500 to-emerald-600 text-white shadow-sm" : "hover:bg-emerald-50 text-foreground"}`}
+                aria-pressed={activeRatioPreset === p.preset}
               >
-                {m.icon}{m.label}
+                {p.icon}{p.label}
               </button>
             ))}
           </div>
@@ -809,6 +850,36 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
                 {verifyBusy ? "Verifying…" : "Verify"}
               </DropdownMenuItem>
             )}
+            <DropdownMenuSeparator />
+            {/* The four layout modes, kept reachable because two of them are not
+                ratios at all: `reportFocus` hides the embedded viewer completely
+                and `dualScreen` moves the images to a second monitor, while
+                `viewerFocus` is the mode that folds the queue away and hands the
+                width back to the report the moment writing starts — which is the
+                opposite promise to the Image Focus ratio button. Picking a mode
+                here also re-arms the automatic pane-focus, which a ratio click
+                deliberately leaves disarmed. */}
+            <DropdownMenuLabel className="px-2 py-1 text-[9px] font-semibold uppercase tracking-wide text-muted-foreground">
+              Layout modes
+            </DropdownMenuLabel>
+            {([
+              { mode: "reportFocus" as const, label: "Hide the viewer", icon: <Maximize2 className="h-3.5 w-3.5 mr-2" />, shortcut: "Alt+\\", title: "Report Focus — hide the embedded viewer, report only" },
+              { mode: "split" as const, label: "Split", icon: <Columns2 className="h-3.5 w-3.5 mr-2" />, shortcut: null, title: "OHIF / WADO images + editor" },
+              { mode: "viewerFocus" as const, label: "Viewer+", icon: <Monitor className="h-3.5 w-3.5 mr-2" />, shortcut: null, title: "Viewer+ — fold the queue for a larger embedded viewer; the report takes the width back when you type" },
+              { mode: "dualScreen" as const, label: "Dual screen", icon: <AppWindow className="h-3.5 w-3.5 mr-2" />, shortcut: null, title: "Dual Screen — Open Study popup + full editor" },
+            ]).map((m) => (
+              <DropdownMenuItem
+                key={m.mode}
+                data-testid={`layout-mode-${m.mode}`}
+                title={m.title}
+                className={layoutMode === m.mode ? "font-semibold text-emerald-700" : undefined}
+                onClick={() => setLayoutMode(m.mode, { reenableAutoFocus: true })}
+              >
+                {m.icon}
+                {m.label}
+                {m.shortcut && <DropdownMenuShortcut>{m.shortcut}</DropdownMenuShortcut>}
+              </DropdownMenuItem>
+            ))}
             <DropdownMenuSeparator />
             {/* Reset to Calm Layout (P3.18): panel splits, preview fold state and
                 the AI-assistant pref go back to defaults; reload re-mounts every

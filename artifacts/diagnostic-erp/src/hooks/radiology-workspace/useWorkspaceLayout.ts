@@ -17,6 +17,9 @@ import {
   LEFT_COLLAPSED_PCT,
   RIGHT_COLLAPSED_PCT,
   VIEWER_MIN_PCT,
+  LAYOUT_RATIO_TARGETS,
+  withLayoutRatioPreset,
+  type LayoutRatioPreset,
   type WorkspaceLayoutMode,
   type WorkspaceLayoutPrefs,
 } from "@/lib/workspaceLayoutPrefs";
@@ -120,6 +123,37 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
       return next;
     });
     if (mode === "reportFocus") setViewerColumnExpanded(false);
+  }, [myUserId, modality]);
+
+  /**
+   * One-click viewer/report ratio — Balanced / Image Focus / Report Focus.
+   *
+   * The click writes a mode's remembered sizes. `applySavedModePanelSizes`,
+   * which re-runs whenever `byMode` changes, performs the resize, so there is no
+   * second resize path to keep in step, no reload, and nothing that touches the
+   * draft, the study or the autosave timers.
+   *
+   * The manual-override flag is what makes the width STAY. Focusing the clinical
+   * editor runs the automatic pane-focus, and on a constrained viewport that
+   * resizes the pair to its reporting bias; `shouldApplyAutomaticPaneFocus`
+   * returns false once the mode is marked, which is the same protection a
+   * splitter drag gets. Without it a ratio click was worth about one keystroke:
+   * measured 2026-11-17 on the pre-ruling Image Focus, which rode the
+   * `viewerFocus` MODE, that mode's 728/393 became 693/576 the moment typing
+   * started. Any later mode pick from the overflow menu passes `reenableAutoFocus`,
+   * which clears the flag and hands control back to the automatic rule.
+   */
+  const applyLayoutRatioPreset = useCallback((preset: LayoutRatioPreset) => {
+    const target = LAYOUT_RATIO_TARGETS[preset];
+    paneManualOverrideRef.current = markPaneManualOverride(
+      paneManualOverrideRef.current,
+      target.mode,
+    );
+    setLayoutPrefs((prev) => {
+      const next = withLayoutRatioPreset(prev, modality ?? null, preset);
+      saveWorkspaceLayoutPrefs(myUserId, next);
+      return next;
+    });
   }, [myUserId, modality]);
 
   /**
@@ -638,5 +672,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     enterViewerPaneFocus,
     handleOuterPanelLayout,
     resetToCalmLayout,
+    applyLayoutRatioPreset,
   };
 }

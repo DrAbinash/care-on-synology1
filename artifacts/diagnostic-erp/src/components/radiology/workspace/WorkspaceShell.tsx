@@ -6,7 +6,7 @@
 import { useRef, useState } from "react";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { PREVIEW_STRIP_PCT, readPreviewPrefs } from "@/lib/reportPreviewPrefs";
-import { modeLayoutState } from "@/lib/workspaceLayoutPrefs";
+import { mountReportPct } from "@/lib/workspaceLayoutPrefs";
 import type { RadiologyWorkspaceVm } from "./types";
 import { WorkspaceTopBar } from "./WorkspaceTopBar";
 import { WorklistPanel } from "./WorklistPanel";
@@ -448,19 +448,15 @@ export function WorkspaceShell({ vm }: { vm: RadiologyWorkspaceVm }) {
             ref={reportPanelRef}
             id="workspace-report"
             order={3}
-            // Split branch mounts at the SAVED reportPct (44 when none): with the
-            // queue on its 3% strip, viewer 53 + report 44 is the calm 55/45 of
-            // the remaining band. A hardcoded default is captured by the first
-            // library layout event and persisted over the saved one.
-            // Keep in step with DEFAULT_MODE_STATE.split and
-            // REPORTING_FOCUS_VIEWER_SHARE.
-            defaultSize={
-              showEmbeddedViewer
-                ? (layoutMode === "viewerFocus"
-                  ? (isMobile ? 9 : 32)
-                  : modeLayoutState(layoutPrefs, layoutMode).reportPct ?? 44)
-                : 82
-            }
+            // Mount size: the SAVED reportPct (mountReportPct — viewerFocus used
+            // to hardcode 32 here, which the first library layout event then
+            // persisted back over a splitter drag and over the Image Focus
+            // preset). Keep the sizes in step with DEFAULT_MODE_STATE and
+            // LAYOUT_RATIO_TARGETS.
+            defaultSize={mountReportPct(layoutPrefs, layoutMode, {
+              isMobile,
+              showEmbeddedViewer,
+            })}
             minSize={isMobile ? 8 : 28}
           >
             {/* OWNER DECISION 2026-11-01 — viewer left, editors middle, the live
