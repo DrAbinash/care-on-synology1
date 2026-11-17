@@ -17,6 +17,7 @@ import FrozenKeyImagesRail, {
   frozenKeyImagesQueryKey,
 } from "@/components/radiology/FrozenKeyImagesRail";
 import { keyImageRailShouldMount } from "@/lib/frozenKeyImageRailState";
+import { mountViewerPct } from "@/lib/workspaceLayoutPrefs";
 import { buildObservationKeyImageCaption } from "@/lib/keyImageCaption";
 import { describeKeyImageUploadFailure } from "@/lib/keyImageCaptureOutcome";
 import { viewportToAnchor } from "@/lib/observationAnchor";
@@ -499,7 +500,11 @@ export function ViewerColumn({ vm }: { vm: RadiologyWorkspaceVm }) {
                 ref={viewerPanelRef}
                 id="workspace-viewer"
                 order={2}
-                defaultSize={layoutMode === "viewerFocus" ? (isMobile ? 88 : 65) : 32}
+                // Mount size: the SAVED viewerPct for whichever mode is up
+                // (mountViewerPct — including viewerFocus, which until now
+                // hardcoded 65 and so re-persisted over both a splitter drag and
+                // the Image Focus preset on the next mount).
+                defaultSize={mountViewerPct(layoutPrefs, layoutMode, { isMobile })}
                 minSize={isMobile ? 45 : 22}
                 maxSize={isMobile ? 92 : 72}
               >

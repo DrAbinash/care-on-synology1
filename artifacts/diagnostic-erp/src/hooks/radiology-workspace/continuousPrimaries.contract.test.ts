@@ -228,34 +228,43 @@ describe("the live preview is a column beside the editors, not a pane under them
     expect(COLUMN).toContain("collapsedSize={PREVIEW_STRIP_PCT}");
   });
 
-  it("a preview he has never chosen is ON, and his width survives the next report", () => {
-    expect(readPreviewPrefs(null)).toEqual({ open: true, widthPct: 30 });
+  it("a preview he has never chosen is FOLDED, and his width survives the next report", () => {
+    // CALM LAYOUT 2026-11-16: the widest consumer of the report column no longer
+    // opens itself for a radiologist who has not asked for it. Only an explicit
+    // "1" — the strip's Expand — or "0" says otherwise; the absent v2 entry is the
+    // honest never-asked state, folded.
+    expect(readPreviewPrefs(null)).toEqual({ open: false, widthPct: 30 });
     const store = (items: Record<string, string>): Pick<Storage, "getItem"> => ({
       getItem: (k: string) => items[k] ?? null,
     });
+    expect(readPreviewPrefs(store({ "care.reportPreview.open.v2": "0" })).open).toBe(false);
+    expect(readPreviewPrefs(store({ "care.reportPreview.open.v2": "1" })).open).toBe(true);
+    // The v1 key is deliberately not read: its absent-means-open rule cannot express
+    // "nobody chose", and honouring it would re-open the preview the new default folds.
+    expect(readPreviewPrefs(store({ "care.reportPreview.open": "1" })).open).toBe(false);
     expect(readPreviewPrefs(store({ "care.reportPreview.open": "0" })).open).toBe(false);
-    expect(readPreviewPrefs(store({ "care.reportPreview.open": "1" })).open).toBe(true);
     expect(readPreviewPrefs(store({ "care.reportPreview.width": "40" })).widthPct).toBe(40);
     // localStorage answers `null` for a key that was never written, and
     // `Number(null)` is 0 — a finite number — so reading the width that way seats the
     // column at the MINIMUM on every radiologist's first report.
-    expect(readPreviewPrefs(store({}))).toEqual({ open: true, widthPct: 30 });
+    expect(readPreviewPrefs(store({}))).toEqual({ open: false, widthPct: 30 });
     expect(readPreviewPrefs(store({ "care.reportPreview.width": "" })).widthPct).toBe(30);
     // Garbage and out-of-range values fall back rather than seating a slit or a column
     // wider than the report group.
     expect(readPreviewPrefs(store({ "care.reportPreview.width": "abc" })).widthPct).toBe(30);
+    expect(clampPreviewPaneWidthPct(1)).toBe(18);
     expect(clampPreviewPaneWidthPct(1)).toBe(18);
     expect(clampPreviewPaneWidthPct(90)).toBe(45);
     // A storage that throws (private mode) is not allowed to fail the panel.
     const hostile: Pick<Storage, "getItem"> = {
       getItem() { throw new Error("SecurityError"); },
     };
-    expect(readPreviewPrefs(hostile)).toEqual({ open: true, widthPct: 30 });
+    expect(readPreviewPrefs(hostile)).toEqual({ open: false, widthPct: 30 });
 
     // And the write half: only the two known keys, and a refusal is swallowed.
     const written: Record<string, string> = {};
     writePreviewPref(PREVIEW_OPEN_KEY, "0", { setItem: (k: string, v: string) => { written[k] = v; } });
-    expect(written).toEqual({ "care.reportPreview.open": "0" });
+    expect(written).toEqual({ "care.reportPreview.open.v2": "0" });
     expect(() => writePreviewPref(PREVIEW_WIDTH_KEY, "34", {
       setItem() { throw new Error("QuotaExceeded"); },
     })).not.toThrow();

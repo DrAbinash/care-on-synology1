@@ -58,16 +58,20 @@ describe("reportingPaneFocus viewport policy", () => {
 });
 
 describe("outerPanelPercents — Reporting Focus ↔ Viewer Focus", () => {
-  it("A: Reporting Focus ≈ viewer 1/3, report 2/3 with queue collapsed", () => {
+  it("A: Reporting Focus ≈ calm 55/45 of the queue-free band, queue collapsed", () => {
+    // CALM LAYOUT 2026-11-16: the old ~1/3 : 2/3 split priced the DICOM viewer at
+    // 381-614px on clinic laptops — too narrow to read an MR series. 55/45 of the
+    // 97% band left once the queue sits on its strip is 53/44.
     const p = outerPanelPercents({ bias: "reporting", queueCollapsed: true });
     expect(p.queue).toBe(3);
     expect(p.viewer + p.report).toBe(97);
     expect(p.viewer / 97).toBeCloseTo(REPORTING_FOCUS_VIEWER_SHARE, 1);
-    expect(p.report).toBeGreaterThanOrEqual(60);
-    expect(p.viewer).toBeLessThanOrEqual(40);
-    // Clinical laptop targets
-    expect(p.report).toBeGreaterThanOrEqual(63);
-    expect(p.report).toBeLessThanOrEqual(70);
+    expect(p.viewer).toBeGreaterThanOrEqual(50);
+    expect(p.viewer).toBeLessThanOrEqual(56);
+    expect(p.report).toBeGreaterThanOrEqual(41);
+    expect(p.report).toBeLessThanOrEqual(47);
+    // The viewer must stay clinically wider than the report column it feeds.
+    expect(p.viewer).toBeGreaterThan(p.report);
   });
 
   it("B: Viewer Focus ≈ viewer 2/3, report 1/3", () => {

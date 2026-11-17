@@ -7,6 +7,7 @@ import type { RadiologyWorkspaceVm } from "./types";
 import {
   ResizableHandle, ResizablePanel,
 } from "@/components/ui/resizable";
+import { LEFT_COLLAPSED_PCT, modeLayoutState } from "@/lib/workspaceLayoutPrefs";
 import { WorklistStrip, type ReadingQueueDatePreset, type ReadingQueueSort } from "@/components/radiology/zai-workspace/worklist-strip";
 import {
   Lock, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, Pause, Clock, Sparkles, ShieldCheck,
@@ -427,7 +428,15 @@ export function WorklistPanel({ vm }: { vm: RadiologyWorkspaceVm }) {
           <ResizablePanel
             id="workspace-queue"
             order={1}
-            defaultSize={18}
+            // Mounts at the SAVED mode state, not a hardcoded 18: a hardcoded
+            // default is captured by the first library layout event and
+            // persisted over the saved one, so the collapsed queue came back
+            // expanded on every reload (and a reset survived only one mount).
+            defaultSize={
+              modeLayoutState(layoutPrefs, layoutMode).leftCollapsed
+                ? LEFT_COLLAPSED_PCT
+                : modeLayoutState(layoutPrefs, layoutMode).left
+            }
             minSize={12}
             maxSize={26}
             collapsible

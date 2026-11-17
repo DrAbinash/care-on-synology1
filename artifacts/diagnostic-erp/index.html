@@ -12,9 +12,16 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.json" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- No remote font link here, on purpose (2026-11-16). A render-blocking
+         stylesheet on Google's font CDN was the last thing between the staff and
+         a blank white page when the WAN link died: the app shell loads from the
+         NAS, but the browser stalls first paint on a font CSS it cannot resolve.
+         Inter is self-hosted from src/fonts/inter and declared in src/index.css
+         instead. Do not re-add a remote font here — an offline ERP is exactly
+         what this file is supposed to survive. The two CDN hostnames are
+         deliberately not spelled out in this file or in that stylesheet, because
+         the pre-flight check greps both files and the built dist for them, and a
+         comment would make the gate look red when nothing is wrong. -->
   </head>
   <body>
     <div id="root"></div>

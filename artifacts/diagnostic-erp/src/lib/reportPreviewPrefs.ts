@@ -14,8 +14,18 @@
  * Read once at mount, written when he moves it. Storage that is missing or refuses
  * (private mode, a harness with no `window`) falls back to the defaults instead of
  * failing the panel — the preview is a viewing aid, never a dependency.
+ *
+ * CALM LAYOUT 2026-11-16: the open key is versioned (`.v2`) and its absent value
+ * flips from open to folded. Two reasons. The rendered preview is the widest
+ * consumer of the report column on a laptop — 30% of it by default — and before a
+ * radiologist has ever asked for it, it is covering editor they did not choose to
+ * shrink. And the v1 key cannot express "nobody chose": `rawOpen !== "0"` reads an
+ * absent entry as open, so a default-folded build would re-open itself for every
+ * v1 user on first paint. A new key gives the fold an honest never-asked state;
+ * the v1 entry is intentionally not carried over — reopening the preview is one
+ * click on the strip, and it then persists exactly as before.
  */
-export const PREVIEW_OPEN_KEY = "care.reportPreview.open";
+export const PREVIEW_OPEN_KEY = "care.reportPreview.open.v2";
 export const PREVIEW_WIDTH_KEY = "care.reportPreview.width";
 
 /** Percent of the report column group, not of the window: the queue and the viewer
@@ -73,12 +83,12 @@ export function readPreviewPrefs(
     // not the smallest pane.
     rawWidth = num(storage?.getItem(PREVIEW_WIDTH_KEY));
   } catch {
-    return { open: true, widthPct: DEFAULT_PREVIEW_PANE_PCT };
+    return { open: false, widthPct: DEFAULT_PREVIEW_PANE_PCT };
   }
   return {
-    // Absent means never-collapsed: the preview must be on for the radiologist who
-    // has not been asked about it yet.
-    open: rawOpen !== "0",
+    // Absent means never-asked: the calm default is folded, and only an explicit
+    // "1" (he clicked the strip open) or "0" (he folded it himself) says otherwise.
+    open: rawOpen === "1",
     widthPct: Number.isFinite(rawWidth) ? clampPreviewPaneWidthPct(rawWidth) : DEFAULT_PREVIEW_PANE_PCT,
   };
 }

@@ -134,20 +134,29 @@ describe("the build-identity job fits the build it actually runs (measured 2026-
   });
 });
 
-describe("the Vitest step cap fits the suite that actually runs (measured 2026-10-15)", () => {
-  // main at 1841668b, run 38698375279: the step started 07:24:21, printed
-  // `Test Files  1037 passed | 5 skipped` / `Tests  13507 passed | 17 skipped` at
-  // 07:34:29 — 10 min 8 s — and was then killed by the 10-minute cap. Eight seconds
-  // of headroom on a fully passing suite. That is not a gate: a red run that really
-  // means "green but long" teaches everyone to ignore red, and it hides every genuine
-  // failure behind a clock. Sized at 2x the measured duration, not at a round number.
-  const MEASURED_SECONDS = 608;
+describe("the Vitest step cap fits the suite that actually runs (measured 2026-11-17)", () => {
+  // Re-measured from the Actions steps API (completed_at − started_at) across the
+  // twelve most recent passing `main` runs: 810, 859, 888, 900, 931, 1005, 1020,
+  // 1175, 1293, 1299, 1306, 1477 s. The old constant (608 s, main at 1841668b, run
+  // 38698375279, 2026-10-15) had gone stale by a factor of two as the suite grew,
+  // and the cap sized against it — 22 min — was then only 14 s above the slowest
+  // suite that still went green (run 43621090839 at `2d8717e734`). Two runs were
+  // subsequently KILLED at 1333 s with zero failing tests: PR #1387's head run
+  // 43939656413 attempt 4, and run 44106726009 on `main` at `3d0c8c297` (PR #1391),
+  // which left `main` red for two hours over a clock. The 30-min cap that replaced
+  // it was itself tight: the first run under it, 44131380018 at `312c43b27`, took
+  // 1477 s and left only 323 s of slack — which is how a constant stops being a
+  // measurement and starts being a lucky number. So the floor is the slowest
+  // measured PASSING suite plus eight minutes of runner-variance headroom, and it
+  // has to be re-measured whenever the spread moves, not re-used forever.
+  const MEASURED_SLOWEST_PASS_SECONDS = 1477;
+  const RUNNER_VARIANCE_HEADROOM_SECONDS = 8 * 60;
   const vitestStep = Number(yml.match(/Vitest suite[\s\S]*?timeout-minutes:\s*(\d+)/)?.[1] ?? 0);
 
-  it("exists and leaves double the measured passing duration", () => {
+  it("exists and outlasts the slowest measured passing suite by the headroom margin", () => {
     expect(vitestStep, "the Vitest step has no timeout cap at all").toBeGreaterThan(0);
-    expect(vitestStep * 60, "cap below 2x the measured duration of a passing suite")
-      .toBeGreaterThanOrEqual(2 * MEASURED_SECONDS);
+    expect(vitestStep * 60, "cap within 8 min of the slowest measured passing suite")
+      .toBeGreaterThanOrEqual(MEASURED_SLOWEST_PASS_SECONDS + RUNNER_VARIANCE_HEADROOM_SECONDS);
   });
 
   it("is not preempted by the job cap, which would reintroduce the same clock", () => {
