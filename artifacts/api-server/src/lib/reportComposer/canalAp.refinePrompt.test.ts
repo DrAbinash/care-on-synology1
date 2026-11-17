@@ -31,6 +31,7 @@ vi.mock("./resolveSelectedKeyImages", () => ({
 }));
 vi.mock("./visionCapability", () => ({
   assertVisionCapableModel: vi.fn(async () => ({ ok: true as const })),
+  suggestVisionCapableLocalModels: vi.fn(async () => [] as string[]),
   __resetVisionCapabilityCacheForTests: vi.fn(),
 }));
 vi.mock("@workspace/ai-providers", async () => {
