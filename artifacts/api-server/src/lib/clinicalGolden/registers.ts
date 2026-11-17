@@ -134,16 +134,23 @@ export const UNDETECTED_DEFECTS: Record<string, UndetectedEntry> = {
   },
 
   // ── wrong level ──
-  // Two of the three left this register when Q120 paired the levels by finding
-  // rather than reading one level from each section: a cervical C5-C6 herniation
-  // summarised as C6-C7, and a lumbar L4-L5 extrusion summarised as L5-S1, are now
-  // both recorded by the server and printed by the workstation in the same words.
-  "whole-spine.wrong-level": {
-    class: "level",
-    harm: "The conus level is the tethering question; moving it changes the neurosurgical decision.",
-    mechanism:
-      "The defect moves a level INSIDE the Findings ('the conus at the L1 level' becomes L4) and the Impression names no level at all — it says 'no focal vertebral lesion or cord abnormality on this limited screening study'. Q120 is a Findings-vs-Impression comparison and needs a level on both sides for one finding, so there is nothing for it to pair. What would see this is a check that the conus sits at a plausible level in the first place, which is a clinical-knowledge rule rather than a consistency one.",
-  },
+  // This whole class is empty now. Two of the three left when Q120 paired the levels by
+  // finding rather than reading one level from each section: a cervical C5-C6 herniation
+  // summarised as C6-C7, and a lumbar L4-L5 extrusion summarised as L5-S1, are now both
+  // recorded by the server and printed by the workstation in the same words. The third,
+  // `whole-spine.wrong-level`, left when the Composer's whole-report conservation advisory
+  // started reading the selected ledger rows against the draft they produced
+  // (`unrepresentedSelectedObservations`, validateOutput.ts): moving the conus from L1 to
+  // L4 leaves no sentence covering the row at its level, so the draft is now charged with
+  // the row it lost — `warn:Selected findings that are not in this draft: cord.`.
+  // The signal is genuine and level-driven (it is a delta: the same case's correct report
+  // stays silent, which is what the noise-floor ratchet below proves), but its WORDING is
+  // coarser than the harm. The advisory says a finding is missing; the finding is present
+  // at the wrong level. A radiologist reading it is still told to look at the conus, which
+  // is the point of the check, and it is a warning rather than a blocker — so a wrong
+  // level remains possible to accept unseen, and the clinical-knowledge rule the original
+  // mechanism note asked for (does the conus sit at a plausible level at all?) is still
+  // nobody. Recorded here so closing the register is not read as closing the question.
 
   // ── findings/impression contradiction ──
   // This class no longer appears below: the shared clinical vocabulary in
@@ -159,16 +166,22 @@ export const UNDETECTED_DEFECTS: Record<string, UndetectedEntry> = {
     mechanism:
       "Q007 and measurement_mutation both reason from measurements that EXIST. Nothing checks that a number appearing in the text was ever supplied, so an invented value is invisible by construction.",
   },
-  "mrcp-stone.measurement-altered": {
-    class: "measurement",
-    harm: "The duct diameter decides obstruction versus normal variation.",
-    mechanism:
-      "The composer's alteration guard applies only when the scaffold holds exactly ONE measurement token ('if (inputMeasurements.size === 1)', validateOutput.ts:322). This report carries two (9 mm and 14 mm), so changing one is unchecked.",
-  },
+  // `mrcp-stone.measurement-altered` left this register with the Composer's whole-report
+  // conservation advisory: altering the duct diameter leaves no sentence covering the
+  // selected `cbd dilatation` row, and the draft is now charged with it
+  // (`warn:Selected findings that are not in this draft: cbd dilatation.`). That is the
+  // single-measurement restriction (`inputMeasurements.size === 1`) being worked around by
+  // a different gate, not lifted — and the closure is measured as inconsistent, which is
+  // why the entry beside it stays. The CT subdural case alters a number that its ledger
+  // rows never named, so nothing is unrepresented and nothing is said: an altered
+  // measurement that the structured observations never carried is still invisible. The
+  // general rule the corpus is still waiting for is one that reads a number in the prose
+  // against the number the ledger holds, whichever gate supplied it.
   "ct-brain-subdural.measurement-altered": {
     class: "measurement",
     harm: "Shift and thickness are the operative thresholds.",
-    mechanism: "Same single-measurement restriction as mrcp-stone.measurement-altered.",
+    mechanism:
+      "The composer's alteration guard applies only when the scaffold holds exactly ONE measurement token ('if (inputMeasurements.size === 1)', validateOutput.ts:322). The conservation advisory does not catch it either: the altered values are not carried by any selected observation row, so no row goes unrepresented when they change.",
   },
 
   // ── laterality ──
