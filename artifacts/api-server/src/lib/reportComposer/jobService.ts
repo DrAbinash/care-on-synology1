@@ -34,6 +34,7 @@ import {
   withJobEnvelopes,
 } from "./types";
 import { computeSnapshotHashes, dedupeObservations, isComposeJobStale, requestScopeOf, summarizeSources, type ComposerRequestScope } from "./snapshot";
+import { resolveComposeIntent } from "./composeIntent";
 import { runReportComposer } from "./composeEngine";
 import {
   recordImageSendAudit,
@@ -91,6 +92,22 @@ export type EnqueueComposeArgs = {
    * no pixels, so recording a consent for one would be noise on the row.
    */
   imageConsent?: ImageConsentContract;
+  /**
+   * `"auto"` = CARE, not the radiologist, picked the drafting mode for this
+   * request (the reporting screen's unified button). The value is read from the
+   * request but decided here: an absent or unrecognized hint stays `explicit`,
+   * because a workstation must not be able to hand the server its clinical
+   * judgement by forgetting a field, and the server's own answer is what the job
+   * row carries.
+   */
+  modeSourceHint?: unknown;
+  /**
+   * `"auto"` = no human pressed a button; CARE proposed this draft because the
+   * clinic switched Auto compose on. Nothing downstream re-derives it, and the
+   * clinic setting is re-read HERE — at the HTTP boundary, while a session still
+   * exists — because the worker that runs the job has none.
+   */
+  dispatchHint?: unknown;
 };
 
 export type EnqueueComposeResult =
@@ -158,6 +175,7 @@ async function loadPersistedReportToken(reportId: number | null | undefined): Pr
 
 async function getComposerSettings(): Promise<{
   backgroundEnabled: boolean;
+  autoCompose: boolean;
   concurrency: number;
   retentionDays: number;
 }> {
@@ -165,6 +183,7 @@ async function getComposerSettings(): Promise<{
     const [row] = await db
       .select({
         backgroundEnabled: clinicSettingsTable.reportComposerBackgroundEnabled,
+        autoCompose: clinicSettingsTable.reportComposerAutoCompose,
         concurrency: clinicSettingsTable.reportComposerConcurrency,
         retentionDays: clinicSettingsTable.reportComposerSnapshotRetentionDays,
       })
@@ -173,11 +192,17 @@ async function getComposerSettings(): Promise<{
       .limit(1);
     return {
       backgroundEnabled: row?.backgroundEnabled !== false,
+      // The opposite default from the row above, on purpose. `backgroundEnabled`
+      // gates a feature the clinic has been running for months, so an unread
+      // settings row must not switch it off; `autoCompose` starts an AI job that
+      // nobody asked for with a keystroke nobody pressed, so an unread settings
+      // row must not start one. AI runs only when a human turned it on.
+      autoCompose: row?.autoCompose === true,
       concurrency: Math.max(1, Math.min(3, Number(row?.concurrency ?? 1))),
       retentionDays: Math.max(1, Math.min(90, Number(row?.retentionDays ?? 14))),
     };
   } catch {
-    return { backgroundEnabled: true, concurrency: 1, retentionDays: 14 };
+    return { backgroundEnabled: true, autoCompose: false, concurrency: 1, retentionDays: 14 };
   }
 }
 
@@ -224,6 +249,89 @@ export async function enqueueComposeJob(args: EnqueueComposeArgs): Promise<Enque
     snapshot.aiMode = "TEXT_ONLY";
     snapshot.selectedKeyImages = [];
   }
+
+  // ── WHO CHOSE THE MODE, AND WHO CHOSE TO ASK AT ALL ───────────────────────
+  // Both answers belong to this service, so both are taken from the enqueue
+  // arguments and the client's own copy is dropped. A snapshot that could carry
+  // its own `dispatch` would let a workstation label a button press as an
+  // automatic proposal — or an automatic proposal as a button press — and the
+  // audit row would record the claim rather than the event.
+  const modeSource = args.modeSourceHint === "auto" ? "auto" : "explicit";
+  const dispatch = args.dispatchHint === "auto" ? "auto" : "manual";
+  delete snapshot.modeSource;
+  delete snapshot.dispatch;
+
+  if (dispatch === "auto") {
+    if (!settings.autoCompose) {
+      return {
+        ok: false,
+        error:
+          "Auto compose is switched off in AI Reporting Settings, so this draft was not started.",
+        code: "auto_not_enabled",
+      };
+    }
+    if (jobKind !== "FULL_REPORT") {
+      // Mode A can only sensibly propose a whole-report draft; an automatic
+      // micro-edit would rewrite a selection nobody was looking at.
+      return {
+        ok: false,
+        error: "Auto compose applies to whole-report drafts only.",
+        code: "auto_not_applicable",
+      };
+    }
+    // An automatic draft reads text. Frozen key images are chosen by a person,
+    // so nobody having chosen them means they are not sent — and the mode is
+    // forced rather than merely suggested, because the alternative is a pixel
+    // egress decided by a debounce timer.
+    snapshot.aiMode = "TEXT_ONLY";
+    snapshot.selectedKeyImages = [];
+  }
+
+  const intent = resolveComposeIntent(snapshot);
+  if (modeSource === "auto" && jobKind === "FULL_REPORT" && dispatch === "manual") {
+    // The unified button: CARE answers "what kind of draft does this study
+    // need?" from the frozen snapshot, which is the one moment the Mode radio's
+    // two choices become one action. An explicit mode selection is a human
+    // instruction and is never rewritten here (it still records `intent`, so the
+    // row says whether the human and CARE agreed).
+    snapshot.aiMode = intent.aiMode;
+    if (intent.aiMode === "TEXT_ONLY") snapshot.selectedKeyImages = [];
+  }
+  snapshot.modeSource = modeSource;
+  snapshot.dispatch = dispatch;
+
+  if (
+    jobKind === "FULL_REPORT" &&
+    intent.basis === "nothing_to_compose" &&
+    (modeSource === "auto" || dispatch === "auto")
+  ) {
+    // Neither prose nor observations nor an image: there is no subject for a model
+    // to write about, and a fluent draft over an empty report is the invention this
+    // refusal exists to prevent.
+    //
+    // The gate is on the passes CARE starts for itself, and deliberately not on a
+    // human's explicit request. Composing into an empty report is legacy composer
+    // behaviour with live contracts of its own (`composePersistence.request.test.ts`
+    // 23 and 25 both enqueue `findings: ""` to prove the EMPTY_REPORT_TOKEN
+    // baseline and the worklist-mismatch refusal), and legacy AI stays available
+    // until something verified replaces it. What is new is that an inference or a
+    // timer cannot make that call on someone's behalf: when CARE chose the mode, or
+    // when nobody pressed anything, an empty report is refused and named, because
+    // "I could not tell what to draft" is an honest answer and a generated normal
+    // for a study nobody has written into is not.
+    return {
+      ok: false,
+      // Two refusals with one reason and different evidence. The template case
+      // needs naming separately: the radiologist is staring at a Findings box full
+      // of text, and "this report has no findings" reads as a malfunction rather
+      // than as a statement about who wrote that text.
+      error: intent.templateProseOnly
+        ? "Nothing to compose yet — this report so far holds only the auto-inserted normal template, with no findings, observations or selected images of its own."
+        : "Nothing to compose yet — this report has no findings, observations or selected images for AI to work from.",
+      code: "nothing_to_compose",
+    };
+  }
+
   if (snapshot.aiMode === "SELECTED_IMAGES") {
     const refs = snapshot.selectedKeyImages ?? [];
     if (refs.length === 0) {

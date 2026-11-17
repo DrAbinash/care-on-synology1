@@ -18,6 +18,7 @@ import {
 import { retireDeclaredBaselines } from "./baselineRetirement";
 import { deterministicComposeFromSnapshot } from "./deterministicCompose";
 import { deterministicFallbackReason } from "./composeDisplay";
+import { composeIntentEvidence, resolveComposeIntent } from "./composeIntent";
 import { buildCareSystemPrompt, CARE_PERSONA_VERSION } from "./persona";
 import {
   buildRadiologistDraftContext,
@@ -353,6 +354,30 @@ export function buildUserPrompt(
           `Say explicitly that these were not reviewed. Do NOT describe or infer their content.`
         : "") +
       `\nDo NOT claim complete MRI review. Absence on these frames is not proof of normality.`;
+
+    // ONE ACTION, TWO SOURCES. When the study carries both a narrative and
+    // pictures, the draft is a comparison, and a comparison has three honest
+    // outcomes per finding — the image shows it, the image does not show it, or
+    // the image says something else. Without that split the model merges two
+    // sources into one fluent paragraph and the radiologist cannot tell whether
+    // "no herniation" came from the frames it saw or from the words it was
+    // handed, which is the exact way a selected-image draft becomes a normal
+    // report nobody reviewed.
+    const intent = resolveComposeIntent(snapshot);
+    if (intent.basis === "findings_and_images") {
+      prompt +=
+        `\n\nBOTH SOURCES PRESENT — RECONCILE THEM, DO NOT BLEND THEM. For each finding state which` +
+        ` side it came from and whether the two agree:` +
+        `\n- IMAGE-CONFIRMED: visible on the frames provided (name the frame or keyImageId).` +
+        `\n- RADIOLOGIST-PROVIDED, NOT VISIBLE HERE: recorded in the observations or narrative but not` +
+        ` demonstrable on the frames provided — keep it, do not contradict it.` +
+        `\n- DISCREPANCY: the frames provided disagree with a recorded finding — say plainly what each` +
+        ` side says and which is better supported. Never silently drop either side.` +
+        `\nThese are a HAND-PICKED SUBSET of the study, not the whole examination: absence of a finding` +
+        ` on these frames is not evidence of normality, and an unmentioned observation must never be` +
+        ` written as resolved. Preserve every measurement, laterality, severity and level exactly as` +
+        ` recorded — those are the radiologist's data, not your inference.`;
+    }
   }
 
   return prompt;
@@ -453,6 +478,10 @@ export async function runReportComposer(opts: {
   const aiMode = effectiveAiMode(opts.kind, opts.snapshot);
   const baseProvenance: ComposerEvidenceProvenance = {
     aiMode,
+    // Recomputed here rather than copied from the request: this is the snapshot
+    // the run is about to be built from, so the row cannot record an intent that
+    // belongs to the browser's idea of the report.
+    composeIntent: composeIntentEvidence(opts.snapshot),
     personaVersion: CARE_PERSONA_VERSION,
     selectedKeyImageIds: (opts.snapshot.selectedKeyImages ?? []).map((r) => r.keyImageId),
     imagesLoaded: 0,

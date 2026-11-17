@@ -485,12 +485,23 @@ router.get("/settings", async (req, res): Promise<void> => {
   // technician pulled. Without this list the reporting picker can only offer
   // models CARE has heard of, which is the wrong authority for a local install.
   let knownOllamaTags: string[] = [];
+  // The clinic's own answer to "may CARE start an AI draft by itself". Read here
+  // because the reporting screen is where the promise is kept or broken, and this
+  // is the only AI route that screen is allowed to read; `enqueueComposeJob`
+  // re-reads the same column and refuses on its own side, so a cached `false`
+  // costs a click and a stale `true` costs nothing. Fail-closed: an unreadable
+  // settings row means no automatic draft, exactly like the column's own default.
+  let autoComposeEnabled = false;
   try {
     const [csRow] = await db
-      .select({ known: clinicSettingsTable.ollamaKnownModels })
+      .select({
+        known: clinicSettingsTable.ollamaKnownModels,
+        autoCompose: clinicSettingsTable.reportComposerAutoCompose,
+      })
       .from(clinicSettingsTable)
       .orderBy(desc(clinicSettingsTable.id))
       .limit(1);
+    autoComposeEnabled = csRow?.autoCompose === true;
     const parsed: unknown = JSON.parse(csRow?.known ?? "[]");
     if (Array.isArray(parsed)) {
       knownOllamaTags = parsed
@@ -595,6 +606,12 @@ router.get("/settings", async (req, res): Promise<void> => {
     providers: providersOut,
     promptTemplates: mergedTemplateNames,
     promptTemplatesByModality: dbTemplates,
+    // ONE boolean, and it is the clinic's own setting rather than anything about
+    // the study or the patient. The reporting screen needs it because "AI runs
+    // only when explicitly enabled" is a promise about this route's consumer:
+    // without it the workspace cannot know whether it may start a draft on its
+    // own. No key, no endpoint, no model list travels in this object.
+    composerSettings: { autoCompose: autoComposeEnabled },
   });
 });
 
