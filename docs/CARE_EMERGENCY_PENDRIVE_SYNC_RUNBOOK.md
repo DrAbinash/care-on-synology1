@@ -107,15 +107,16 @@ The bill *numbers* do collide. Both sticks derive the sequence from their own st
 
 Therefore, when a second stick is issued:
 
-- Give each device a disjoint number range. `formatEmgBillNumber()` accepts seq **1–99999** padded to 5 digits, so no contract change is needed — stick A keeps the default low range, stick B starts at `1000`, stick C at `2000`, and so on (that per-device offset is the pending stick-side work; see the note below).
-- Record in this table which device owns which range, plus its build stamp:
+- Give each device a disjoint number range with the stick's own admin field, **"First bill number on this stick (two sticks: 1000, 2000 …)"** in the "Against CARE" card (stored as `bill_seq_start`, 0 or 1–99999). `formatEmgBillNumber()` accepts seq **1–99999** padded to 5 digits, so no wire contract changed: stick A keeps the default `0`, stick B is set to `1000`, stick C to `2000`.
+- The field is a **floor, not a partition.** It decides only where the day's sequence starts; nothing stops stick A from reaching `-01000` on a day it bills a thousand patients. The ranges below are an agreement between the people at the desks, not something CARE or the stick enforces.
+- Record in this table which device owns which range, plus both build stamps:
 
-| Stick | PC / desk | EMG sequence range | care.pathCommit | Issued |
-| --- | --- | --- | --- | --- |
-| A (in drawer) | Bill desk PC 1 | default (starts 1) | `a99f6bdd` | 2026-11-17 |
-| B — not yet issued | Bill desk PC 2 | must start at 1000 | — | — |
+| Stick | PC / desk | First bill number | Agreed EMG range on a day | stick `repoCommit` | `care.pathCommit` | Issued |
+| --- | --- | --- | --- | --- | --- | --- |
+| A (in drawer) | Bill desk PC 1 | `0` (default) | `-00001`…`-00999` | `9cfcc75c` | `338a5336` | 2026-11-18 |
+| B — not yet issued | Bill desk PC 2 | `1000` | `-01000`…`-01999` | — | — | — |
 
-Until the stick itself can be told where its sequence starts, **run only one stick at a time.**
+The field is honoured only by a stick packed from `disaster-care-erp-pendrive` `1aa6e83` (2026-11-18) or later; an older build has no such field and starts at `-00001` no matter what this table says. So before two sticks bill on two PCs at the same time, read `E:/BUILD.json` on both (§"Is my stick current?") and check each `repoCommit`. If either stick is older than that build, **run only one stick at a time.**
 
 ## What a stale stick does and does not do
 
