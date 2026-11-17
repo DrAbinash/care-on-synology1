@@ -1,13 +1,18 @@
 /**
  * Hook: Background AI Report Composer — enqueue, poll, reopen, apply via store.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { useWorkspace } from "@/lib/zai-workspace/store";
 import { reportComposerApi, type JobKind } from "@/lib/reportComposer/api";
 import { composerApplyGate, composerApplyOutcome } from "@/lib/composerApplyGate";
 import { readWorkspaceClinicalTexts } from "@/lib/zai-workspace/workspaceClinicalTexts";
 import { deriveComposeObservations } from "@/lib/reportComposer/composeObservations";
+import {
+  resolveComposeIntent,
+  type ComposeIntent,
+  type ComposeModeChoice,
+} from "@/lib/reportComposer/composeIntent";
 import {
   buildComposerInputPreview,
   type ComposerInputPreview,
@@ -27,6 +32,62 @@ import {
 } from "@/lib/reportComposer/types";
 
 const POLL_MS = 2000;
+
+/** What the composer panel's Mode control can ask for. `AUTO` is the unified
+ *  action: one button, and CARE decides what kind of draft this study needs.
+ *  Declared next to the resolver so the panel and this hook cannot hold two
+ *  different answers to "what can the radio be set to". */
+export type { ComposeModeChoice };
+
+/** A mode a snapshot can actually carry — `AUTO` is a question about the
+ *  snapshot, never a value inside it. */
+type ComposeSnapshotMode = "TEXT_ONLY" | "SELECTED_IMAGES";
+
+/** Only a whole-report draft may have its mode decided by CARE. Every other kind
+ *  is a text operation by definition — the same list `enqueueComposeJob` pins on
+ *  the server (`textOnlyKinds`), stated here as the question the UI asks. */
+const autoCapableKind = (kind?: string | null): boolean =>
+  (kind ?? "FULL_REPORT") === "FULL_REPORT";
+
+/**
+ * Put the mode and the image list into a snapshot together, because they are one
+ * decision and not two fields, and hand back the reasoning alongside it.
+ *
+ * `AUTO` is answered by the same rule the server re-runs when the request declared
+ * `modeSource: "auto"` — which is the only reason the browser is allowed to have an
+ * opinion at all: the wire carries the DECISION, the panel's radio carries the
+ * permission to make it. An explicit choice is taken at face value and never
+ * rewritten, because a radiologist's instruction outranks a heuristic. The intent
+ * is still returned in that case, because a label that describes what the report
+ * contains is true whatever the radio says.
+ *
+ * The image list rides along with the answer rather than being read separately, and
+ * that is the load-bearing half. A text-only freeze stores NO key images, so any
+ * recomputation that hashed the live list anyway would produce a different
+ * `inputHash` for a report nobody had changed — and a READY draft would arrive
+ * flagged STALE purely because the radio was left on automatic. Both freshness
+ * recomputations (the READY poll and the pre-Apply re-check) come through here for
+ * exactly that reason, and both pin the job's OWN kind: a Refine or a micro-edit is
+ * a text operation whatever the radio says.
+ */
+function applyComposeMode(
+  base: ComposerInputSnapshot,
+  requested: ComposeModeChoice,
+  selectedKeyImages: NonNullable<ComposerInputSnapshot["selectedKeyImages"]>,
+): { snapshot: ComposerInputSnapshot; intent: ComposeIntent } {
+  const probe: ComposerInputSnapshot = { ...base, selectedKeyImages };
+  const intent = resolveComposeIntent(probe);
+  const aiMode: ComposeSnapshotMode = requested === "AUTO" ? intent.aiMode : requested;
+  return {
+    snapshot: {
+      ...probe,
+      aiMode,
+      selectedKeyImages: aiMode === "SELECTED_IMAGES" ? selectedKeyImages : [],
+    },
+    intent,
+  };
+}
+
 
 export function useReportComposer(opts: {
   worklistId: number | null;
@@ -54,8 +115,18 @@ export function useReportComposer(opts: {
    * Source: resolvePrintedReportTitle(appliedFormatReportTitle, fallback). */
   reportTitle?: string;
   isFinalized: boolean;
-  /** TEXT_ONLY (default) or SELECTED_IMAGES. */
-  aiMode?: "TEXT_ONLY" | "SELECTED_IMAGES";
+  /**
+   * `TEXT_ONLY` (draft from what was written) or `SELECTED_IMAGES` (draft with the
+   * frozen key images). `AUTO` is the unified action: CARE derives which of the two
+   * this study needs from the snapshot itself, exactly as the server does when the
+   * request says `modeSource: "auto"`.
+   *
+   * AUTO is honoured only for a whole-report draft. Every other job kind is a
+   * text-only operation by definition — an automatic micro-edit would rewrite a
+   * selection nobody was looking at — so those still pin `TEXT_ONLY` here and send
+   * no `modeSource` at all.
+   */
+  aiMode?: "TEXT_ONLY" | "SELECTED_IMAGES" | "AUTO";
   /** Radiologist AI-selected frozen key images (IDs + metadata; never base64). */
   selectedKeyImages?: ComposerInputSnapshot["selectedKeyImages"];
   /**
@@ -99,6 +170,13 @@ export function useReportComposer(opts: {
   onJobReady?: () => void;
 }) {
   const { toast } = useToast();
+  /**
+   * What the panel's Mode control is asking for. Absent means `AUTO`, which is the
+   * reporting screen's shipped default — not a licence for a browser to guess: the
+   * guess is CARE's documented rule (`resolveComposeIntent`), the server re-runs it
+   * on the freeze it receives, and its answer is the one that executes.
+   */
+  const requestedMode: ComposeModeChoice = opts.aiMode ?? "AUTO";
   const [job, setJob] = useState<ComposeJobView | null>(null);
   const [busy, setBusy] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -160,26 +238,34 @@ export function useReportComposer(opts: {
           // identical on client and server (mirrored verbatim in
           // api-server/src/lib/reportComposer/snapshot.ts).
           const liveObservations = deriveComposeObservations(appliedPathologyPatches);
-          const liveSnapshot: ComposerInputSnapshot = {
-            modality: opts.modality,
-            region: opts.region,
-            regions: opts.regions,
-            bodyPart: opts.bodyPart,
-            family: opts.family,
-            spineSegment: opts.spineSegment,
-            studyType: opts.studyType,
-            protocol: opts.protocol,
-            reportTitle: opts.reportTitle,
-            clinicalHistory: clinicalHistoryText,
-            technique: techniqueText,
-            findings: findingsText,
-            impression: impressionText,
-            recommendation: recommendationText,
-            observations: liveObservations,
-            jobKindHint: res.job.jobKind ?? "FULL_REPORT",
-            aiMode: opts.aiMode ?? "TEXT_ONLY",
-            selectedKeyImages: opts.selectedKeyImages ?? [],
-          };
+          const liveDecision = applyComposeMode(
+            {
+              modality: opts.modality,
+              region: opts.region,
+              regions: opts.regions,
+              bodyPart: opts.bodyPart,
+              family: opts.family,
+              spineSegment: opts.spineSegment,
+              studyType: opts.studyType,
+              protocol: opts.protocol,
+              reportTitle: opts.reportTitle,
+              clinicalHistory: clinicalHistoryText,
+              technique: techniqueText,
+              findings: findingsText,
+              impression: impressionText,
+              recommendation: recommendationText,
+              observations: liveObservations,
+              // Freshness is a question about THIS job, so it is answered with
+              // THIS job's kind: a Refine draft is a text operation even while the
+              // radio reads "Draft with Selected Images", and hashing the job's
+              // frozen text against a live image list made it look edited when
+              // nothing had been.
+              jobKindHint: res.job.jobKind ?? "FULL_REPORT",
+            },
+            autoCapableKind(res.job.jobKind) ? requestedMode : "TEXT_ONLY",
+            opts.selectedKeyImages ?? [],
+          );
+          const liveSnapshot: ComposerInputSnapshot = liveDecision.snapshot;
           // The four fields above are what this tab can still see. The job also
           // remembers the instruction and the selection it was built from, which
           // `inputHash` covers and this tab no longer holds — so they come back
@@ -350,8 +436,6 @@ export function useReportComposer(opts: {
         recommendation: fieldProvenance.recommendation as Record<string, string[]> | undefined,
       },
       jobKindHint: jobKind ?? "FULL_REPORT",
-      aiMode: opts.aiMode ?? "TEXT_ONLY",
-      selectedKeyImages: opts.selectedKeyImages ?? [],
       ...(opts.sessionProvider?.trim()
         ? {
             sessionProvider: opts.sessionProvider.trim(),
@@ -364,12 +448,20 @@ export function useReportComposer(opts: {
       ...(guidance ? { instruction: guidance } : {}),
       ...extra,
     };
-    const hashes = await computeSnapshotHashes(snap);
-    snap.clientRevisionHint = hashes.reportRevision;
-    return snap;
+    // The mode is decided LAST, from the finished freeze, so that a per-call
+    // `extra.aiMode` (Generate Impression pins text-only; a micro-edit pins it too)
+    // is what CARE reads rather than whatever the radio happened to show when this
+    // closure was made.
+    const { snapshot: decided } = applyComposeMode(
+      snap,
+      autoCapableKind(jobKind) ? (extra?.aiMode ?? requestedMode) : "TEXT_ONLY",
+      extra?.selectedKeyImages ?? opts.selectedKeyImages ?? [],
+    );
+    const hashes = await computeSnapshotHashes(decided);
+    return { ...decided, clientRevisionHint: hashes.reportRevision };
   }, [
     clinicalHistoryText, techniqueText, findingsText, impressionText, recommendationText,
-    fieldProvenance, appliedPathologyPatches, opts,
+    fieldProvenance, appliedPathologyPatches, opts, requestedMode,
   ]);
 
   // Bumped every time the clinical input changes, so an in-flight preview that raced a
@@ -412,45 +504,52 @@ export function useReportComposer(opts: {
     opts.sessionProvider, opts.sessionModel, selectedImageSignature,
   ]);
 
-  const enqueue = useCallback(async (jobKind: JobKind = "FULL_REPORT", extra?: Partial<ComposerInputSnapshot>) => {
+  const enqueue = useCallback(async (jobKind: JobKind = "FULL_REPORT", extra?: Partial<ComposerInputSnapshot>, hints?: { dispatch?: "auto" }) => {
     if (opts.isFinalized) {
       toast({ title: "Report finalized", description: "Composition not allowed.", variant: "destructive" });
       return null;
     }
-    const effectiveMode =
-      jobKind === "FULL_REPORT"
-        ? (extra?.aiMode ?? opts.aiMode ?? "TEXT_ONLY")
-        : "TEXT_ONLY";
-    if (effectiveMode === "SELECTED_IMAGES") {
-      const imgs = extra?.selectedKeyImages ?? opts.selectedKeyImages ?? [];
-      if (imgs.length === 0) {
-        toast({
-          title: "No AI-selected images",
-          description: "Select frozen key images for AI, or use Draft from Observations.",
-          variant: "destructive",
-        });
-        return null;
-      }
+    const choice: ComposeModeChoice = autoCapableKind(jobKind)
+      ? (extra?.aiMode ?? requestedMode)
+      : "TEXT_ONLY";
+    // Explicitly choosing images with none selected is a dead request, and the
+    // server would refuse it — but it refuses it in a sentence written for the
+    // wire. The radiologist pressed a control, so the control answers first.
+    if (choice === "SELECTED_IMAGES" && (extra?.selectedKeyImages ?? opts.selectedKeyImages ?? []).length === 0) {
+      toast({
+        title: "No AI-selected images",
+        description: "Select frozen key images for AI, or use Draft from Observations.",
+        variant: "destructive",
+      });
+      return null;
     }
+    const automatic = choice === "AUTO";
     setBusy(true);
     try {
-      const snapshot = await buildSnapshot(
-        {
-          ...extra,
-          aiMode: effectiveMode,
-          selectedKeyImages: effectiveMode === "SELECTED_IMAGES"
-            ? (extra?.selectedKeyImages ?? opts.selectedKeyImages ?? [])
-            : [],
-        },
-        jobKind,
-      );
+      // ── THE ONE AI ACTION ─────────────────────────────────────────────────
+      // `buildSnapshot` freezes the report with the image selection still in it and
+      // then lets CARE's own rule read that freeze, so the mode on the wire is the
+      // mode the server will re-derive from the same bytes — `modeSource: "auto"`
+      // is simply what authorises it to. An explicit choice never passes through
+      // that branch: a human's instruction is not overwritten, and it sends no
+      // `modeSource` at all.
+      const snapshot = await buildSnapshot(extra, jobKind);
       // Only an image-bearing job carries a consent: the flag is about pixels
-      // leaving the clinic, and a text-only request has none to send.
+      // leaving the clinic, and a text-only request has none to send. It is read
+      // from the DECIDED snapshot rather than the radio, because under AUTO the two
+      // are the same thing only when the report actually holds images — and a
+      // consent asked of a draft that sends no pixels is a consent nobody needed.
       const imageConsent =
-        effectiveMode === "SELECTED_IMAGES" && opts.imageConsentConfirmed === true
+        snapshot.aiMode === "SELECTED_IMAGES" && opts.imageConsentConfirmed === true
           ? { confirmed: true }
           : undefined;
-      const res = await reportComposerApi.enqueue({ snapshot, jobKind, ...(imageConsent ? { imageConsent } : {}) });
+      const res = await reportComposerApi.enqueue({
+        snapshot,
+        jobKind,
+        ...(imageConsent ? { imageConsent } : {}),
+        ...(automatic ? { modeSource: "auto" as const } : {}),
+        ...(hints?.dispatch === "auto" ? { dispatch: "auto" as const } : {}),
+      });
       if (!res.ok || !res.jobId) {
         toast({ title: "Compose failed", description: res.error ?? "Could not enqueue", variant: "destructive" });
         return null;
@@ -479,7 +578,7 @@ export function useReportComposer(opts: {
     } finally {
       setBusy(false);
     }
-  }, [buildSnapshot, opts, refreshJob, startPoll, toast]);
+  }, [buildSnapshot, opts, refreshJob, requestedMode, startPoll, toast]);
 
   const updateLocalChanges = (changes: TrackedChange[]) => {
     setJob((j) => (j ? { ...j, trackedChanges: changes } : j));
@@ -602,26 +701,29 @@ export function useReportComposer(opts: {
     // Re-check freshness at Apply time (poll stops on READY — edits after that
     // would otherwise overwrite the live report with a stale AI draft).
     const liveObservations = deriveComposeObservations(appliedPathologyPatches);
-    const liveSnapshot: ComposerInputSnapshot = {
-      modality: opts.modality,
-      region: opts.region,
-      regions: opts.regions,
-      bodyPart: opts.bodyPart,
-      family: opts.family,
-      spineSegment: opts.spineSegment,
-      studyType: opts.studyType,
-      protocol: opts.protocol,
-      reportTitle: opts.reportTitle,
-      clinicalHistory: clinicalHistoryText,
-      technique: techniqueText,
-      findings: findingsText,
-      impression: impressionText,
-      recommendation: recommendationText,
-      observations: liveObservations,
-      jobKindHint: job.jobKind ?? "FULL_REPORT",
-      aiMode: opts.aiMode ?? "TEXT_ONLY",
-      selectedKeyImages: opts.selectedKeyImages ?? [],
-    };
+    const liveDecision = applyComposeMode(
+      {
+        modality: opts.modality,
+        region: opts.region,
+        regions: opts.regions,
+        bodyPart: opts.bodyPart,
+        family: opts.family,
+        spineSegment: opts.spineSegment,
+        studyType: opts.studyType,
+        protocol: opts.protocol,
+        reportTitle: opts.reportTitle,
+        clinicalHistory: clinicalHistoryText,
+        technique: techniqueText,
+        findings: findingsText,
+        impression: impressionText,
+        recommendation: recommendationText,
+        observations: liveObservations,
+        jobKindHint: job.jobKind ?? "FULL_REPORT",
+      },
+      autoCapableKind(job.jobKind) ? requestedMode : "TEXT_ONLY",
+      opts.selectedKeyImages ?? [],
+    );
+    const liveSnapshot: ComposerInputSnapshot = liveDecision.snapshot;
     const hashes = await computeSnapshotHashes(liveComposeSnapshot(liveSnapshot, job.requestScope));
     const fr = await reportComposerApi.freshness(job.id, {
       findings: findingsText,
@@ -892,6 +994,60 @@ export function useReportComposer(opts: {
     });
   };
 
+  /**
+   * What the one AI action would do RIGHT NOW, derived from the live report by the
+   * same rule CARE runs on the server. The panel labels itself with this, so a
+   * button can never promise image analysis to a study with no images selected —
+   * which is exactly the defect the two-radio control carried.
+   *
+   * It is a preview and nothing more: the request re-freezes the report and the
+   * server re-derives from those bytes, so a click that lands between two renders
+   * is decided by the report, not by a label that had not repainted yet.
+   */
+  const composeIntent = useMemo(
+    () =>
+      applyComposeMode(
+        {
+          findings: findingsText,
+          impression: impressionText,
+          recommendation: recommendationText,
+          observations: deriveComposeObservations(appliedPathologyPatches),
+          // The attribution travels with the prose, because without it a report the
+          // Complete-Normal format filled by itself looks exactly like one the
+          // radiologist wrote — and this memo is what gates the button. `buildSnapshot`
+          // freezes the same projection, so the label and the request cannot disagree.
+          fieldProvenanceSummary: {
+            findings: fieldProvenance.findings as Record<string, string[]> | undefined,
+            impression: fieldProvenance.impression as Record<string, string[]> | undefined,
+            recommendation: fieldProvenance.recommendation as Record<string, string[]> | undefined,
+          },
+        },
+        requestedMode,
+        opts.selectedKeyImages ?? [],
+      ).intent,
+    [
+      findingsText, impressionText, recommendationText, fieldProvenance,
+      appliedPathologyPatches, opts.selectedKeyImages, requestedMode,
+    ],
+  );
+
+  /**
+   * MODE A, HONOURED. The report builds itself while the radiologist works — the
+   * one automatic path that has to pass through the Composer rather than a button,
+   * and the reason `dispatch: "auto"` exists. It carries no images and no
+   * selection: an unattended pass may restructure prose, and may not rewrite a
+   * Conclusion the radiologist wrote by hand.
+   *
+   * Whether this runs at all is not this function's decision. The settings switch
+   * (`reportComposerAutoCompose`) is read on the SERVER, fail-closed, and refuses
+   * with `auto_not_enabled` — so a workstation that has cached the flag cannot
+   * start an AI job the clinic switched off.
+   */
+  const composeAutoDraft = useCallback(
+    () => enqueue("FULL_REPORT", { aiMode: "TEXT_ONLY", selectedKeyImages: [] }, { dispatch: "auto" }),
+    [enqueue],
+  );
+
   const pendingCount = job?.trackedChanges.filter((c) => c.reviewState === "PENDING").length ?? 0;
 
   return {
@@ -907,6 +1063,10 @@ export function useReportComposer(opts: {
     inputPreview,
     previewInput,
     composeFull: () => enqueue("FULL_REPORT"),
+    /** The automatic pass, for the effect that owns the debounce. Refused
+     *  server-side unless the clinic switched auto-compose on, and never with
+     *  pixels. */
+    composeAutoDraft,
     refineReport,
     composeImpression: () => enqueue("IMPRESSION", { aiMode: "TEXT_ONLY", selectedKeyImages: [] }),
     microEdit: (kind: JobKind, selectionText: string, selectionField: "FINDINGS" | "IMPRESSION" | "RECOMMENDATION", instruction: string, targetLanguage?: string) =>
@@ -929,7 +1089,11 @@ export function useReportComposer(opts: {
     regenerate,
     undoLastPatch,
     refreshJob,
-    aiMode: opts.aiMode ?? "TEXT_ONLY",
+    aiMode: requestedMode,
+    /** What the one AI action would do to THIS report, decided by the same rule the
+     *  server runs. The panel labels itself with it; the request re-freezes and
+     *  re-derives, so a stale label can never decide anything. */
+    composeIntent,
     selectedKeyImageCount: opts.selectedKeyImages?.length ?? 0,
     primaryRegionLabel: opts.primaryRegionLabel ?? opts.region ?? "Unknown region",
   };

@@ -16,6 +16,11 @@ import {
 import type { ComposerInputPreview } from "@/lib/reportComposer/composerInputPreview";
 import { composerInputSummaryLine } from "@/lib/reportComposer/composerInputPreview";
 import { describeComposeFailure } from "@/lib/reportComposer/jobStatusNotice";
+import {
+  composeIntentLine,
+  type ComposeIntent,
+  type ComposeModeChoice,
+} from "@/lib/reportComposer/composeIntent";
 import { shouldSubmitAiInstructionKey } from "@/lib/aiInstructionKeys";
 import type { ComposerIdentityConflict } from "@/lib/pacsMatchIdentity";
 
@@ -38,17 +43,29 @@ type Props = {
   isFinalized: boolean;
   minimized?: boolean;
   onMinimizedChange?: (minimized: boolean) => void;
-  /** Drafting mode — default TEXT_ONLY. */
-  aiMode: "TEXT_ONLY" | "SELECTED_IMAGES";
-  onAiModeChange: (mode: "TEXT_ONLY" | "SELECTED_IMAGES") => void;
+  /**
+   * Drafting mode. `AUTO` (the default) is the unified action: the radiologist
+   * presses one button and CARE chooses between the two wire modes from what this
+   * report actually holds. It is not a third kind of request — nothing reaches a
+   * provider that the radiologist could not have asked for by hand.
+   */
+  aiMode: ComposeModeChoice;
+  onAiModeChange: (mode: ComposeModeChoice) => void;
+  /**
+   * What `AUTO` resolves to right now, derived from the same snapshot the compose
+   * will freeze. Rendered only as an explanation of the button; the server re-runs
+   * the rule on the frozen input and its answer is the one that executes.
+   */
+  composeIntent?: ComposeIntent;
   primaryRegionLabel: string;
   selectedKeyImageCount: number;
   /**
    * PER-REQUEST CLOUD-IMAGE CONSENT — the clinician's confirmation that the
-   * selected images may leave the clinic for this draft. Shown only in
-   * SELECTED_IMAGES mode when the provider may be cloud; the compose button
-   * stays disabled until it is checked. Withdrawn automatically whenever the
-   * images, mode or provider change (see useWorkspaceClinicalUi).
+   * selected images may leave the clinic for this draft. Shown whenever the draft
+   * would carry images (chosen by hand, or by CARE under `AUTO`) and the provider
+   * may be cloud; the compose button stays disabled until it is checked. Withdrawn
+   * automatically whenever the images, mode or provider change (see
+   * useWorkspaceClinicalUi).
    */
   imageConsentConfirmed: boolean;
   onImageConsentChange: (confirmed: boolean) => void;
@@ -384,12 +401,36 @@ export function ReportComposerAssistant(props: Props) {
 
   const selectedImagesDisabled = props.selectedKeyImageCount <= 0;
   /**
+   * The mode this draft would actually use. Under `AUTO` that is CARE's reading of
+   * the report, not the radio's position — and the panel has to say so, because a
+   * button labelled "Generate Professional Report" that quietly sends pixels to a
+   * cloud model is exactly the silent destination change this workspace promises
+   * never to make.
+   */
+  const effectiveMode: "TEXT_ONLY" | "SELECTED_IMAGES" =
+    props.aiMode === "AUTO" ? props.composeIntent?.aiMode ?? "TEXT_ONLY" : props.aiMode;
+  /**
+   * The one AI action with nothing to act on, held as the intent itself so the
+   * sentence on the button and the gate on the click cannot disagree about which
+   * draft is being refused. Gated on `AUTO`, and the server refuses the same
+   * combination (`nothing_to_compose`, only when CARE chose the mode or started
+   * the pass): choosing an explicit mode is a human instruction, and drafting into
+   * an empty report from there is legacy composer behaviour this panel may not
+   * take away.
+   */
+  const refusing =
+    props.aiMode === "AUTO" && props.composeIntent && props.composeIntent.action === "refuse"
+      ? props.composeIntent
+      : null;
+  /**
    * The per-request consent is demanded only when pixels could leave the clinic:
    * image mode, images actually selected, and a provider that is (or may be —
    * routing decides) cloud. A local provider keeps the old one-click flow.
+   * `effectiveMode`, not `aiMode`: choosing automatic must not be a way to get an
+   * image draft out without the checkbox.
    */
   const imageConsentRequired =
-    props.aiMode === "SELECTED_IMAGES"
+    effectiveMode === "SELECTED_IMAGES"
     && props.cloudVisionPossible
     && props.selectedKeyImageCount > 0;
   const provenance = provenanceFromJob(props.job);
@@ -500,6 +541,16 @@ export function ReportComposerAssistant(props: Props) {
             <input
               type="radio"
               name="ai-compose-mode"
+              checked={props.aiMode === "AUTO"}
+              onChange={() => props.onAiModeChange("AUTO")}
+              data-testid="ai-mode-auto"
+            />
+            Let CARE choose
+          </label>
+          <label className="inline-flex items-center gap-1 cursor-pointer">
+            <input
+              type="radio"
+              name="ai-compose-mode"
               checked={props.aiMode === "TEXT_ONLY"}
               onChange={() => props.onAiModeChange("TEXT_ONLY")}
               data-testid="ai-mode-observations"
@@ -518,6 +569,15 @@ export function ReportComposerAssistant(props: Props) {
             Draft with Selected Images
           </label>
         </div>
+        {props.aiMode === "AUTO" && props.composeIntent && (
+          <p
+            className="text-[10px] text-muted-foreground"
+            data-testid="ai-compose-intent"
+            data-compose-basis={props.composeIntent.basis}
+          >
+            {composeIntentLine(props.composeIntent)}
+          </p>
+        )}
         {(props.sessionModelOptions?.length ?? 0) > 0 && (
           <div className="flex flex-wrap items-center gap-2 text-[10px] pt-0.5" data-testid="ai-session-model">
             <span className="font-semibold text-muted-foreground uppercase tracking-wide">AI Model</span>
@@ -650,19 +710,22 @@ export function ReportComposerAssistant(props: Props) {
           disabled={
             props.busy ||
             props.isFinalized ||
-            (props.aiMode === "SELECTED_IMAGES" && selectedImagesDisabled) ||
+            !!refusing ||
+            (effectiveMode === "SELECTED_IMAGES" && selectedImagesDisabled) ||
             (imageConsentRequired && !props.imageConsentConfirmed)
           }
           title={
-            imageConsentRequired && !props.imageConsentConfirmed
-              ? "Confirm the cloud image transmission above before drafting"
-              : undefined
+            refusing
+              ? composeIntentLine(refusing)
+              : imageConsentRequired && !props.imageConsentConfirmed
+                ? "Confirm the cloud image transmission above before drafting"
+                : undefined
           }
           onClick={props.onCompose}
           data-testid="compose-in-background"
         >
           {props.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Bot className="h-3.5 w-3.5" />}
-          {props.aiMode === "SELECTED_IMAGES" ? "Draft with Selected Images" : "Generate Professional Report"}
+          {effectiveMode === "SELECTED_IMAGES" ? "Draft with Selected Images" : "Generate Professional Report"}
         </Button>
         <Button
           type="button"

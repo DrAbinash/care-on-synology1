@@ -1512,9 +1512,15 @@ export function AiReportingPanel() {
                 <input type="checkbox" checked={localAi.reviewBeforeApply} onChange={(e) => setLocalAi((s) => ({ ...s, reviewBeforeApply: e.target.checked }))} />
                 Review before apply (recommended ON)
               </label>
-              <label className="flex items-center gap-2 text-xs">
-                <input type="checkbox" checked={localAi.autoCompose} onChange={(e) => setLocalAi((s) => ({ ...s, autoCompose: e.target.checked }))} />
-                Auto compose (default OFF)
+              <label className="flex items-start gap-2 text-xs" data-testid="auto-compose-setting">
+                <input type="checkbox" className="mt-0.5" checked={localAi.autoCompose} onChange={(e) => setLocalAi((s) => ({ ...s, autoCompose: e.target.checked }))} />
+                <span>
+                  Auto compose (default OFF)
+                  <span className="block text-[10px] text-muted-foreground">
+                    Starts one AI draft per study on its own — text only, never images, and nothing
+                    reaches the report until someone accepts it.
+                  </span>
+                </span>
               </label>
               <div className="flex items-center gap-2">
                 <label className="text-[10px] text-muted-foreground">Concurrency</label>

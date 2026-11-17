@@ -1296,6 +1296,7 @@ export function ReportingToolsRail({ vm }: { vm: RadiologyWorkspaceVm }) {
                             minimized={false}
                             onMinimizedChange={() => undefined}
                             aiMode={composerAiMode}
+                            composeIntent={reportComposer.composeIntent}
                             onAiModeChange={setComposerAiMode}
                             primaryRegionLabel={composerPrimaryRegionLabel}
                             selectedKeyImageCount={composerSelectedKeyImages.length}
