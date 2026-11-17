@@ -462,14 +462,18 @@ router.get("/worklist", async (req, res) => {
       matchKeys = accumulateMatchKey(matchKeys, desk?.matchedKey ?? null);
 
       // Bill Desk wins for referrer / age / sex. Never synthesize Self/Walk-in.
-      const referringDoctor = desk?.matchedKey
-        ? desk.referringDoctor
-        : "";
+      // A blank desk answer falls through to what the worklist and study rows
+      // already hold — hard "" here is what the studio renders as "—". ageFor
+      // still hard-rejects >110 machine dummies, so the age fallthrough keeps
+      // the Highway Rule.
+      const referringDoctor =
+        (desk?.matchedKey ? desk.referringDoctor : "") ||
+        r.referringDoctor ||
+        r.studyReferringDoctor ||
+        "";
       const referringDoctorWasBlank = !referringDoctor;
 
-      const patientAge = desk?.matchedKey
-        ? desk.patientAge
-        : ageFor(r);
+      const patientAge = (desk?.matchedKey ? desk.patientAge : "") || ageFor(r);
       const patientGender = desk?.matchedKey
         ? desk.patientSex
         : ((r.sex ?? "") || (r.patientGender ?? ""));

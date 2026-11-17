@@ -462,6 +462,90 @@ describe.skipIf(!dbAvailable)("Reporting Studio bridge — request level", () =>
     expect(row.referringDoctor).not.toBe("Self/Walk-in");
   });
 
+  test("blank bill-desk referrer falls through to the worklist row's own referrer", async () => {
+    await db
+      .update(radiologyWorklistTable)
+      .set({ referringDoctor: "Dr. Worklist Only" })
+      .where(eq(radiologyWorklistTable.id, worklistId));
+    // Bill Desk truth: order has no referring doctor.
+    await db
+      .update(ordersTable)
+      .set({ doctorId: null })
+      .where(eq(ordersTable.id, orderId));
+
+    const res = await request(app)
+      .get("/api/internal/reporting-studio/worklist?status=pending")
+      .set("x-api-key", STUDIO_KEY);
+    expect(res.status).toBe(200);
+    const row = requireRow(worklistRows(res.body), worklistId);
+    expect(row.referringDoctor).toBe("Dr. Worklist Only");
+    expect(row.referringDoctor).not.toBe("Self/Walk-in");
+  });
+
+  test("blank worklist referrer falls through to the study's referrer", async () => {
+    await db
+      .update(radiologyWorklistTable)
+      .set({ referringDoctor: "" })
+      .where(eq(radiologyWorklistTable.id, worklistId));
+    await db
+      .update(radiologyStudiesTable)
+      .set({ referringDoctor: "Dr. Study Only" })
+      .where(eq(radiologyStudiesTable.id, studyId));
+    await db
+      .update(ordersTable)
+      .set({ doctorId: null })
+      .where(eq(ordersTable.id, orderId));
+
+    const res = await request(app)
+      .get("/api/internal/reporting-studio/worklist?status=pending")
+      .set("x-api-key", STUDIO_KEY);
+    expect(res.status).toBe(200);
+    const row = requireRow(worklistRows(res.body), worklistId);
+    expect(row.referringDoctor).toBe("Dr. Study Only");
+  });
+
+  test("blank bill-patient age falls through to the worklist patient's age", async () => {
+    // The desk reads the BILL's patient; the worklist row can name another
+    // record for the same visit (name+day link). When the bill's patient has
+    // no usable age, the worklist patient's own age must still reach the
+    // studio instead of "—".
+    const [ageless] = await db
+      .insert(patientsTable)
+      .values({
+        patientId: `RS-AGEL-${marker}`,
+        firstName: "Ageless",
+        lastName: `Billpatient ${marker}`,
+        dateOfBirth: "2099-01-01",
+        gender: "female",
+        phone: "9000000042",
+        address: "Bridge Test Lane 2, Deoghar",
+      })
+      .returning();
+    try {
+      await db
+        .update(patientsTable)
+        .set({ ageValue: 54, ageUnit: "years" })
+        .where(eq(patientsTable.id, patientId));
+      await db
+        .update(billsTable)
+        .set({ patientId: ageless.id })
+        .where(eq(billsTable.id, billId));
+
+      const res = await request(app)
+        .get("/api/internal/reporting-studio/worklist?status=pending")
+        .set("x-api-key", STUDIO_KEY);
+      expect(res.status).toBe(200);
+      const row = requireRow(worklistRows(res.body), worklistId);
+      expect(row.patientAge).toBe("54");
+    } finally {
+      await db
+        .update(billsTable)
+        .set({ patientId })
+        .where(eq(billsTable.id, billId));
+      await db.delete(patientsTable).where(eq(patientsTable.id, ageless.id));
+    }
+  });
+
   test("worklist surfaces ERP status field (v6.14 freeze support)", async () => {
     const res = await request(app)
       .get("/api/internal/reporting-studio/worklist?status=pending")
