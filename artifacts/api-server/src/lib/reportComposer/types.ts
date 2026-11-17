@@ -131,6 +131,30 @@ export type RagOverride = (typeof RAG_OVERRIDE_VALUES)[number];
 /** Display-only provenance attached outside clinical Findings/Impression text. */
 export const ComposerEvidenceProvenanceSchema = z.object({
   aiMode: ComposerAiModeSchema.optional(),
+  /**
+   * HOW this draft came to be asked for, as one read: what the frozen snapshot
+   * contained, who chose the mode, and whether a human pressed the button.
+   * `basis`/`action` are re-derived from the snapshot the worker ran on, so they
+   * describe the run rather than the client's claim about it; `modeSource` and
+   * `dispatch` are what the request said, kept because "CARE chose" and "the
+   * radiologist chose" are different answers to a reviewing radiologist's
+   * question, and only the row can tell them apart months later.
+   */
+  composeIntent: z
+    .object({
+      basis: z.enum(["findings_only", "images_only", "findings_and_images", "nothing_to_compose"]),
+      action: z.enum([
+        "organise_and_polish",
+        "analyse_images",
+        "analyse_compare_consolidate",
+        "refuse",
+      ]),
+      modeSource: z.enum(["auto", "explicit", "unknown"]).optional(),
+      dispatch: z.enum(["manual", "auto"]).optional(),
+      confirmedObservations: z.number(),
+      imageCount: z.number(),
+    })
+    .optional(),
   model: z.string().optional(),
   /** Provider that produced the draft: ollama | deepseek | openai | deterministic */
   provider: z.string().optional(),
@@ -572,6 +596,23 @@ export const ComposerInputSnapshotSchema = z.object({
   sessionProvider: z.string().optional(),
   /** Session-only model override paired with sessionProvider. */
   sessionModel: z.string().optional(),
+  /**
+   * WHO CHOSE `aiMode`: `"auto"` = CARE derived it from this snapshot's content
+   * (`composeIntent`), anything else = the radiologist's radio. Absent means
+   * explicit, which is what every snapshot written before this field was — and
+   * stays — the behaviour, so a workstation cannot quietly hand the mode decision
+   * to the server by omitting a field, and an omitted field keeps the frozen
+   * snapshot byte-identical (this is not an `inputHash` participant).
+   */
+  modeSource: z.enum(["auto", "explicit"]).optional(),
+  /**
+   * `"auto"` = no human pressed this button; CARE proposed the draft because the
+   * clinic switched Auto compose on. Only the HTTP boundary can turn it off again
+   * (it re-reads `report_composer_auto_compose`), and an auto job is forced
+   * text-only: a picture nobody chose must never leave the clinic because a
+   * debounce settled.
+   */
+  dispatch: z.enum(["manual", "auto"]).optional(),
 });
 
 export function parseComposerSnapshot(

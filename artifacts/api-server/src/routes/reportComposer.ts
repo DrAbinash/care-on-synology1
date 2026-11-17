@@ -206,6 +206,15 @@ reportComposerRouter.post("/jobs", async (req, res): Promise<void> => {
     subjectName: staff?.subjectName ?? null,
     staffId: staff?.id ?? null,
   });
+  // ONE AI ACTION: who chose the mode, and who pressed.
+  //
+  // `modeSource` says whether the mode in the snapshot is the radiologist's own
+  // pick or CARE deciding for them from what the report contains. `dispatch`
+  // says whether a human asked for this draft. Both are relayed, never inferred
+  // here, and both are non-clinical: neither participates in `inputHash`, so a
+  // draft already sitting in the queue is not made STALE by this field arriving.
+  // The refusal, the auto-compose gate and the pixel ban all live in
+  // `enqueueComposeJob` — this route only passes the word through.
   const result = await enqueueComposeJob({
     snapshot: body.snapshot,
     jobKind: kindRaw as AiComposeJobKind,
@@ -214,6 +223,8 @@ reportComposerRouter.post("/jobs", async (req, res): Promise<void> => {
     persistedContentToken: body.persistedContentToken ? String(body.persistedContentToken) : null,
     ragOverride,
     imageConsent,
+    modeSourceHint: body.modeSource,
+    dispatchHint: body.dispatch,
   });
   if (!result.ok) {
     const status =
@@ -232,6 +243,17 @@ reportComposerRouter.post("/jobs", async (req, res): Promise<void> => {
           // another patient's, or is not linked to a patient yet. 409 also tells
           // the workspace this is a refusal to show as a refusal, not as a bug.
           || String(result.code ?? "").startsWith("compose_source_")
+          // ONE AI ACTION refusals are the same class of answer. Nothing here
+          // says the request was malformed (`nothing_to_compose` — the report
+          // genuinely has no text and no images yet) or that the clinician
+          // lacks a right (`auto_not_enabled` — the clinic switched the
+          // automatic draft off in AI Settings). Each names a state to change
+          // and retry, so the HTTP status must not imply a bug or a
+          // permission problem. A 400 would have the workspace log its own
+          // healthy editor as invalid input.
+          || result.code === "nothing_to_compose"
+          || result.code === "auto_not_enabled"
+          || result.code === "auto_not_applicable"
           ? 409
           : 400;
     res.status(status).json(result);

@@ -559,6 +559,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
           minimized={aiAssistantMinimized}
           onMinimizedChange={persistAiAssistantMinimized}
           aiMode={composerAiMode}
+          composeIntent={reportComposer.composeIntent}
           onAiModeChange={setComposerAiMode}
           primaryRegionLabel={composerPrimaryRegionLabel}
           selectedKeyImageCount={composerSelectedKeyImages.length}

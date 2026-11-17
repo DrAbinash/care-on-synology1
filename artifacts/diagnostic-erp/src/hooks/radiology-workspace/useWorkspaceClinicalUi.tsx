@@ -283,7 +283,7 @@ import { defaultCoverageMarks } from "@/lib/coverageMarks";
 import LegacyBox, { type LegacyBoxTab } from "@/components/radiology/LegacyBox";
 import { PcpndtFormFFinalizeStep } from "@/components/radiology/PcpndtFormFFinalizeStep";
 import { ReportComposerAssistant } from "@/components/radiology/ReportComposerAssistant";
-import { useReportComposer } from "@/hooks/useReportComposer";
+import { useReportComposer, type ComposeModeChoice } from "@/hooks/useReportComposer";
 import {
   readAiAssistantMinimizedPreference,
   writeAiAssistantMinimizedPreference,
@@ -574,6 +574,16 @@ function instantReportSignature(s: WorkspaceStore): string {
     .join("\u0001")}`;
 }
 
+
+/**
+ * How long the clinic's automatic AI draft waits after the last change to the
+ * report. Longer than Mode A's settle on purpose: the deterministic build is a
+ * string assembly the browser does itself, while this schedules a model call that
+ * costs the clinic GPU minutes and rewrites nothing until the radiologist accepts
+ * it. Firing it at the first word of a dictated sentence would spend that on every
+ * study opened, so it waits for the sentence to end.
+ */
+const AI_AUTO_COMPOSE_SETTLE_MS = 4000;
 
 export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
   const [, navigate] = useLocation();
@@ -1723,8 +1733,15 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
   const [aiAssistantMinimized, setAiAssistantMinimized] = useState(() =>
     readAiAssistantMinimizedPreference(typeof window !== "undefined" ? window.localStorage : null),
   );
-  /** Background composer drafting mode — default TEXT_ONLY; never silently SELECTED_IMAGES. */
-  const [composerAiMode, setComposerAiMode] = useState<"TEXT_ONLY" | "SELECTED_IMAGES">("TEXT_ONLY");
+  /**
+   * Background composer drafting mode. `AUTO` is the default and the one AI
+   * action: CARE reads the report and answers "text, or the images I selected".
+   * That is not a silent route to vision AI — the only images AUTO can pick are
+   * ones the radiologist selected for AI by hand in the images panel (the
+   * auto-select effect below stays gated on the explicit mode, so nothing joins a
+   * selection nobody chose), and the cloud-image consent still gates the send.
+   */
+  const [composerAiMode, setComposerAiMode] = useState<ComposeModeChoice>("AUTO");
   /** Session-only AI provider/model override (workspace A/B). Does not mutate Settings. */
   const [composerSessionModelKey, setComposerSessionModelKey] = useState("");
   /** Session AI selection of frozen key-image IDs (independent of includeInReport). */
@@ -1746,10 +1763,13 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     );
   };
 
-  // Clear AI image selection + reset mode when study/draft switches (wrong-patient guard).
+  // Clear AI image selection + reset mode when study/draft switches (wrong-patient
+  // guard). The reset goes back to AUTO, not to a mode: this study's selection was
+  // just emptied, so the answer to "what should CARE use" is genuinely unknown
+  // again, and AUTO is the only choice that admits that.
   useEffect(() => {
     setAiSelectedKeyImageIds([]);
-    setComposerAiMode("TEXT_ONLY");
+    setComposerAiMode("AUTO");
     setComposerSessionModelKey("");
     setComposerImageConsent(false);
     setAbnormalHighlight((h) => clearHighlightIfStudyChanged(h, studyId != null ? String(studyId) : null));
@@ -1784,6 +1804,11 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
         }>;
       }
     >;
+    // The clinic's own switch for "CARE may start an AI draft by itself". Optional
+    // because an older server does not send it, and a missing flag reads as OFF —
+    // which is the same answer the schema's default gives and the server's own
+    // enqueue gate gives.
+    composerSettings?: { autoCompose: boolean };
   }>({
     queryKey: ["ai-reporting-settings-composer-models"],
     queryFn: () => api.get("/api/ai-reporting/settings"),
@@ -2519,6 +2544,52 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
       useWorkspace.getState().setInstantReportHold(null);
     }
   }, []);
+
+  /**
+   * THE CLINIC'S AUTO DRAFT — the one place in the reporting screen where CARE
+   * starts an AI job nobody pressed.
+   *
+   * It exists because the clinic's own switch (`reportComposerAutoCompose`,
+   * "Auto compose (default OFF)") promised this behaviour and had no consumer at
+   * all: the settings page stored a boolean that governed nothing, which is worse
+   * than no setting, because an administrator who turns it on believes something
+   * happened. It is now the gate, and the server re-reads the same column on every
+   * enqueue and refuses with its own sentence, so a workstation holding a stale
+   * copy of `true` cannot start a draft the clinic has since switched off.
+   *
+   * Four things keep an unattended pass from becoming an unattended decision:
+   *   • it carries NO images. The request says TEXT_ONLY and freezes an empty
+   *     selection, so an automatic draft can never be a path for pixels to leave
+   *     the clinic without someone choosing them;
+   *   • it runs once per study and draft, not once per keystroke — the settle waits
+   *     for the sentence to end, and a model call is not a local string build;
+   *   • it waits for something to compose. An empty report is refused
+   *     (`nothing_to_compose`), and firing at it would be a toast about a study
+   *     nobody has written into yet;
+   *   • it writes nothing. The job ends as a READY proposal, and every sentence
+   *     still needs the radiologist's Accept, exactly as if they had pressed the
+   *     button themselves.
+   */
+  const composerAutoComposeOn = aiProviderSettingsForComposer?.composerSettings?.autoCompose === true;
+  const autoComposeDispatchedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!composerAutoComposeOn) return;
+    if (studyId == null || contentLocked || isFinalized) return;
+    const intent = reportComposer.composeIntent;
+    if (!intent || intent.action === "refuse") return;
+    if (reportComposer.busy) return;
+    if (reportComposer.job && ["QUEUED", "COMPOSING", "READY"].includes(reportComposer.job.status)) return;
+    const key = `${studyId}:${draftId ?? "new"}`;
+    if (autoComposeDispatchedRef.current === key) return;
+    const timer = setTimeout(() => {
+      autoComposeDispatchedRef.current = key;
+      void reportComposer.composeAutoDraft();
+    }, AI_AUTO_COMPOSE_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [
+    composerAutoComposeOn, studyId, draftId, contentLocked, isFinalized,
+    reportComposer.busy, reportComposer.job?.status, reportComposer.composeIntent,
+  ]);
 
   const studyReadyStatus = useMemo(() => {
     if (!studyId || draftHydratedStudyId !== studyId) {

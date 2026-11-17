@@ -29,6 +29,20 @@ export const reportComposerApi = {
      * checkbox. See `resolveImageConsent` (api-server) for the contract.
      */
     imageConsent?: { confirmed: boolean };
+    /**
+     * Who chose the AI mode for this draft: `"auto"` when CARE picked it from
+     * what the report contains (findings only / images only / both), omitted
+     * when the radiologist's own selection stands. The server refuses to
+     * overwrite an explicit choice, so this is a declaration, not a request.
+     */
+    modeSource?: "auto" | "explicit";
+    /**
+     * Who asked for the draft. `"auto"` is the report building itself while the
+     * radiologist works; omitted means a control they pressed. The server will
+     * not run an automatic pass that carries pixels, and will not run one at
+     * all unless the clinic enabled automatic composing.
+     */
+    dispatch?: "manual" | "auto";
   }) {
     return api.post<{
       ok: boolean;
