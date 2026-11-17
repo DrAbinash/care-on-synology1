@@ -116,6 +116,12 @@ import {
 } from "../lib/aiDraftStudyContext";
 import { validateComposerOutput } from "../lib/reportComposer/validateOutput";
 import { parseComposerSnapshot } from "../lib/reportComposer/types";
+import { composerModelOptions } from "../lib/reportComposer/providers/modelRegistry";
+import {
+  isCloudComposerProvider,
+  isLocalComposerProvider,
+  type ComposerProviderName,
+} from "../lib/reportComposer/providers/types";
 import type { CanalApComposerRecord } from "@workspace/measurements";
 // The shape of acceptable report text is one rule, read by the server here and by the
 // workspace's proposal queue on the client. It lives in the canonical quality layer so the
@@ -473,6 +479,28 @@ router.get("/settings", async (req, res): Promise<void> => {
   // Re-load providers after soft-seed so the new row appears.
   const providersFresh = await loadProviderConfigs();
 
+  // V1b — the Ollama tags the machine itself reported, written by the Local AI
+  // page's `/api/tags` probe into the durable `ollamaKnownModels` column. The
+  // registry is a name table CARE maintains; a clinic's Ollama has whatever the
+  // technician pulled. Without this list the reporting picker can only offer
+  // models CARE has heard of, which is the wrong authority for a local install.
+  let knownOllamaTags: string[] = [];
+  try {
+    const [csRow] = await db
+      .select({ known: clinicSettingsTable.ollamaKnownModels })
+      .from(clinicSettingsTable)
+      .orderBy(desc(clinicSettingsTable.id))
+      .limit(1);
+    const parsed: unknown = JSON.parse(csRow?.known ?? "[]");
+    if (Array.isArray(parsed)) {
+      knownOllamaTags = parsed
+        .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        .map((x) => x.trim());
+    }
+  } catch {
+    /* soft: an unreadable cache only shortens the list, it never widens a door */
+  }
+
   const providersOut: Record<string, object> = {};
   for (const p of providersFresh) {
     const meta = BUILTIN_PROVIDER_CONFIGS[p.provider];
@@ -504,6 +532,15 @@ router.get("/settings", async (req, res): Promise<void> => {
         displayName = "Bonsai 2 27B";
       }
     }
+    // V1 — only a provider the composer HAS an adapter for gets a model list. The
+    // locality lists in `providers/types.ts` are that fact (`gemini` and `anthropic`
+    // are deliberately absent from them), and reading them here rather than calling
+    // `parseComposerProviderName` keeps the Settings route from importing the HTTP
+    // adapters, whose vendor config modules are read at module scope.
+    const composerProvider: ComposerProviderName | null =
+      isLocalComposerProvider(p.provider) || isCloudComposerProvider(p.provider)
+        ? (p.provider as ComposerProviderName)
+        : null;
     providersOut[p.provider] = {
       provider: p.provider,
       isEnabled: p.isEnabled ?? false,
@@ -528,6 +565,21 @@ router.get("/settings", async (req, res): Promise<void> => {
       supportsVision,
       supportsText,
       execution,
+      // V1 — the picker used to be built from `defaultModel` alone, one row per
+      // provider, so the only model a radiologist could select was whichever one
+      // an administrator happened to save. A cloud vision model, or a second local
+      // tag, was unreachable from the reporting screen no matter what was installed.
+      // The registry's full list is sent instead, with each row's vision state in
+      // the three honest states ("unconfirmed" for an Ollama tag CARE has not asked
+      // `/api/show` about), and the configured one flagged rather than hidden.
+      composerSupported: composerProvider !== null,
+      models: composerProvider
+        ? composerModelOptions(
+            composerProvider,
+            p.defaultModel,
+            composerProvider === "ollama" ? knownOllamaTags : [],
+          )
+        : [],
     };
   }
 

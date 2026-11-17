@@ -3,9 +3,9 @@
  * Print inclusion (`includeInReport`) is independent of AI selection.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Camera, ChevronDown, ChevronRight, Trash2, Unlink, Check, X, Sparkles, ScanLine, ArrowUp, ArrowDown } from "lucide-react";
+import { Camera, ChevronDown, ChevronRight, Trash2, Unlink, Check, X, Sparkles, ScanLine, ArrowUp, ArrowDown, ImagePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { api, isRateLimited, rateAwareRetry } from "@/lib/fetchApi";
@@ -13,7 +13,14 @@ import { frozenKeyImageRailState, type RailReadState } from "@/lib/frozenKeyImag
 import { fetchKeyImageAccessUrls } from "@/lib/keyImageAccess";
 import { KeyImageWithAccess } from "@/components/radiology/KeyImageWithAccess";
 import { readStaffSession } from "@/lib/staffSession";
-import { keyImageUploadWarning } from "@/lib/keyImageCaptureOutcome";
+import { keyImageUploadWarning, describeKeyImageUploadFailure } from "@/lib/keyImageCaptureOutcome";
+import {
+  buildIntakeForm,
+  classifyIntakeImage,
+  describeIntakeRejection,
+  imageFromPaste,
+  isEditablePasteTarget,
+} from "@/lib/keyImageIntake";
 import { COMPOSER_MAX_SELECTED_KEY_IMAGES } from "@/lib/reportComposer/types";
 import { reorderIds } from "@/lib/reportImageRefs";
 import { useToast } from "@/hooks/use-toast";
@@ -298,6 +305,111 @@ export default function FrozenKeyImagesRail({
     orderMut.mutate(next);
   };
 
+  /**
+   * I4 — attach a picture the viewer's capture doors cannot reach.
+   *
+   * The two existing doors (the viewport capture, the Orthanc picker) both need
+   * CARE's viewer to be showing the image. A screenshot from outside it had no
+   * way into the report, so it went into a Word document instead. Both new doors
+   * here post `sourceType: "UPLOAD"` — the label the legacy report page already
+   * used, and one `PATIENT_DERIVED_IMAGE_SOURCES` already treats as the patient's
+   * own pixels — so a pasted picture inherits the clinic's cloud-egress rules
+   * rather than stepping outside them.
+   *
+   * What it does NOT do is select the picture for the AI draft. Ticking it is the
+   * radiologist's decision, and the cloud consent checkbox is worded by how many
+   * images are in the selection; an intake path that also enrolled the image would
+   * change what leaves the building as a side effect of attaching it.
+   */
+  const [intakeBusy, setIntakeBusy] = useState(false);
+  const intakeInFlight = useRef(false);
+  const intakeInputRef = useRef<HTMLInputElement | null>(null);
+
+  const attachIntake = useCallback(
+    async (source: { name?: string; type?: string; size?: number } | null | undefined, origin: "paste" | "file") => {
+      if (!draftId || disabled) return;
+      if (intakeInFlight.current) {
+        toast({
+          title: "One picture at a time",
+          description: "The attachment you started is still being saved. Wait for it to finish, then attach again.",
+          variant: "destructive",
+        });
+        return;
+      }
+      const classified = classifyIntakeImage(source);
+      if (!classified.ok) {
+        const notice = describeIntakeRejection(classified.reason);
+        toast({ ...notice, variant: "destructive" });
+        return;
+      }
+      intakeInFlight.current = true;
+      setIntakeBusy(true);
+      try {
+        const upload = await uploadFrozenKeyImage(
+          buildIntakeForm(classified.image, { draftId, origin }),
+        );
+        void qc.invalidateQueries({ queryKey: frozenKeyImagesQueryKey(draftId) });
+        if (upload.warning) {
+          toast({ title: "Image needs a check", description: upload.warning, variant: "destructive" });
+        } else {
+          toast({
+            title: "Picture attached",
+            description: typeof onAiSelectedIdsChange === "function"
+              ? "Attached to this report. Tick it in this strip to include it in the AI draft — it is not selected until you do."
+              : "Attached to this report.",
+          });
+        }
+      } catch (e) {
+        toast({
+          title: "Picture not attached",
+          description: describeKeyImageUploadFailure(e),
+          variant: "destructive",
+        });
+      } finally {
+        intakeInFlight.current = false;
+        setIntakeBusy(false);
+      }
+    },
+    // `toast` is stable in this app's provider; `onAiSelectedIdsChange` is read
+    // only for the wording of the success line, so a new identity does not change
+    // what gets posted.
+    [draftId, disabled, onAiSelectedIdsChange, qc, toast],
+  );
+
+  /**
+   * Ctrl+V for a screenshot, while the reporting workspace holds focus.
+   *
+   * Deliberately on `document`, not on the strip: after taking a screenshot the
+   * focus is wherever the radiologist last clicked — usually the viewer, which is
+   * often a different document entirely — and a handler that required the strip to
+   * be focused would never run. An OHIF iframe's own clipboard events cannot reach
+   * this document at all, which is why the file door beside it is not optional.
+   */
+  useEffect(() => {
+    if (!draftId || disabled) return;
+    const onPaste = (event: ClipboardEvent) => {
+      const data = event.clipboardData;
+      if (!data) return;
+      if (isEditablePasteTarget(event.target)) return;
+      const items = Array.from(data.items ?? []);
+      if (items.length === 0) return;
+      const picked = imageFromPaste(items);
+      if (!picked.ok) {
+        // A clipboard with only text is an ordinary paste, and the browser's own
+        // answer is correct. `clipboard-has-text` is the one case that needs a
+        // word, because a picture WAS on the clipboard and nothing appeared.
+        if (picked.reason === "clipboard-has-text") {
+          toast(describeIntakeRejection(picked.reason));
+        }
+        return;
+      }
+      event.preventDefault();
+      void attachIntake(picked.file, "paste");
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, [attachIntake, disabled, draftId, toast]);
+
   // E-3 — drag-to-reorder, the same atomic pattern the picker panel's list
   // uses. The drag operates on the FULL id list (a filtered strip drags across
   // invisible items), so the dragged tile and the drop target are matched by
@@ -414,6 +526,46 @@ export default function FrozenKeyImagesRail({
             <Camera className="h-3.5 w-3.5" />
           </span>
         )}
+        {/* I4 — the file door, beside the doors that already exist. An icon of the
+            same size as the camera, so the strip does not grow a second row for it. */}
+        {!disabled ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 w-6 p-0 shrink-0 text-slate-700 hover:text-slate-900 hover:bg-muted/50"
+              title={intakeBusy
+                ? "Attaching…"
+                : "Attach a picture or screenshot from this computer (or paste it with Ctrl+V)"}
+              data-testid="frozen-key-images-attach"
+              disabled={intakeBusy}
+              onClick={(e) => {
+                e.stopPropagation();
+                intakeInputRef.current?.click();
+              }}
+            >
+              <ImagePlus className={`h-3.5 w-3.5 ${intakeBusy ? "animate-pulse" : ""}`} />
+              <span className="sr-only">Attach a picture from this computer</span>
+            </Button>
+            <input
+              ref={intakeInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              data-testid="frozen-key-images-attach-input"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                // Cleared before the upload, not after: choosing the same file
+                // twice in a row must fire, and a change handler that left the
+                // selection in place would silently do nothing on the second try.
+                e.target.value = "";
+                if (!file) return;
+                void attachIntake(file, "file");
+              }}
+            />
+          </>
+        ) : null}
         {aiSelectionEnabled && !disabled && eligibleItems.length > 0 ? (
           <div className="flex gap-0.5 shrink-0">
             <Button
@@ -467,8 +619,8 @@ export default function FrozenKeyImagesRail({
             ) : readState.kind === "empty" ? (
               <p className="text-[10px] text-muted-foreground py-2" data-testid="frozen-key-images-empty-hint">
                 {canCapture
-                  ? "No frozen captures yet. Click the camera to capture the active viewer, or use Capture key image in Frames mode."
-                  : "No frozen captures yet. Use Capture key image in Frames mode."}
+                  ? "No images attached yet. Click the camera to capture the active viewer, or the picture icon to attach a file or a pasted screenshot."
+                  : "No images attached yet. Use Capture key image in Frames mode, or the picture icon to attach a file or a pasted screenshot."}
               </p>
             ) : null
           ) : (

@@ -61,11 +61,20 @@ describe("the composer loop cannot go dark (U15/U16/U17/U18/U19)", () => {
   it("toasts every terminal status the poll can stop on", () => {
     // The terminal list and the toast branches must cover the same statuses.
     expect(hook).toContain('"FAILED", "APPLIED", "DISCARDED", "CANCELLED", "OBSOLETE"');
-    expect(hook).toContain('title: "AI composition failed"');
     expect(hook).toContain('title: "AI compose cancelled"');
     expect(hook).toContain('title: "AI draft obsolete"');
-    // The failure toast must say the report was untouched and where to retry.
-    expect(hook).toContain("Nothing was written to the report. Open the AI tab to retry.");
+    // E2: the failure toast is written by `failedComposeNotice`, not by this hook.
+    // The branch used to lead with `res.job.safeError`, which made the only error
+    // a radiologist saw while the rail was collapsed a machine key, and left the
+    // mapped sentence in a function nothing imported.
+    expect(hook).toContain("failedComposeNotice(res.job)");
+    expect(hook).not.toMatch(/title:\s*"AI composition failed"/);
+    expect(hook).not.toContain("res.job.safeError ||");
+    // The sentence it delegates to still states both halves U15 required: nothing
+    // was written, and where to act.
+    const noticeLib = src("lib", "reportComposer", "jobStatusNotice.ts");
+    expect(noticeLib).toContain("The report is unchanged.");
+    expect(noticeLib).toContain("Open Reporting Tools → AI to retry.");
   });
 
   it("exposes a cancel door onto the server's own discard path, and stops the poll first", () => {

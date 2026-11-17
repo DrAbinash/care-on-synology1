@@ -26,7 +26,8 @@ import {
 } from "./buildRadiologistDraftContext";
 import { canalApPromptFields } from "./canonicalCanalAp";
 import { resolveSelectedKeyImagesForCompose } from "./resolveSelectedKeyImages";
-import { assertVisionCapableModel } from "./visionCapability";
+import type { SkippedComposeImage } from "./resolveSelectedKeyImages";
+import { assertVisionCapableModel, suggestVisionCapableLocalModels } from "./visionCapability";
 import { resolvePatientIdentifiersForEgress } from "../ai/resolvePatientIdentifiers";
 import type { PatientIdentifiers } from "../ai/imageDeidentification";
 import {
@@ -41,6 +42,7 @@ import {
   resolveComposerProvider,
   assertComposerProviderPolicy,
   defaultModelFor,
+  listModels,
   assertModelSupportsCapability,
   parseComposerProviderName,
   unsupportedComposerProviderMessage,
@@ -303,6 +305,11 @@ export function buildUserPrompt(
   kind: AiComposeJobKind,
   snapshot: ComposerInputSnapshot,
   canalAp?: CanalApComposerRecord | null,
+  imageAccounting?: {
+    /** `keyImageId` of every selected image whose bytes actually reached the model. */
+    loadedIds?: readonly number[];
+    skipped?: readonly SkippedComposeImage[];
+  },
 ): string {
   if (kind === "OBSERVATIONS") {
     return buildObservationExtractionPrompt(snapshot);
@@ -315,7 +322,16 @@ export function buildUserPrompt(
   let prompt = renderRadiologistDraftContextPrompt(draftCtx, kind);
 
   if ((snapshot.aiMode ?? "TEXT_ONLY") === "SELECTED_IMAGES") {
-    const caps = (snapshot.selectedKeyImages ?? [])
+    const selected = snapshot.selectedKeyImages ?? [];
+    // The metadata block used to enumerate the whole selection while the adapter
+    // attached only the images that could be read. A model told "3 images" and
+    // given 2 answers about the third from its imagination, and a draft missing a
+    // finding that was on the unread picture is indistinguishable from a normal
+    // study. So the list is the truth: what is in front of the model, plus an
+    // explicit note about what is not.
+    const loaded = imageAccounting?.loadedIds;
+    const usable = loaded ? selected.filter((i) => loaded.includes(i.keyImageId)) : selected;
+    const caps = usable
       .map((img, i) => {
         const bits = [
           `#${i + 1}`,
@@ -327,9 +343,15 @@ export function buildUserPrompt(
         return `- ${bits.join(" | ")}`;
       })
       .join("\n");
+    const missing = imageAccounting?.skipped ?? [];
     prompt +=
       `\n\nSELECTED KEY IMAGE METADATA (supporting evidence only; observations remain authoritative):\n` +
       (caps || "- (none)") +
+      (missing.length
+        ? `\nNOT AVAILABLE TO YOU (${missing.length} of the ${selected.length} images the radiologist selected could not be read): ` +
+          `${missing.map((s) => `keyImageId=${s.keyImageId}`).join(", ")}. ` +
+          `Say explicitly that these were not reviewed. Do NOT describe or infer their content.`
+        : "") +
       `\nDo NOT claim complete MRI review. Absence on these frames is not proof of normality.`;
   }
 
@@ -512,8 +534,26 @@ export async function runReportComposer(opts: {
   const isLocalOpenAi = providerName === "local_openai_compatible";
   const isOllama = providerName === "ollama";
 
+  // The model named for THIS draft, by the person holding it: the workspace
+  // session picker, or a caller-supplied override. Read before the Ollama
+  // configuration guard below, because it is the one input that can satisfy it
+  // without the clinic-wide Report Composer model having been chosen yet.
+  const sessionModel =
+    (opts.modelOverride ?? "").trim() ||
+    (opts.snapshot.sessionModel ?? "").trim() ||
+    "";
+
   // Ollama path still requires Local AI composer runtime. Other providers do not.
-  if (isOllama && (!runtime.enabled || !runtime.model)) {
+  //
+  // One input satisfies it besides the clinic-wide default: a model the person
+  // holding THIS draft named in the session picker. Without that, a Radiology
+  // workspace with a working local Ollama and three vision tags installed refuses
+  // the draft because nobody ever opened Settings → Report Composer model — and it
+  // refuses images while silently returning deterministic text for the same click.
+  // Local AI switched OFF stays a refusal: that is a clinic policy, not a gap.
+  const runsOnNamedLocalModel =
+    Boolean(sessionModel) && runtime.localAiEnabled === true;
+  if (isOllama && (!runtime.enabled || !runtime.model) && !runsOnNamedLocalModel) {
     if (aiMode === "SELECTED_IMAGES") {
       return {
         ok: false,
@@ -616,10 +656,6 @@ export async function runReportComposer(opts: {
     }
   }
 
-  const sessionModel =
-    (opts.modelOverride ?? "").trim() ||
-    (opts.snapshot.sessionModel ?? "").trim() ||
-    "";
   const localDefaultModel = isLocalOpenAi ? await getLocalOpenAiDefaultModel() : null;
   const textModel =
     sessionModel ||
@@ -705,18 +741,28 @@ export async function runReportComposer(opts: {
             `cloud egress refused (${imagePolicy.safeError}).`,
           imagesLoaded: resolved.images.length,
           imageSourceTypes,
+          ...(resolved.skipped.length ? { skippedImages: resolved.skipped } : {}),
         },
       };
     }
 
-    // Prefer configured vision model; cloud/local-openai use registry + settings.
-    let visionModel =
+    // WHICH MODEL DOES THE SEEING.
+    //
+    // The workspace names one model per picker row and the text run honours that
+    // choice, but for Ollama the image run discarded it and used the Settings vision
+    // model instead. An operator who picked `qwen3-vl:8b` for this draft therefore
+    // had the pixels read by whatever `local_chat_vision_model` happened to hold,
+    // while the job row recorded the pick — so the audit said one model and the
+    // inference used another, and switching the picker appeared to change nothing.
+    // An explicit session choice now decides for every provider. With no choice,
+    // the answer is exactly what it was before.
+    const visionModel =
       isCloud || isLocalOpenAi
         ? (sessionModel ||
             routeModel ||
             defaultModelFor(providerName, "vision") ||
             textModel)
-        : (runtime.visionModel || "").trim() || runtime.model;
+        : (sessionModel || (runtime.visionModel || "").trim() || runtime.model);
 
     // CLOUD PIXELS NEED A PATIENT TO BE CHECKED AGAINST. The de-identification
     // gate downstream asks "does this raster show THIS patient's name, DOB, MRN
@@ -764,21 +810,19 @@ export async function runReportComposer(opts: {
     }
 
     if (isOllama) {
-      let visionOk = await assertVisionCapableModel({
+      const visionOk = await assertVisionCapableModel({
         endpoint: runtime.endpoint,
         model: visionModel,
       });
-      if (!visionOk.ok && visionModel !== runtime.model && runtime.model) {
-        const alt = await assertVisionCapableModel({
-          endpoint: runtime.endpoint,
-          model: runtime.model,
-        });
-        if (alt.ok) {
-          visionModel = runtime.model;
-          visionOk = alt;
-        }
-      }
+      // The model that cannot see used to be replaced, in silence, by the clinic's
+      // composer text model when THAT one passed the probe. The draft then reached
+      // the radiologist labelled with the model named on screen — and the two can
+      // disagree about a patient's image. Requirement: never substitute. So the
+      // second model is now only ever looked up to be NAMED in the refusal.
       if (!visionOk.ok) {
+        const candidates = await suggestVisionCapableLocalModels(runtime.endpoint, {
+          except: visionModel,
+        });
         return {
           ok: false,
           safeError: visionOk.safeError,
@@ -787,13 +831,24 @@ export async function runReportComposer(opts: {
             ...baseProvenance,
             model: visionModel,
             provider: providerName,
-            degradedReason: visionOk.detail,
+            ...(resolved.skipped.length ? { skippedImages: resolved.skipped } : {}),
+            degradedReason:
+              `${visionModel} could not be used for these images: ${visionOk.detail} ` +
+              (candidates.length
+                ? `Installed on this machine and recognised as able to read images: ${candidates.join(", ")}.`
+                : "No model installed on this Ollama is recognised as able to read images — select one in the AI Model selector, or attach one locally first."),
           },
         };
       }
     } else if (isCloud) {
       const visCap = assertModelSupportsCapability(providerName, visionModel, "vision");
       if (!visCap.ok) {
+        // Say what CAN be used, from the same registry the gate consults, so the
+        // operator is not left guessing which name the provider accepts. Nothing is
+        // switched on their behalf: their pick stands until they change it.
+        const eligible = listModels({ provider: providerName, vision: true }).map(
+          (m) => m.modelId,
+        );
         return {
           ok: false,
           safeError: visCap.safeError,
@@ -802,7 +857,12 @@ export async function runReportComposer(opts: {
             ...baseProvenance,
             model: visionModel,
             provider: providerName,
-            degradedReason: "Cloud vision requires a vision-capable registered model",
+            ...(resolved.skipped.length ? { skippedImages: resolved.skipped } : {}),
+            degradedReason:
+              `${providerName} cannot read images with '${visionModel}'. ` +
+              (eligible.length
+                ? `Vision-capable models CARE knows for this provider: ${eligible.join(", ")} — choose one in the AI Model selector.`
+                : "No vision-capable model is registered for this provider, so select a different provider for image drafting."),
           },
         };
       }
@@ -833,12 +893,16 @@ export async function runReportComposer(opts: {
       fallbackUsed: false,
       imagesLoaded: resolved.images.length,
       imageSourceTypes,
+      ...(resolved.skipped.length ? { skippedImages: resolved.skipped } : {}),
       linkedObservationIds: resolved.linkedObservationIds,
       selectedKeyImageIds: resolved.selectedKeyImageIds,
     };
 
     const system = buildCareSystemPrompt(opts.kind, opts.snapshot);
-    const user = buildUserPrompt(opts.kind, opts.snapshot, opts.canalAp);
+    const user = buildUserPrompt(opts.kind, opts.snapshot, opts.canalAp, {
+      loadedIds: resolved.images.map((i) => i.keyImageId),
+      skipped: resolved.skipped,
+    });
 
     // Images cost context on top of the clinical truth. Size num_ctx for THIS
     // request from CARE's existing empirical estimator rather than trusting the

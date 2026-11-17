@@ -266,6 +266,7 @@ beforeEach(() => {
       images: h.resolvedImages,
       selectedKeyImageIds,
       linkedObservationIds: [],
+      skipped: [],
     };
   });
 });

@@ -125,3 +125,37 @@ export async function assertVisionCapableModel(opts: {
     detail: "Could not positively confirm vision capability for the configured model.",
   };
 }
+
+/**
+ * The models this Ollama actually has that CARE recognises as able to read an
+ * image, excluding `except`.
+ *
+ * WHY THIS EXISTS. A refusal that says "the configured model cannot see" leaves a
+ * radiologist with a settings screen and no idea what to type in it. The names are
+ * already fetched by the probe above, so the answer costs one cache read. It is
+ * deliberately a SUGGESTION, never a selection: nothing here switches the model,
+ * because a draft produced by a different model than the one the operator chose is
+ * a draft attributed to the wrong thing. The classification is the name table, not
+ * `/api/show` — probing every installed model would put a request per tag in front
+ * of a cold Ollama for the sake of an error message — so the wording the caller
+ * uses has to stay "CARE recognises", which is exactly what the table is.
+ *
+ * Best-effort: an unreachable server or a failed read returns an empty list, and
+ * the refusal stays useful without one.
+ */
+export async function suggestVisionCapableLocalModels(
+  endpoint: string,
+  opts?: { except?: string },
+): Promise<string[]> {
+  try {
+    const reach = await probeOllamaReachable(endpoint, 4000);
+    if (!reach.reachable) return [];
+    const except = (opts?.except ?? "").trim().toLowerCase();
+    return [...new Set((reach.models ?? []).map((m) => String(m).trim()).filter(Boolean))]
+      .filter((m) => m.toLowerCase() !== except)
+      .filter((m) => classifyOllamaModelVisionByName(m) === "vision")
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}

@@ -13,6 +13,7 @@ import {
   type ComposerInputPreview,
 } from "@/lib/reportComposer/composerInputPreview";
 import { resolveRefineTarget } from "@/lib/reportComposer/refineTarget";
+import { failedComposeNotice } from "@/lib/reportComposer/jobStatusNotice";
 import {
   composeDegradedReason,
   computeSnapshotHashes,
@@ -225,12 +226,15 @@ export function useReportComposer(opts: {
           // The failure text also renders inside the AI tab, but the rail is
           // usually collapsed while images are being read — without this
           // branch the poll stops in silence and the wait never ends.
-          toast({
-            title: "AI composition failed",
-            description: `${res.job.safeError || "The provider did not return a draft."} Nothing was written to the report. Open the AI tab to retry.`,
-            variant: "destructive",
-            duration: 10000,
-          });
+          //
+          // `failedComposeNotice` is what makes this branch readable at all. The
+          // description used to begin with `res.job.safeError`, so the only
+          // sentence a radiologist saw while reading images was a machine key —
+          // `selected_images_total_size Nothing was written to the report.` — and
+          // the mapped sentence, the reason and the door to fix it lived in a
+          // function this hook never called.
+          const notice = failedComposeNotice(res.job);
+          if (notice) toast({ ...notice, duration: 10000 });
         } else if (res.job.status === "CANCELLED") {
           // Reached when the job was cancelled from elsewhere (another
           // window); the in-window Cancel button toasts for itself after

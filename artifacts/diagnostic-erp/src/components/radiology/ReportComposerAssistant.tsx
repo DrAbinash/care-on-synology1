@@ -15,6 +15,7 @@ import {
 } from "@/lib/reportComposer/types";
 import type { ComposerInputPreview } from "@/lib/reportComposer/composerInputPreview";
 import { composerInputSummaryLine } from "@/lib/reportComposer/composerInputPreview";
+import { describeComposeFailure } from "@/lib/reportComposer/jobStatusNotice";
 import { shouldSubmitAiInstructionKey } from "@/lib/aiInstructionKeys";
 import type { ComposerIdentityConflict } from "@/lib/pacsMatchIdentity";
 
@@ -272,6 +273,8 @@ function provenanceFromJob(job: ComposeJobView | null): {
   model?: string;
   personaVersion?: string;
   imagesLoaded?: number;
+  selectedKeyImageIds?: number[];
+  skippedImages?: SkippedKeyImageProvenance[];
   degradedReason?: string | null;
   referenceKnowledge?: ReferenceKnowledgeEntry[];
   referenceKnowledgeNote?: string;
@@ -284,6 +287,8 @@ function provenanceFromJob(job: ComposeJobView | null): {
           model?: string;
           personaVersion?: string;
           imagesLoaded?: number;
+          selectedKeyImageIds?: number[];
+          skippedImages?: SkippedKeyImageProvenance[];
           degradedReason?: string | null;
           referenceKnowledge?: ReferenceKnowledgeEntry[];
           referenceKnowledgeNote?: string;
@@ -296,6 +301,39 @@ function provenanceFromJob(job: ComposeJobView | null): {
     ...(v?.provenance ?? {}),
     warnings: v?.warnings,
   };
+}
+
+/** One selected image the model never saw, as the server recorded it. */
+type SkippedKeyImageProvenance = {
+  keyImageId: number;
+  reason: string;
+  detail: string;
+};
+
+/**
+ * "3 images selected" is a statement about the radiologist's clicks, and until now
+ * it was also the only image count the panel showed. When a file could not be read
+ * the draft was built from fewer pictures than that line claimed, and a finding the
+ * model never saw is indistinguishable from a finding the study does not have. So
+ * the partial case is said out loud, with the server's own reason per image.
+ */
+export function keyImageUseLine(p: {
+  selectedCount: number;
+  imagesLoaded?: number;
+  skippedImages?: SkippedKeyImageProvenance[];
+}): string | null {
+  const skipped = p.skippedImages ?? [];
+  if (!skipped.length) return null;
+  const used = p.imagesLoaded ?? Math.max(0, p.selectedCount - skipped.length);
+  const which = skipped
+    .map((s) => `#${s.keyImageId} — ${s.detail}`)
+    .join("; ");
+  const one = skipped.length === 1;
+  return (
+    `${used} of ${p.selectedCount} selected images were used — ` +
+    `${skipped.length} could not be read, so the AI did not see ${one ? "it" : "them"}: ${which}. ` +
+    `Anything absent from this draft may simply be absent from the pictures it was given.`
+  );
 }
 
 /**
@@ -356,6 +394,12 @@ export function ReportComposerAssistant(props: Props) {
     && props.selectedKeyImageCount > 0;
   const provenance = provenanceFromJob(props.job);
   const warningList = provenance.warnings ?? [];
+  // Null unless the server reported images it could not read — see keyImageUseLine.
+  const partialImageUse = keyImageUseLine({
+    selectedCount: props.selectedKeyImageCount,
+    imagesLoaded: provenance.imagesLoaded,
+    skippedImages: provenance.skippedImages,
+  });
   const isFallbackDraft = isDeterministicComposeFallback(props.job);
   // The server's own sentence for why this draft is mechanical, printed verbatim.
   // The banner used to carry one hardcoded cause — "configure a model" — for every
@@ -519,6 +563,15 @@ export function ReportComposerAssistant(props: Props) {
           {" · "}
           AI-selected images: <span className="font-medium text-foreground">{props.selectedKeyImageCount}</span>
         </p>
+        {partialImageUse && (
+          <p
+            className="rounded border border-orange-300 bg-orange-50 px-1.5 py-1 text-[10px] leading-4 text-orange-900"
+            data-testid="ai-key-images-partial"
+            role="status"
+          >
+            {partialImageUse}
+          </p>
+        )}
         <p className="text-[10px] text-muted-foreground">
           Selected images support the draft; radiologist observations remain authoritative.
         </p>
@@ -705,12 +758,28 @@ export function ReportComposerAssistant(props: Props) {
         </div>
       )}
 
-      {!foreignStudy && props.job?.safeError && props.job.status === "FAILED" && (
-        <p className="text-[11px] text-red-700" data-testid="ai-compose-failed">
-          AI composition failed — report unchanged. ({props.job.safeError})
-          {provenance.degradedReason ? ` ${provenance.degradedReason}` : ""}
-        </p>
-      )}
+      {!foreignStudy && props.job?.safeError && props.job.status === "FAILED" && (() => {
+        // The machine key is the audit row's identifier, so it stays visible — but it is
+        // no longer the whole sentence. A radiologist has to learn from this panel which
+        // door is shut and what to click, not that some string called
+        // `cloud_image_sources_not_attested` exists.
+        const said = describeComposeFailure(props.job.safeError, provenance.degradedReason);
+        return (
+          <div
+            className="rounded-md border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-950 space-y-0.5"
+            data-testid="ai-compose-failed"
+            role="alert"
+          >
+            <p className="font-semibold">{said.headline}</p>
+            {said.action && <p>{said.action}</p>}
+            <p className="text-[10px] text-red-800">
+              The report is unchanged.
+              {said.serverDetail ? ` ${said.serverDetail}` : ""}
+              {said.code ? ` (${said.code})` : ""}
+            </p>
+          </div>
+        );
+      })()}
 
       {!foreignStudy && props.job?.status === "FAILED" && (provenance.warnings?.length ?? 0) > 0 && (
         <div className="rounded-md border border-red-300 bg-red-50 text-red-950 p-2 text-[11px] space-y-0.5" data-testid="ai-compose-failure-reason">

@@ -26,6 +26,21 @@ import {
 export const COMPOSER_MAX_IMAGE_BYTES = 2_500_000;
 export const COMPOSER_MAX_TOTAL_IMAGE_BYTES = 8_000_000;
 
+/** Why one selected image could not be used while the rest of the selection could. */
+export type SkippedComposeImageReason =
+  | "path_rejected"
+  | "mime"
+  | "unreadable"
+  | "size"
+  | "total_size";
+
+export type SkippedComposeImage = {
+  keyImageId: number;
+  reason: SkippedComposeImageReason;
+  /** Clinician-facing sentence. Never a path and never the bytes. */
+  detail: string;
+};
+
 export type ResolvedComposeImage = {
   keyImageId: number;
   mimeType: "image/jpeg" | "image/png" | "image/webp";
@@ -47,6 +62,13 @@ export type ResolveComposeImagesResult =
       images: ResolvedComposeImage[];
       selectedKeyImageIds: number[];
       linkedObservationIds: string[];
+      /**
+       * Selected images CARE could not read, in the order they were dropped.
+       * A draft built from two of three requested pictures must say so — an
+       * omitted image is clinically invisible otherwise, and the radiologist
+       * would review the draft believing every picture they picked was used.
+       */
+      skipped: SkippedComposeImage[];
     }
   | {
       ok: false;
@@ -125,6 +147,7 @@ export async function resolveSelectedKeyImagesForCompose(opts: {
 
   const byId = new Map(rows.map((r) => [r.id, r]));
   const images: ResolvedComposeImage[] = [];
+  const skipped: SkippedComposeImage[] = [];
   const linkedObservationIds: string[] = [];
   let totalBytes = 0;
 
@@ -147,6 +170,10 @@ export async function resolveSelectedKeyImagesForCompose(opts: {
       },
       opts.ownership,
     );
+    // An image belonging to a DIFFERENT patient is never dropped-and-continued.
+    // Skipping it would be the quieter choice, and the wrong one: the selection
+    // then carries a wrong-patient reference that the review screen never sees.
+    // A refusal names the event in the job row.
     if (!owned.ok) {
       return {
         ok: false,
@@ -157,61 +184,67 @@ export async function resolveSelectedKeyImagesForCompose(opts: {
     }
 
     // Never use client caption/UID metadata as ownership evidence — only for prompt context.
+    //
+    // Everything below this line is an STORAGE/FORMAT condition on ONE picture, not a
+    // security verdict, so it drops that picture and keeps the rest. The old code
+    // returned on the first failure, which meant one stale file — a capture whose
+    // bytes never landed on this container's layer, a 20-year-old JPEG over the size
+    // cap — discarded the two good images the radiologist also selected, and the
+    // refusal named none of them.
+    const unusable = (reason: SkippedComposeImageReason, detail: string) =>
+      skipped.push({ keyImageId: row.id, reason, detail });
+
     const abs = resolveKeyImageDiskPath(row.imageUrl);
     if (!abs) {
-      return {
-        ok: false,
-        safeError: "selected_images_path_rejected",
-        detail: "Key image path failed safety checks.",
-        selectedKeyImageIds,
-      };
+      unusable(
+        "path_rejected",
+        "Its file location failed CARE's safety checks, so it was not read.",
+      );
+      continue;
     }
     const base = path.basename(abs);
     if (!isSafeKeyImageFilename(base) || !abs.includes("radiology-key-images")) {
-      return {
-        ok: false,
-        safeError: "selected_images_path_rejected",
-        selectedKeyImageIds,
-      };
+      unusable(
+        "path_rejected",
+        "Its file location failed CARE's safety checks, so it was not read.",
+      );
+      continue;
     }
     const mime = mimeFromFilename(base);
     if (!mime) {
-      return {
-        ok: false,
-        safeError: "selected_images_mime",
-        detail: "Unsupported key image MIME type.",
-        selectedKeyImageIds,
-      };
+      unusable("mime", "Its file format is not one a vision model can read.");
+      continue;
     }
 
     let buf: Buffer;
     try {
       buf = await fs.readFile(abs);
     } catch {
-      return {
-        ok: false,
-        safeError: "selected_images_unreadable",
-        detail: "Selected key image file is missing or unreadable.",
-        selectedKeyImageIds,
-      };
+      unusable(
+        "unreadable",
+        "Its file is missing from storage or could not be opened.",
+      );
+      continue;
     }
     if (buf.byteLength <= 0 || buf.byteLength > COMPOSER_MAX_IMAGE_BYTES) {
-      return {
-        ok: false,
-        safeError: "selected_images_size",
-        detail: "Selected key image exceeds per-image size limit.",
-        selectedKeyImageIds,
-      };
+      unusable(
+        "size",
+        `It is ${
+          buf.byteLength <= 0
+            ? "empty"
+            : `${(buf.byteLength / 1_000_000).toFixed(1)} MB`
+        }, over the ${COMPOSER_MAX_IMAGE_BYTES / 1_000_000} MB per-image limit.`,
+      );
+      continue;
+    }
+    if (totalBytes + buf.byteLength > COMPOSER_MAX_TOTAL_IMAGE_BYTES) {
+      unusable(
+        "total_size",
+        "Together with the images already loaded it exceeds the total size allowed for one request.",
+      );
+      continue;
     }
     totalBytes += buf.byteLength;
-    if (totalBytes > COMPOSER_MAX_TOTAL_IMAGE_BYTES) {
-      return {
-        ok: false,
-        safeError: "selected_images_total_size",
-        detail: "Total selected key image bytes exceed limit.",
-        selectedKeyImageIds,
-      };
-    }
 
     const obsId = row.observationId ?? null;
     if (obsId) linkedObservationIds.push(obsId);
@@ -231,11 +264,38 @@ export async function resolveSelectedKeyImagesForCompose(opts: {
     });
   }
 
+  // Nothing usable survived. The old single-image code is back, so an operator
+  // reading the job sees the same code as before for the same overall condition —
+  // just now chosen from what actually happened to each picture.
+  if (images.length === 0) {
+    const first = skipped[0];
+    const safeError =
+      first?.reason === "mime"
+        ? "selected_images_mime"
+        : first?.reason === "size"
+          ? "selected_images_size"
+          : first?.reason === "total_size"
+            ? "selected_images_total_size"
+            : "selected_images_unreadable";
+    return {
+      ok: false,
+      safeError,
+      detail:
+        selectedKeyImageIds.length === 1
+          ? `Selected key image ${first ? "was unusable: " + first.detail : "could not be read"}.`
+          : `None of the ${selectedKeyImageIds.length} selected key images could be read — ${skipped
+              .map((s) => s.detail.toLowerCase())
+              .join("; ")}.`,
+      selectedKeyImageIds,
+    };
+  }
+
   return {
     ok: true,
     images,
     selectedKeyImageIds,
     linkedObservationIds: [...new Set(linkedObservationIds)],
+    skipped,
   };
 }
 

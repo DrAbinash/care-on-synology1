@@ -49,7 +49,17 @@ describe("cloud vision opt-in wording (source contract)", () => {
   it("is honest only while the server really does share one key across vendors", () => {
     // If a future change makes this DeepSeek-only for real, the label above becomes the
     // lie — this test fails here to force the wording to be revisited, not to be kept.
-    expect(reportComposer).toMatch(/cloudVisionAllowed:\s*deepseekCloudVisionAllowed/);
+    //
+    // D4 — the composer's diagnostics and cloud-vision trial used to re-derive this
+    // permission themselves from `deepseekCloudVisionAllowed` alone, while the send
+    // path honoured either stored key. That made the one screen whose job is to TEST
+    // cloud vision refuse pixels an ordinary draft was allowed to send. Both now ask
+    // the single owner, so the contract this test holds moved into that owner: the
+    // route must read `policy.cloudVisionAllowed`, and the key the label names must
+    // stay the opt-in for every vendor inside `aiSecurityPolicy.ts`.
+    expect(reportComposer).toMatch(/cloudVisionAllowed:\s*policy\.cloudVisionAllowed/);
+    expect(reportComposer).toMatch(/const cloudVisionAllowed = trialPolicy\.cloudVisionAllowed/);
+    expect(reportComposer).not.toMatch(/cloudVisionAllowed:\s*deepseekCloudVisionAllowed/);
     // PR-A2 moved the reading out of the route and into one resolver the routes and the
     // gateway both ask. The contract is the same one this test has always held: the
     // DeepSeek-named key is the opt-in for EVERY vendor, so the label must keep naming

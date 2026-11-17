@@ -1773,6 +1773,15 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
         label: string;
         displayName?: string | null;
         execution?: string;
+        composerSupported?: boolean;
+        models?: Array<{
+          modelId: string;
+          displayName: string;
+          vision: "yes" | "no" | "unconfirmed";
+          local: boolean;
+          configured: boolean;
+          experimental: boolean;
+        }>;
       }
     >;
   }>({
@@ -1781,25 +1790,75 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     staleTime: 60_000,
   });
 
+  /**
+   * V1 — the picker used to be one row per provider, built from that provider's
+   * `defaultModel`, so the only model selectable at the reporting screen was
+   * whatever an administrator last saved in Settings. A cloud vision model could
+   * not be chosen for an image draft, and a second local tag could not be chosen
+   * at all — while the composer's send path would honour any of them. The full
+   * registry list now comes from the server (`models`), with each row's vision
+   * state, and the configured one sorts first so the common case is unchanged.
+   *
+   * No MODEL is filtered out here: an image-incapable model stays selectable for
+   * every mode, because a row that vanishes can't tell the radiologist why. The
+   * panel labels what the selection means, and the server still refuses a draft
+   * it cannot honestly complete. A whole PROVIDER with no composer adapter is
+   * dropped, because that refusal is about routing, not about the study, and no
+   * wording on the row would make it a choice anyone could use.
+   */
   const composerSessionModelOptions = useMemo(() => {
     const providers = aiProviderSettingsForComposer?.providers ?? {};
-    const opts: Array<{ value: string; label: string; provider: string; model: string }> = [];
+    const opts: Array<{
+      value: string;
+      label: string;
+      provider: string;
+      model: string;
+      vision: "yes" | "no" | "unconfirmed";
+      local: boolean;
+    }> = [];
     for (const p of Object.values(providers)) {
       if (!p.isEnabled) continue;
-      const model = (p.defaultModel ?? "").trim();
-      if (!model) continue;
+      // A provider with no composer adapter is not a model choice the composer
+      // screen can honour, so it is not offered: picking Google Gemini here would
+      // end in `composer_provider_not_supported` after the images were already
+      // selected. The check is `=== false`, not falsy, because an older server
+      // sends no field at all and its enabled providers stay listed as before.
+      if (p.composerSupported === false) continue;
       const exec = p.execution === "LOCAL" || p.provider === "ollama" || p.provider === "local_openai_compatible"
         ? "Local"
         : "Cloud";
-      const display =
-        (p.displayName ?? "").trim() ||
-        `${p.label} · ${model}`;
-      opts.push({
-        value: `${p.provider}::${model}`,
-        label: `${display} (${exec})`,
-        provider: p.provider,
-        model,
-      });
+      const display = (p.displayName ?? "").trim() || p.label;
+      const rows = p.models ?? [];
+      if (rows.length === 0) {
+        // Legacy shape: an older server, or a provider with no composer adapter.
+        // Keep the single configured-model row exactly as it was offered before.
+        const model = (p.defaultModel ?? "").trim();
+        if (!model) continue;
+        opts.push({
+          value: `${p.provider}::${model}`,
+          label: `${(p.displayName ?? "").trim() || `${p.label} · ${model}`} (${exec})`,
+          provider: p.provider,
+          model,
+          vision: "unconfirmed",
+          local: exec === "Local",
+        });
+        continue;
+      }
+      const ordered = [...rows].sort(
+        (a, b) =>
+          Number(b.configured) - Number(a.configured)
+          || a.displayName.localeCompare(b.displayName),
+      );
+      for (const m of ordered) {
+        opts.push({
+          value: `${p.provider}::${m.modelId}`,
+          label: `${display} · ${m.displayName} (${exec})${m.vision === "yes" ? " · reads images" : ""}`,
+          provider: p.provider,
+          model: m.modelId,
+          vision: m.vision,
+          local: m.local,
+        });
+      }
     }
     return opts;
   }, [aiProviderSettingsForComposer]);

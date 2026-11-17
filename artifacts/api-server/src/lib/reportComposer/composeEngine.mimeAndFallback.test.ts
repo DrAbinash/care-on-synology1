@@ -51,6 +51,7 @@ vi.mock("../ai/resolvePatientIdentifiers", () => ({
 }));
 vi.mock("./visionCapability", () => ({
   assertVisionCapableModel,
+  suggestVisionCapableLocalModels: vi.fn(async () => [] as string[]),
   __resetVisionCapabilityCacheForTests: vi.fn(),
 }));
 vi.mock("./providers", async () => {
@@ -155,6 +156,7 @@ describe("runReportComposer SELECTED_IMAGES MIME preservation", () => {
       ],
       selectedKeyImageIds: [1, 2, 3],
       linkedObservationIds: [],
+      skipped: [],
     });
     composeMock.mockResolvedValue({
       ok: true,
@@ -221,6 +223,7 @@ describe("PR-A / PR-A2 — the image gate is re-run on the bytes' real provenanc
       })),
       selectedKeyImageIds: sourceTypes.map((_, i) => i + 1),
       linkedObservationIds: [],
+      skipped: [],
     };
   }
 
