@@ -146,6 +146,21 @@ export const ComposerEvidenceProvenanceSchema = z.object({
    */
   imageSourceTypes: z.array(z.string()).optional(),
   /**
+   * Selected images that were NOT put in front of the model, with the reason.
+   * `imagesLoaded` alone cannot express "three were chosen, two were used": the
+   * reviewing radiologist has to know a picture is missing from the draft, or an
+   * absence in the AI text reads as an absence in the patient.
+   */
+  skippedImages: z
+    .array(
+      z.object({
+        keyImageId: z.number(),
+        reason: z.enum(["path_rejected", "mime", "unreadable", "size", "total_size"]),
+        detail: z.string(),
+      }),
+    )
+    .optional(),
+  /**
    * Where the request actually went, as the adapter reported it: `local` | `cloud`
    * | null when no socket was opened. Named for the SEND, not for the setting the
    * operator believed in, because the audit row is evidence about what happened.

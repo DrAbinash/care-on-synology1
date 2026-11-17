@@ -38,6 +38,7 @@ vi.mock("../ssrf/ollamaUrlGuard", () => ({ validateOllamaUrl }));
 vi.mock("./resolveSelectedKeyImages", () => ({ resolveSelectedKeyImagesForCompose }));
 vi.mock("./visionCapability", () => ({
   assertVisionCapableModel,
+  suggestVisionCapableLocalModels: vi.fn(async () => [] as string[]),
   __resetVisionCapabilityCacheForTests: vi.fn(),
 }));
 // The clinic-wide reference-knowledge switch, pinned here instead of inherited from whatever the
@@ -124,6 +125,7 @@ function mockImages(count: number) {
     ok: true,
     images: images(count),
     linkedObservationIds: [],
+    skipped: [],
     selectedKeyImageIds: Array.from({ length: count }, (_, i) => i + 1),
   });
 }
