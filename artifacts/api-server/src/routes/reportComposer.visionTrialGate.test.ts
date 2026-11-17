@@ -23,11 +23,19 @@ describe("POST /vision-trial cloud-vision gate", () => {
   });
 
   test("the only writer of the flag reads the admin setting", () => {
+    // T8 collapsed the two fail-closed assignments into one, because the second
+    // existed only to fail closed when the ops read threw — and that failure is
+    // handled inside `resolveAiSecurityPolicy()` now. The count was never the
+    // invariant; the writer's source is, so it is what this reads.
     const assignments = source.match(/cloudVisionAllowed = [^;\n]+/g) ?? [];
-    expect(assignments.length).toBeGreaterThanOrEqual(2);
+    expect(assignments.length).toBeGreaterThanOrEqual(1);
     for (const a of assignments) {
-      expect(a).toMatch(/= false|ops\.deepseekCloudVisionAllowed === true/);
+      expect(a).toMatch(
+        /= false|= trialPolicy\.cloudVisionAllowed|ops\.deepseekCloudVisionAllowed === true/,
+      );
     }
+    expect(source).toContain("const trialPolicy = await resolveAiSecurityPolicy();");
+    expect(source).not.toMatch(/cloudVisionAllowed = true/);
   });
 });
 

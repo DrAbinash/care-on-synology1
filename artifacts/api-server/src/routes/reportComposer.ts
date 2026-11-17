@@ -54,6 +54,7 @@ import {
 import { runDeepSeekVisionAbTrial } from "../lib/reportComposer/providers/deepseekVisionTrial";
 import { normalizeTrialImageSet } from "../lib/reportComposer/trialImageSet";
 import { getOvernightOpsControls } from "../lib/ai/clinicalConfigService";
+import { resolveAiSecurityPolicy } from "../lib/ai/aiSecurityPolicy";
 import {
   BUILTIN_PROVIDER_CONFIGS,
   listBuiltinModels,
@@ -454,6 +455,14 @@ reportComposerRouter.get("/diagnostics", async (req, res): Promise<void> => {
   } catch {
     /* soft */
   }
+  // D4 — this screen used to report `cloudVisionAllowed` as a copy of
+  // `deepseekCloudVisionAllowed`, while the composer's own egress pass
+  // (`resolveAiSecurityPolicy`) honours either stored key. A clinic that opened
+  // cloud vision through the general switch therefore saw "not allowed" here and
+  // a draft that was allowed to run, and no screen could explain the difference.
+  // The policy function is the single authority for what the send path does, so
+  // the diagnostics read it instead of re-deriving one of its two inputs.
+  const policy = await resolveAiSecurityPolicy();
   res.json({
     ok: true,
     composer: {
@@ -484,7 +493,8 @@ reportComposerRouter.get("/diagnostics", async (req, res): Promise<void> => {
       openaiBaseUrl: oa.baseUrl,
       nightVisionProvider,
       deepseekCloudVisionAllowed,
-      cloudVisionAllowed: deepseekCloudVisionAllowed,
+      cloudVisionAllowed: policy.cloudVisionAllowed,
+      aiSecurityMode: policy.mode,
       deepSeekNote: ds.configured
         ? "DeepSeek official API key is configured server-side. Local Ollama remains default. Cloud vision requires explicit trial confirmation."
         : "DeepSeek API key not configured (set DEEPSEEK_API_KEY). Local Ollama remains default.",
@@ -826,13 +836,16 @@ reportComposerRouter.post("/vision-trial", async (req, res): Promise<void> => {
   // opt-in" a suggestion the caller could overrule. The confirm checkbox stays:
   // it records that the operator acknowledged the trial, it does not authorise
   // it. Denials are the fail-closed branch.
-  let cloudVisionAllowed = false;
-  try {
-    const ops = await getOvernightOpsControls();
-    cloudVisionAllowed = ops.deepseekCloudVisionAllowed === true;
-  } catch {
-    cloudVisionAllowed = false;
-  }
+  //
+  // T8 — the value comes from `resolveAiSecurityPolicy()`, the same owner the
+  // composer's send path asks, rather than from a hand-rolled read of the
+  // DeepSeek-named key only. The trial used to refuse pixels that the ordinary
+  // draft was allowed to send under the clinic's general cloud-vision switch, so
+  // the screen that exists to test cloud vision was the one place it could not be
+  // tested; and both keys are fail-closed inside the resolver, so this is not a
+  // wider door — it is the same door, read once.
+  const trialPolicy = await resolveAiSecurityPolicy();
+  const cloudVisionAllowed = trialPolicy.cloudVisionAllowed;
 
   // The picture set is validated as a whole, and a set that breaks a rule is refused rather
   // than trimmed. The old code mapped, filtered and then `.slice(0, 6)`, so eight selected
