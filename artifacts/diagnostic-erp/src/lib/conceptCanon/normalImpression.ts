@@ -36,7 +36,7 @@
 import type { AppliedPathologyPatch } from "../zai-workspace/store";
 import type { ObservationRole } from "../observationSlot";
 import { isImpressionworthyAbnormal, isSystemOwnedBaseline } from "./contentPacks";
-import { assertsStudyNormal } from "@workspace/report-quality";
+import { assertsStudyNormal, assertedAbnormality } from "@workspace/report-quality";
 import { splitToSentences } from "../reportFieldMerge";
 import { isAbnormalFindingsLine } from "../abnormalEmphasis";
 
@@ -147,6 +147,17 @@ export function hasImpressionworthyAbnormal(
 }
 
 /**
+ * Normality wording the registry's denial reader does not know: `DENIAL_AFTER`
+ * recognises "not seen / excluded / ruled out", and its window stops at the first comma
+ * on purpose (`windowAfter`, clinicalTerms.ts:425) because crossing it would deny
+ * "small disc bulge, the canal is normal" as surely as it denies the case below. So
+ * "calcifications, normal for age" reaches `assertedAbnormality` as an assertion, and
+ * this list is what says otherwise.
+ */
+const NORMALITY_WORDING =
+  /\b(?:normal\w*|unremarkable|negative|intact|preserved|patent|for age|age[- ]appropriate|within normal limits)\b/i;
+
+/**
  * Does this sentence state an abnormality, rather than deny one?
  *
  * The concept registry cannot answer it alone, and the gap is not hypothetical:
@@ -158,11 +169,32 @@ export function hasImpressionworthyAbnormal(
  * LS spine" box carries concept `spondylolisthesis`, so a concept test alone would
  * let a normal statement delete the normal.
  *
- * So the sentence is authoritative, and it is read by `isAbnormalFindingsLine` —
- * the precision-first classifier every printed surface already uses to decide
- * which lines to bold, not a new vocabulary. A whole-examination normal never
- * qualifies: "Normal MRI of the lumbosacral spine. No significant disc, canal,
- * foraminal or neural compressive abnormality." reads as a normal on both arms.
+ * So the sentence is authoritative, and two readings of it are consulted.
+ * `isAbnormalFindingsLine` is the precision-first classifier every printed surface
+ * already uses to decide which lines to bold; it is deliberately NOT widened here,
+ * because widening it restyles every report in the clinic and its own suite pins its
+ * vocabulary. Beside it sits the shared clinical vocabulary — `assertedAbnormality`,
+ * the denial-aware registry the contradiction validators and the Impression dependency
+ * already read — which names what the bolding cues never list. The measured case is
+ * this file's own residual: "Restricted diffusion in the left frontal cortex, with
+ * corresponding low signal on ADC." is invisible to the classifier and named by the
+ * registry, and the report printed "Normal MRI of the brain." underneath it.
+ *
+ * The registry is the new licence to withdraw a normal in this module, so it is granted
+ * more carefully than the classifier's own reading: only to a sentence that says nothing
+ * normal anywhere in it. That bound is a measurement, not caution. Run over every
+ * shipped normal-tagged format (26 on this checkout, enumerated by
+ * `normalYieldShippedFormats.test.ts`) as this code applies them, the ungated arm made
+ * exactly one normal study assert an abnormality — `CT Brain — Normal`, on "Pineal and
+ * choroid plexus calcifications, normal for age." — and an abnormality the format wrote
+ * is not something the radiologist claimed. Gated, that sentence reads as the normal
+ * statement it is, the DWI sentence still reads as an abnormality, and
+ * `reportAssertsAbnormality` answers false for all 26 while answering true the moment a
+ * DWI finding is typed in.
+ *
+ * A whole-examination normal never qualifies on either arm: "Normal MRI of the
+ * lumbosacral spine. No significant disc, canal, foraminal or neural compressive
+ * abnormality." is rejected before both.
  */
 export function statesAbnormalImpressionText(
   contribution: string | undefined | null,
@@ -170,7 +202,8 @@ export function statesAbnormalImpressionText(
   const text = (contribution ?? "").trim();
   if (!text) return false;
   if (assertsStudyNormal(text)) return false;
-  return isAbnormalFindingsLine(text);
+  if (isAbnormalFindingsLine(text)) return true;
+  return !NORMALITY_WORDING.test(text) && assertedAbnormality(text) !== null;
 }
 
 /**
