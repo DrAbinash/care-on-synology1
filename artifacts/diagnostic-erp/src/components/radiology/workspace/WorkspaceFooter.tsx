@@ -9,7 +9,7 @@ import {
   Lock, AlertTriangle, ChevronLeft, ChevronRight, ChevronDown, Pause, Clock, Sparkles, ShieldCheck,
   Brain, Activity, Zap, Share2, Eye, PanelLeftClose, PanelLeftOpen,
   PanelRightClose, PanelRightOpen,
-  CheckCircle2, Save,
+  Save,
   Maximize2, Columns2, Monitor, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
   Trash2, MonitorPlay, Plus, Undo2, Link2,
 } from "lucide-react";
@@ -421,26 +421,40 @@ export function WorkspaceFooter({ vm }: { vm: RadiologyWorkspaceVm }) {
 
   return (
     <>
-      {/* ─── Footer: shortcuts + status ─── */}
+      {/* ─── Footer: status + the two entries that earn their pixels ───
+          CALM LAYOUT 2026-11-16 — the ten-hint key row moved into the `?`
+          shortcut help (lib/reportingShortcutHelp.ts), which already listed
+          every binding except `:macro + Tab`. The footer keeps the one
+          shortcut worth advertising at reading distance and the `?` that
+          opens the rest. The Zero-Click brand chip was decorative — it was
+          on even when the read loop was off; the active state is the
+          Auto-advance badge here and the completion chip over the canvas. */}
       <footer className="flex items-center justify-between border-t border-emerald-200/60 px-3 py-1.5 bg-gradient-to-r from-emerald-50/60 via-card to-emerald-50/60 text-[10px] text-muted-foreground shadow-[0_-1px_3px_rgba(16,185,129,0.08)]">
         <div className="flex items-center gap-3">
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌘K</kbd> palette</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃↵</kbd> finalize</span>
-          <span data-testid="footer-save-and-next"><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃⇧↵</kbd> save & next</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃S</kbd> save</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃⇧N</kbd> next</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃⇧P</kbd> previous</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">⌃⇧K</kbd> park</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">:macro</kbd>+<kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">Tab</kbd></span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">?</kbd> shortcuts</span>
-          <span><kbd className="rounded bg-emerald-100 text-emerald-700 border border-emerald-200 px-1 py-0.5 font-mono shadow-sm">Alt+]</kbd> Reporting Tools</span>
+          <button
+            type="button"
+            data-testid="footer-save-and-next"
+            onClick={() => void _handleFrictionlessSaveAndNext?.()}
+            className="rounded bg-emerald-100/70 border border-emerald-200 px-1.5 py-0.5 text-emerald-800 hover:bg-emerald-200/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500"
+            title="Ctrl+Shift+Enter"
+          >
+            <kbd className="font-mono">⌃⇧↵</kbd> save & next
+          </button>
+          <button
+            type="button"
+            onClick={() => setShortcutHelpOpen?.(true)}
+            data-testid="footer-shortcut-help"
+            aria-label="Show keyboard shortcuts"
+            className="flex items-center gap-1 rounded border border-transparent px-1.5 py-0.5 hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Keyboard className="h-3 w-3" /> Shortcuts <kbd className="rounded bg-muted px-1 py-0.5 font-mono">?</kbd>
+          </button>
         </div>
         {study?.lockedBy && <div className="flex items-center gap-1.5 text-amber-600"><Lock className="h-3 w-3" />Locked by you</div>}
         <div className="flex items-center gap-2">
           {study?.criticalFlag && <Badge variant="outline" className="text-[9px] bg-rose-50 text-rose-700 border-rose-200"><AlertTriangle className="h-2.5 w-2.5 mr-0.5" />Critical</Badge>}
           {preloadTriggered && <Badge variant="outline" className="text-[9px] bg-sky-50 text-sky-700 border-sky-200"><Zap className="h-2.5 w-2.5 mr-0.5" />Preloaded</Badge>}
           {readingSession.enabled && <Badge variant="outline" className="text-[9px] bg-emerald-50 text-emerald-700 border-emerald-200"><ChevronRight className="h-2.5 w-2.5 mr-0.5" />Auto-advance</Badge>}
-          <span className="text-emerald-600 font-semibold flex items-center gap-1"><CheckCircle2 className="h-3 w-3" /> Zero-Click Read Loop</span>
         </div>
       </footer>
 

@@ -220,7 +220,7 @@ async function runImport(req: StaffAuthRequest, res: Response, opts: {
     .where(eq(emergencyImportedTransactionsTable.batchId, (
       await db.select({ id: emergencyReconciliationBatchesTable.id }).from(emergencyReconciliationBatchesTable).where(eq(emergencyReconciliationBatchesTable.batchUuid, batchUuid)).limit(1)
     )[0]?.id ?? 0));
-  await markEmergencyNasReconciled({
+  const deviceSync = await markEmergencyNasReconciled({
     uuids: importedRows.filter((r) => r.careBillId).map((r) => ({
       emergencyTransactionUuid: r.uuid,
       careBillId: r.careBillId!,
@@ -236,7 +236,7 @@ async function runImport(req: StaffAuthRequest, res: Response, opts: {
     entityId: batchUuid,
     newValue: JSON.stringify(result),
   });
-  res.json({ batchUuid, result, preview, createdUuids });
+  res.json({ batchUuid, result, preview, createdUuids, deviceSync });
 }
 
 emergencyBillingRouter.post("/import-fetched", async (req: StaffAuthRequest, res) => {

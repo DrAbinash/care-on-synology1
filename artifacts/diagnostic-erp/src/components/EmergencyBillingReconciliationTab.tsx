@@ -166,6 +166,16 @@ type ImportResult = {
   failureDetails: Array<{ uuid: string; error: string }>;
 };
 
+/** CARE's best-effort push of the reconcile mark back to the emergency device. */
+type DeviceSync = {
+  attempted: boolean;
+  ok: boolean;
+  count: number;
+  skipped?: "not_configured";
+  status?: number;
+  error?: string;
+};
+
 type HistoryBatch = {
   id: number;
   batchUuid: string;
@@ -338,13 +348,23 @@ export function EmergencyBillingReconciliationTab() {
 
   const importSafe = useMutation({
     mutationFn: async () => {
-      if (csvText.trim()) return api.post<{ result: ImportResult }>("/api/emergency-billing/import-csv", { csv: csvText, onlySafe: true });
-      if (jsonText.trim()) return api.post<{ result: ImportResult }>("/api/emergency-billing/import-json", { json: jsonText, onlySafe: true });
-      return api.post<{ result: ImportResult }>("/api/emergency-billing/import-fetched", { onlySafe: true });
+      if (csvText.trim()) return api.post<{ result: ImportResult; deviceSync?: DeviceSync }>("/api/emergency-billing/import-csv", { csv: csvText, onlySafe: true });
+      if (jsonText.trim()) return api.post<{ result: ImportResult; deviceSync?: DeviceSync }>("/api/emergency-billing/import-json", { json: jsonText, onlySafe: true });
+      return api.post<{ result: ImportResult; deviceSync?: DeviceSync }>("/api/emergency-billing/import-fetched", { onlySafe: true });
     },
     onSuccess: (data) => {
       setLastImport(data.result);
       qc.invalidateQueries({ queryKey: ["emergency-history"] });
+      qc.invalidateQueries({ queryKey: ["emergency-push-log"] });
+      const d = data.deviceSync;
+      if (d && d.count > 0 && !d.ok) {
+        toast({
+          title: "Imported, but the device was not notified",
+          description: `${d.count} bill(s) still show PENDING on the emergency device (${d.error || "no target configured"}). They clear when the device checks CARE with "Check against CARE".`,
+          variant: "destructive",
+        });
+        return;
+      }
       toast({
         title: "Import finished",
         description: `${data.result.created} created, ${data.result.alreadyReconciled} already imported, ${data.result.duplicates} duplicates, ${data.result.failures} failures`,
