@@ -25,6 +25,7 @@ export const SHORTCUT_GROUPS: ShortcutHelpGroup[] = [
       { keys: "Ctrl + I", action: "AI auto-impression from findings" },
       { keys: "Ctrl + K", action: "Command palette" },
       { keys: "/", action: "Focus Quick Findings search" },
+      { keys: ":name + Tab", action: "Expand a macro snippet inside an editor" },
       { keys: "?", action: "Show this shortcut list" },
     ],
   },

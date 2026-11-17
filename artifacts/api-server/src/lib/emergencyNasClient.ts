@@ -254,22 +254,97 @@ export async function listEmergencyMasterPushLog(limit = 50) {
     .limit(limit);
 }
 
+export type MarkReconciledOutcome = {
+  attempted: boolean;
+  ok: boolean;
+  count: number;
+  /** Why nothing was attempted — the device stays PENDING until this is fixed. */
+  skipped?: "not_configured";
+  status?: number;
+  error?: string;
+};
+
+/**
+ * Tell the emergency device that CARE has turned these bills into real ones, so
+ * its own screen can stop showing PENDING. Best-effort by design, but the
+ * outcome is returned and logged: a silent no-op here is what let bills sit
+ * marked PENDING on the device for two months while the configured NAS address
+ * was already dead.
+ */
 export async function markEmergencyNasReconciled(opts: {
   uuids: Array<{ emergencyTransactionUuid: string; careBillId: number }>;
-}): Promise<void> {
+}): Promise<MarkReconciledOutcome> {
+  const count = opts.uuids.length;
+  if (count === 0) return { attempted: false, ok: true, count: 0 };
   const cfg = await getEmergencyNasConfig();
   const { baseUrl, token } = resolveNasTarget(cfg);
-  if (!baseUrl || !token || opts.uuids.length === 0) return;
-  await fetch(`${baseUrl}/api/internal/mark-reconciled`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "X-Emergency-Fetch-Token": token,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ items: opts.uuids }),
-    signal: AbortSignal.timeout(30_000),
-  }).catch((err) => console.warn("[emergency-billing] mark-reconciled on NAS failed", err));
+  if (!baseUrl || !token) {
+    const error = "Emergency NAS URL / fetch token is not configured — device bills stay PENDING";
+    await recordPushLog({
+      initiatedBy: "EVENT",
+      userName: "system",
+      userId: null,
+      targetUrl: baseUrl || "(unset)",
+      snapshotFormat: "CARE_EMERGENCY_RECONCILE_MARK",
+      snapshotVersion: null,
+      serviceCount: null,
+      doctorCount: null,
+      patientCount: count,
+      staffCount: null,
+      success: false,
+      errorMessage: error,
+    }).catch(() => undefined);
+    return { attempted: false, ok: false, count, skipped: "not_configured", error };
+  }
+  try {
+    const res = await fetch(`${baseUrl}/api/internal/mark-reconciled`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Emergency-Fetch-Token": token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ items: opts.uuids }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      const error = `Emergency device rejected mark-reconciled (HTTP ${res.status})`;
+      await recordPushLog({
+        initiatedBy: "EVENT",
+        userName: "system",
+        userId: null,
+        targetUrl: baseUrl,
+        snapshotFormat: "CARE_EMERGENCY_RECONCILE_MARK",
+        snapshotVersion: null,
+        serviceCount: null,
+        doctorCount: null,
+        patientCount: count,
+        staffCount: null,
+        success: false,
+        errorMessage: error,
+      }).catch(() => undefined);
+      return { attempted: true, ok: false, count, status: res.status, error };
+    }
+    return { attempted: true, ok: true, count, status: res.status };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    await recordPushLog({
+      initiatedBy: "EVENT",
+      userName: "system",
+      userId: null,
+      targetUrl: baseUrl,
+      snapshotFormat: "CARE_EMERGENCY_RECONCILE_MARK",
+      snapshotVersion: null,
+      serviceCount: null,
+      doctorCount: null,
+      patientCount: count,
+      staffCount: null,
+      success: false,
+      errorMessage: error,
+    }).catch(() => undefined);
+    console.warn("[emergency-billing] mark-reconciled on NAS failed", err);
+    return { attempted: true, ok: false, count, error };
+  }
 }
 
 async function nasJsonPost<T>(

@@ -8,22 +8,40 @@ import {
   defaultWorkspaceLayoutPrefs,
   DEFAULT_LAYOUT_MODE,
   fallbackModeWhenPopupBlocked,
+  isLayoutRatioPreset,
   isWorkspaceLayoutMode,
+  LAYOUT_RATIO_PRESETS,
+  LAYOUT_RATIO_TARGETS,
   layoutModalityBucket,
   LEFT_COLLAPSED_PCT,
   LEFT_MAX_PCT,
   LEFT_MIN_PCT,
   loadWorkspaceLayoutPrefs,
+  modeLayoutState,
+  MOBILE_REPORT_PCT,
+  MOBILE_VIEWER_PCT,
+  mountReportPct,
+  mountViewerPct,
   parseWorkspaceLayoutPrefs,
+  REPORT_MAX_PCT,
+  REPORT_MIN_PCT,
   resolveLayoutModeForModality,
+  resolveLayoutRatioPreset,
   resolveViewerReportPcts,
   RIGHT_COLLAPSED_PCT,
   RIGHT_MAX_PCT,
   RIGHT_MIN_PCT,
   saveWorkspaceLayoutPrefs,
   shouldShowEmbeddedViewer,
+  VIEWER_HIDDEN_REPORT_PCT,
+  VIEWER_MAX_PCT,
+  VIEWER_MIN_PCT,
+  WORKSPACE_LAYOUT_MODES,
+  withLayoutRatioPreset,
   withModalityLayoutMode,
   workspaceLayoutStorageKey,
+  type ModeLayoutState,
+  type WorkspaceLayoutMode,
 } from "./workspaceLayoutPrefs";
 
 // Runs under vitest's node environment (no jsdom, no `window`) — this repo
@@ -129,12 +147,14 @@ describe("defaultModeState — live Queue | Viewer | Report targets", () => {
     expect(s.rightCollapsed).toBe(true);
   });
 
-  it("Split defaults are reporting-biased (~1/3 viewer, ~2/3 report) with queue collapsed", () => {
+  it("Split defaults are the calm 55/45 band of the queue-free strip, queue collapsed", () => {
     const s = defaultModeState("split");
     expect(s.leftCollapsed).toBe(true);
-    expect(s.viewerPct).toBeGreaterThanOrEqual(30);
-    expect(s.viewerPct).toBeLessThanOrEqual(36);
-    expect(s.reportPct).toBeGreaterThanOrEqual(60);
+    expect(s.viewerPct).toBeGreaterThanOrEqual(50);
+    expect(s.viewerPct).toBeLessThanOrEqual(56);
+    expect(s.reportPct).toBeGreaterThanOrEqual(41);
+    expect(s.reportPct).toBeLessThanOrEqual(47);
+    expect(s.viewerPct!).toBeGreaterThan(s.reportPct!);
   });
 
   it("Viewer Focus gives the OHIF column more width than Split", () => {
@@ -329,5 +349,310 @@ describe("loadWorkspaceLayoutPrefs / saveWorkspaceLayoutPrefs — persistence ro
     });
     expect(() => saveWorkspaceLayoutPrefs(11, defaultWorkspaceLayoutPrefs())).not.toThrow();
     expect(loadWorkspaceLayoutPrefs(11)).toEqual(defaultWorkspaceLayoutPrefs());
+  });
+});
+
+// ── One-click viewer/report ratios ────────────────────────────────────────
+// The three top-bar buttons are ratios, not modes: they are allowed to exist
+// only because they resolve onto the modes and the remembered per-mode sizes
+// the workspace already had. These tests are what keeps that true — a fifth
+// mode, a preset that prices a pane under its minimum, or a click that lives
+// only in live panel state (and so dies on reload) all fail here.
+
+/** Viewer share of the queue-free band — what "65% images" means to a
+ *  radiologist, since the collapsed queue is a strip, not a column. */
+function bandViewerShare(preset: (typeof LAYOUT_RATIO_PRESETS)[number]): number {
+  const t = LAYOUT_RATIO_TARGETS[preset];
+  return t.viewerPct / (t.viewerPct + t.reportPct);
+}
+
+describe("LAYOUT_RATIO_TARGETS — three ratios on the modes that already exist", () => {
+  it("maps each preset onto an existing mode that shows the embedded viewer", () => {
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      const target = LAYOUT_RATIO_TARGETS[preset];
+      expect(WORKSPACE_LAYOUT_MODES).toContain(target.mode);
+      expect(shouldShowEmbeddedViewer(target.mode)).toBe(true);
+    }
+    // All three are widths on `split`, which is the mode whose size survives
+    // typing, switching studies and reloading. `viewerFocus` is deliberately
+    // not one of them — see "no preset rides a mode that hands the width back".
+    expect(LAYOUT_RATIO_TARGETS.balanced.mode).toBe("split");
+    expect(LAYOUT_RATIO_TARGETS.images.mode).toBe("split");
+    expect(LAYOUT_RATIO_TARGETS.report.mode).toBe("split");
+  });
+
+  it("no preset rides a mode that hands the width back on the first keystroke", () => {
+    // The defect this pins: `enterReportingFocusMode` flips viewerFocus → split
+    // when the editor is focused (useWorkspaceLayout.ts:321), without consulting
+    // the manual-override flag every resize path does. Image Focus rode that mode
+    // and measured 728/393 → 693/576 on the first keystroke, so a radiologist
+    // clicking it before writing a report got the layout he clicked away from.
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      expect(LAYOUT_RATIO_TARGETS[preset].mode).not.toBe("viewerFocus");
+    }
+    // And the ratio is what holds, not the mode: 63/34 of the group is 65/35 of
+    // the band, which is what the button promises, at the same viewer width.
+    expect(bandViewerShare("images")).toBeCloseTo(0.65, 2);
+  });
+
+  it("prices the band, not the window — the queue strip is not a column", () => {
+    expect(LAYOUT_RATIO_TARGETS.images.viewerPct).toBe(63);
+    expect(LAYOUT_RATIO_TARGETS.images.reportPct).toBe(34);
+    // The viewerFocus mode's own defaults (65/32) are 66.7/33.3 of the band, so
+    // a button labelled "65% images" cannot just reuse them; 63/34 measures 65.
+    const vf = defaultModeState("viewerFocus");
+    expect(vf.viewerPct).toBe(65);
+    expect(vf.reportPct).toBe(32);
+    expect(bandViewerShare("images")).toBeLessThan(
+      vf.viewerPct / (vf.viewerPct + vf.reportPct),
+    );
+  });
+
+  it("sums to the 97% that is left once the collapsed queue owns its strip", () => {
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      const target = LAYOUT_RATIO_TARGETS[preset];
+      expect(target.viewerPct + target.reportPct).toBe(100 - LEFT_COLLAPSED_PCT);
+    }
+  });
+
+  it("hits the asked-for 55/45, 65/35 and 40/60 inside the viewer+report band", () => {
+    expect(bandViewerShare("balanced")).toBeCloseTo(0.55, 2);
+    expect(bandViewerShare("images")).toBeCloseTo(0.65, 2);
+    expect(bandViewerShare("report")).toBeCloseTo(0.4, 2);
+    // And in the direction each button promises.
+    expect(bandViewerShare("images")).toBeGreaterThan(bandViewerShare("balanced"));
+    expect(bandViewerShare("balanced")).toBeGreaterThan(bandViewerShare("report"));
+  });
+
+  it("never prices a pane outside its own clinical minimum", () => {
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      const target = LAYOUT_RATIO_TARGETS[preset];
+      expect(target.viewerPct).toBeGreaterThanOrEqual(VIEWER_MIN_PCT);
+      expect(target.viewerPct).toBeLessThanOrEqual(VIEWER_MAX_PCT);
+      expect(target.reportPct).toBeGreaterThanOrEqual(REPORT_MIN_PCT);
+      expect(target.reportPct).toBeLessThanOrEqual(REPORT_MAX_PCT);
+      // The targets are already legal, so the clamps cannot silently redraw one.
+      expect(clampViewerPct(target.viewerPct)).toBe(target.viewerPct);
+      expect(clampReportPct(target.reportPct)).toBe(target.reportPct);
+    }
+  });
+
+  it("leaves both panes usable at the clinic's narrowest laptop (1366px)", () => {
+    // The percentages are of the workspace column, not the window: the app's
+    // navigation rail owns 208px, so a 1366px laptop gives the Queue | Viewer |
+    // Report group 1158px. The floors below sit just under what the browser
+    // actually renders at 1366×768 — so a preset that quietly priced a pane
+    // under its usable width fails here before it fails in front of a
+    // radiologist. Re-measure the rendered pane widths in a browser at
+    // 1366×768 if a target moves; these floors are derived from that, not from
+    // arithmetic.
+    const px = (pct: number) => Math.round(((1366 - 208) * pct) / 100);
+    // Image Focus is the preset with the least report width; Report Focus the
+    // one with the least viewer width. Neither may fall under what the next
+    // pane's own minimum allows.
+    expect(px(LAYOUT_RATIO_TARGETS.images.reportPct)).toBeGreaterThanOrEqual(380);
+    expect(px(LAYOUT_RATIO_TARGETS.report.viewerPct)).toBeGreaterThanOrEqual(440);
+    expect(px(LAYOUT_RATIO_TARGETS.balanced.viewerPct)).toBeGreaterThanOrEqual(600);
+    // A clamped pair is still what mounts: the library re-normalizes against
+    // the mode's minSize, so an illegal preset would show up as a silently
+    // different width rather than a failed click.
+    const resolved = resolveViewerReportPcts(
+      LAYOUT_RATIO_TARGETS.images.mode,
+      modeLayoutState(withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "MR", "images"), "split"),
+    );
+    expect(resolved).toEqual({
+      viewerPct: LAYOUT_RATIO_TARGETS.images.viewerPct,
+      reportPct: LAYOUT_RATIO_TARGETS.images.reportPct,
+    });
+  });
+});
+
+describe("withLayoutRatioPreset — one click writes mode plus remembered sizes", () => {
+  it("sets the target mode and that mode's viewer/report pair", () => {
+    const next = withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "MR", "report");
+    expect(next.mode).toBe("split");
+    expect(next.byMode.split.viewerPct).toBe(39);
+    expect(next.byMode.split.reportPct).toBe(58);
+  });
+
+  it("touches nothing else — other modes, both rails, other buckets", () => {
+    const before = defaultWorkspaceLayoutPrefs();
+    const next = withLayoutRatioPreset(before, "MR", "balanced");
+    expect(next.byMode.viewerFocus).toEqual(before.byMode.viewerFocus);
+    expect(next.byMode.reportFocus).toEqual(before.byMode.reportFocus);
+    expect(next.byMode.dualScreen).toEqual(before.byMode.dualScreen);
+    const split = next.byMode.split;
+    expect(split.left).toBe(before.byMode.split.left);
+    expect(split.leftCollapsed).toBe(before.byMode.split.leftCollapsed);
+    expect(split.right).toBe(before.byMode.split.right);
+    expect(split.rightCollapsed).toBe(before.byMode.split.rightCollapsed);
+    expect(next.byModality).toEqual({ MR: "split" });
+  });
+
+  it("is idempotent, so a double click cannot drift the layout", () => {
+    const once = withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "CT", "images");
+    const twice = withLayoutRatioPreset(once, "CT", "images");
+    expect(JSON.stringify(twice)).toBe(JSON.stringify(once));
+  });
+
+  it("survives the save/load round-trip — a preset outlives a reload", () => {
+    const store = stubLocalStorage();
+    const prefs = withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "MR", "report");
+    saveWorkspaceLayoutPrefs(11, prefs);
+    const loaded = loadWorkspaceLayoutPrefs(11);
+    expect(loaded).toEqual(prefs);
+    expect(resolveLayoutRatioPreset(loaded.mode, modeLayoutState(loaded, loaded.mode))).toBe("report");
+    // This is the number the panels mount from. A hardcoded mount default
+    // (the 169ce381 defect) is captured by the first library layout event and
+    // re-persists over the click, so one reload hides it and no unit test of
+    // the click alone can.
+    expect(modeLayoutState(loaded, "split").viewerPct).toBe(39);
+    expect(store.get(workspaceLayoutStorageKey(11))).toBeTruthy();
+  });
+});
+
+describe("resolveLayoutRatioPreset — which of the three buttons is lit", () => {
+  it("lights nothing while the embedded viewer is hidden", () => {
+    expect(resolveLayoutRatioPreset("reportFocus", defaultModeState("reportFocus"))).toBeNull();
+    expect(resolveLayoutRatioPreset("dualScreen", defaultModeState("dualScreen"))).toBeNull();
+  });
+
+  it("lights Image Focus for the viewerFocus mode too, from its 65/32 default", () => {
+    // Viewer+ lives in the overflow menu now and is not a ratio, but it looks
+    // like Image Focus (66.7/33.3 of the band) and the highlight must not go
+    // dark while a radiologist is in it — the button is read off the geometry.
+    expect(resolveLayoutRatioPreset("viewerFocus", defaultModeState("viewerFocus"))).toBe("images");
+  });
+
+  it("follows a dragged width to the nearest preset, with the tie going earlier", () => {
+    const s = defaultModeState("split");
+    // Exact targets invert their own clicks.
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 53 })).toBe("balanced");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 63 })).toBe("images");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 39 })).toBe("report");
+    // 39/53/63 put the boundaries at 46 and 58 with no second copy of the
+    // numbers, and LAYOUT_RATIO_PRESETS order decides each tie: a dragged 46%
+    // or 58% reads as Balanced, one either side of it changes the lit button.
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 46 })).toBe("balanced");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 45 })).toBe("report");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 58 })).toBe("balanced");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: 59 })).toBe("images");
+    // Even pinned at either clinical extreme the nearest button lights, so a
+    // manual drag can never leave the three of them all unlit.
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: VIEWER_MIN_PCT })).toBe("report");
+    expect(resolveLayoutRatioPreset("split", { ...s, viewerPct: VIEWER_MAX_PCT })).toBe("images");
+  });
+
+  it("is the exact inverse of a preset click for all three", () => {
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      const prefs = withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "MR", preset);
+      expect(resolveLayoutRatioPreset(prefs.mode, modeLayoutState(prefs, prefs.mode))).toBe(preset);
+    }
+  });
+
+  it("isLayoutRatioPreset accepts only the three names", () => {
+    expect(isLayoutRatioPreset("balanced")).toBe(true);
+    expect(isLayoutRatioPreset("images")).toBe(true);
+    expect(isLayoutRatioPreset("report")).toBe(true);
+    // A mode is not a preset — reportFocus hides the viewer, which no ratio says.
+    expect(isLayoutRatioPreset("reportFocus")).toBe(false);
+    expect(isLayoutRatioPreset("split")).toBe(false);
+    expect(isLayoutRatioPreset(undefined)).toBe(false);
+  });
+});
+
+// ── Mount sizes: what the panels size themselves to on the next render ────
+// The library's first layout event feeds `handleOuterPanelLayout`, so a panel's
+// mount size is also the size that gets written back. A panel that mounts from
+// a literal therefore does not merely look wrong for a frame — it persists the
+// literal over the saved layout, which is how a remembered width survived one
+// reload and then came back as something else.
+
+/** Defaults with one mode's remembered widths replaced, the way a drag or a
+ *  preset click leaves them on disk. */
+function prefsWithModeState(mode: WorkspaceLayoutMode, patch: Partial<ModeLayoutState>) {
+  const prefs = defaultWorkspaceLayoutPrefs();
+  prefs.byMode[mode] = { ...prefs.byMode[mode], ...patch };
+  return prefs;
+}
+
+describe("mountViewerPct / mountReportPct — the sizes the panels mount at", () => {
+  it("mounts viewerFocus at the remembered pair, not at a hardcoded 65/32", () => {
+    const prefs = prefsWithModeState("viewerFocus", { viewerPct: 60, reportPct: 37 });
+    expect(mountViewerPct(prefs, "viewerFocus", { isMobile: false })).toBe(60);
+    expect(
+      mountReportPct(prefs, "viewerFocus", { isMobile: false, showEmbeddedViewer: true }),
+    ).toBe(37);
+  });
+
+  it("mounts split at the remembered pair too", () => {
+    const prefs = prefsWithModeState("split", { viewerPct: 47, reportPct: 50 });
+    expect(mountViewerPct(prefs, "split", { isMobile: false })).toBe(47);
+    expect(
+      mountReportPct(prefs, "split", { isMobile: false, showEmbeddedViewer: true }),
+    ).toBe(50);
+  });
+
+  it("falls back to the calm defaults when a mode has no remembered widths", () => {
+    const bareSplit = prefsWithModeState("split", { viewerPct: undefined, reportPct: undefined });
+    expect(mountViewerPct(bareSplit, "split", { isMobile: false })).toBe(53);
+    expect(
+      mountReportPct(bareSplit, "split", { isMobile: false, showEmbeddedViewer: true }),
+    ).toBe(44);
+    // A v1 blob predates viewerPct/reportPct entirely — same fallback path.
+    const bareViewerFocus = prefsWithModeState("viewerFocus", {
+      viewerPct: undefined,
+      reportPct: undefined,
+    });
+    expect(mountViewerPct(bareViewerFocus, "viewerFocus", { isMobile: false })).toBe(65);
+    expect(
+      mountReportPct(bareViewerFocus, "viewerFocus", {
+        isMobile: false,
+        showEmbeddedViewer: true,
+      }),
+    ).toBe(32);
+  });
+
+  it("hands the whole band to the report when the embedded viewer is hidden", () => {
+    for (const mode of ["reportFocus", "dualScreen"] as const) {
+      expect(
+        mountReportPct(defaultWorkspaceLayoutPrefs(), mode, {
+          isMobile: false,
+          showEmbeddedViewer: false,
+        }),
+      ).toBe(VIEWER_HIDDEN_REPORT_PCT);
+    }
+  });
+
+  it("keeps a phone's viewerFocus pinned, because its prefs hold desktop numbers", () => {
+    const prefs = prefsWithModeState("viewerFocus", { viewerPct: 60, reportPct: 37 });
+    expect(mountViewerPct(prefs, "viewerFocus", { isMobile: true })).toBe(MOBILE_VIEWER_PCT);
+    expect(
+      mountReportPct(prefs, "viewerFocus", { isMobile: true, showEmbeddedViewer: true }),
+    ).toBe(MOBILE_REPORT_PCT);
+    // Split on a phone has always honoured what was saved, which is why the
+    // phone special case is scoped to viewerFocus rather than to isMobile.
+    const splitPrefs = prefsWithModeState("split", { viewerPct: 47, reportPct: 50 });
+    expect(mountViewerPct(splitPrefs, "split", { isMobile: true })).toBe(47);
+  });
+
+  it("mounts each preset at the ratio its button claims, after a save and reload", () => {
+    stubLocalStorage();
+    for (const preset of LAYOUT_RATIO_PRESETS) {
+      const target = LAYOUT_RATIO_TARGETS[preset];
+      saveWorkspaceLayoutPrefs(
+        11,
+        withLayoutRatioPreset(defaultWorkspaceLayoutPrefs(), "MR", preset),
+      );
+      const loaded = loadWorkspaceLayoutPrefs(11);
+      expect(mountViewerPct(loaded, loaded.mode, { isMobile: false })).toBe(target.viewerPct);
+      expect(
+        mountReportPct(loaded, loaded.mode, { isMobile: false, showEmbeddedViewer: true }),
+      ).toBe(target.reportPct);
+      // The button lit after a reload is the one the geometry actually matches.
+      expect(
+        resolveLayoutRatioPreset(loaded.mode, modeLayoutState(loaded, loaded.mode)),
+      ).toBe(preset);
+    }
   });
 });
