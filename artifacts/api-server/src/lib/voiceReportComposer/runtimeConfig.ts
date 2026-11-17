@@ -9,6 +9,14 @@ import { normalizeOllamaBaseUrl } from "../aiPipeline/canonicalLocalAi";
 
 export type ComposerRuntime = {
   enabled: boolean;
+  /**
+   * Local AI as such (`ollama_enabled`), independent of whether a Report Composer
+   * model has been chosen. `enabled` is BOTH, so it cannot answer the question the
+   * session picker asks: "is Ollama switched off here, or simply not configured for
+   * drafting yet?" A radiologist who names a local model for one draft is an
+   * operator's choice, and only the first answer should refuse it.
+   */
+  localAiEnabled: boolean;
   endpoint: string;
   endpointSource: string;
   model: string;
@@ -70,6 +78,7 @@ export async function resolveComposerRuntime(force = false): Promise<ComposerRun
 
   const value: ComposerRuntime = {
     enabled: localRuntime.ollamaEnabled && !!composerModel,
+    localAiEnabled: localRuntime.ollamaEnabled,
     endpoint: normalizeOllamaBaseUrl(localRuntime.ollamaBaseUrl),
     endpointSource: localRuntime.ollamaUrlSource,
     model: composerModel ?? "",
