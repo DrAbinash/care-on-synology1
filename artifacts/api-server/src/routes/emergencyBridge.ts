@@ -9,7 +9,10 @@
  */
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { createHash } from "node:crypto";
-import { parseEmergencyJson, PatientResolutionError, type EmergencyTransaction } from "@workspace/emergency-billing";
+import { db } from "@workspace/db";
+import { billsTable, emergencyImportedTransactionsTable } from "@workspace/db";
+import { eq, inArray } from "drizzle-orm";
+import { isValidUuid, parseEmergencyJson, PatientResolutionError, IMPORT_STATUS_FORMAT, IMPORT_STATUS_MAX_IDS, type EmergencyImportStatusResponse, type EmergencyTransaction } from "@workspace/emergency-billing";
 import { getEmergencyNasConfig } from "../lib/emergencyNasClient";
 import { buildEmergencyMasterSnapshot } from "../lib/emergencyMasterSnapshot";
 import { importEmergencyTransactions, previewEmergencyTransactions, loadMatchCandidates } from "../lib/emergencyReconcile";
@@ -151,6 +154,92 @@ emergencyBridgeRouter.post("/resolve-patient", requireEmergencyFetchToken, async
       res.status(status).json({ error: err.message, code: err.code, readOnly: err.code === "ALREADY_IMPORTED" });
       return;
     }
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * Pull-side reconciliation read: an emergency device asks CARE which of its own
+ * transaction UUIDs have already become bills.
+ *
+ * The push equivalent (markEmergencyNasReconciled) needs CARE to dial the device
+ * back, which works for a NAS on a fixed address and can never work for a USB
+ * stick serving itself on 127.0.0.1. So the stick asks instead, with the same
+ * shared token it already uses for master-snapshot.
+ *
+ * Identifiers only: no patient names, no amounts, no PIN material. The shape is
+ * the shared CARE_EMERGENCY_IMPORT_STATUS_V1 contract, so a device refuses to
+ * flip a bill it cannot positively identify instead of guessing.
+ */
+emergencyBridgeRouter.post("/import-status", requireEmergencyFetchToken, async (req, res) => {
+  const rawIds = req.body?.emergencyTransactionUuids;
+  if (!Array.isArray(rawIds)) {
+    res.status(400).json({ error: "emergencyTransactionUuids must be an array of UUID strings" });
+    return;
+  }
+  const supplied: unknown[] = rawIds;
+  const malformed = supplied.filter((u) => !isValidUuid(String(u ?? ""))).length;
+  const uuids = [...new Set(supplied.map((u) => String(u ?? "").trim()).filter((u) => isValidUuid(u)))];
+  if (uuids.length > IMPORT_STATUS_MAX_IDS) {
+    res.status(400).json({ error: `At most ${IMPORT_STATUS_MAX_IDS} UUIDs per call`, supplied: uuids.length });
+    return;
+  }
+  try {
+    const rows = uuids.length
+      ? await db
+          .select({
+            emergencyTransactionUuid: emergencyImportedTransactionsTable.emergencyTransactionUuid,
+            careBillId: emergencyImportedTransactionsTable.careBillId,
+            billNumber: billsTable.billNumber,
+            carePatientId: emergencyImportedTransactionsTable.carePatientId,
+            matchClass: emergencyImportedTransactionsTable.matchClass,
+            importMethod: emergencyImportedTransactionsTable.importMethod,
+            importedAt: emergencyImportedTransactionsTable.importedAt,
+            originalEmgBillNumber: emergencyImportedTransactionsTable.originalEmgBillNumber,
+          })
+          .from(emergencyImportedTransactionsTable)
+          .leftJoin(billsTable, eq(billsTable.id, emergencyImportedTransactionsTable.careBillId))
+          .where(inArray(emergencyImportedTransactionsTable.emergencyTransactionUuid, uuids))
+      : [];
+    const found = new Map(rows.map((r) => [r.emergencyTransactionUuid, r]));
+    const items: EmergencyImportStatusResponse["items"] = uuids.map((emergencyTransactionUuid) => {
+      const r = found.get(emergencyTransactionUuid);
+      if (!r) {
+        return {
+          emergencyTransactionUuid,
+          imported: false,
+          careBillId: null,
+          billNumber: null,
+          carePatientId: null,
+          matchClass: null,
+          importMethod: null,
+          importedAt: null,
+          originalEmgBillNumber: null,
+        };
+      }
+      return {
+        emergencyTransactionUuid,
+        imported: true,
+        careBillId: r.careBillId,
+        billNumber: r.billNumber,
+        carePatientId: r.carePatientId,
+        matchClass: r.matchClass as EmergencyImportStatusResponse["items"][number]["matchClass"],
+        importMethod: r.importMethod as EmergencyImportStatusResponse["items"][number]["importMethod"],
+        importedAt: r.importedAt ? new Date(r.importedAt).toISOString() : null,
+        originalEmgBillNumber: r.originalEmgBillNumber,
+      };
+    });
+    const importedCount = items.filter((i) => i.imported).length;
+    res.json({
+      format: IMPORT_STATUS_FORMAT,
+      serverTime: new Date().toISOString(),
+      checked: uuids.length,
+      imported: importedCount,
+      notImported: uuids.length - importedCount,
+      malformed,
+      items,
+    } satisfies EmergencyImportStatusResponse);
+  } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
