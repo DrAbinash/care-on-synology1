@@ -136,17 +136,20 @@ describe("the build-identity job fits the build it actually runs (measured 2026-
 
 describe("the Vitest step cap fits the suite that actually runs (measured 2026-11-17)", () => {
   // Re-measured from the Actions steps API (completed_at − started_at) across the
-  // eight most recent passing `main` runs: 810, 900, 931, 1005, 1020, 1175, 1299,
-  // 1306 s. The old constant (608 s, main at 1841668b, run 38698375279, 2026-10-15)
-  // had gone stale by a factor of two as the suite grew, and the cap sized against
-  // it — 22 min — was now only 14 s above the slowest suite that still went green
-  // (run 43621090839 at 2d8717e734). PR #1387's head run 43939656413 attempt 4 was
-  // then KILLED at 1333 s with zero failing tests: a red run that really means
-  // "green but long" teaches everyone to ignore red, and hides every genuine
-  // failure behind a clock. So the floor is the slowest measured PASSING suite plus
-  // eight minutes of runner-variance headroom, not a ratio against a number that
-  // nobody re-measures.
-  const MEASURED_SLOWEST_PASS_SECONDS = 1306;
+  // twelve most recent passing `main` runs: 810, 859, 888, 900, 931, 1005, 1020,
+  // 1175, 1293, 1299, 1306, 1477 s. The old constant (608 s, main at 1841668b, run
+  // 38698375279, 2026-10-15) had gone stale by a factor of two as the suite grew,
+  // and the cap sized against it — 22 min — was then only 14 s above the slowest
+  // suite that still went green (run 43621090839 at `2d8717e734`). Two runs were
+  // subsequently KILLED at 1333 s with zero failing tests: PR #1387's head run
+  // 43939656413 attempt 4, and run 44106726009 on `main` at `3d0c8c297` (PR #1391),
+  // which left `main` red for two hours over a clock. The 30-min cap that replaced
+  // it was itself tight: the first run under it, 44131380018 at `312c43b27`, took
+  // 1477 s and left only 323 s of slack — which is how a constant stops being a
+  // measurement and starts being a lucky number. So the floor is the slowest
+  // measured PASSING suite plus eight minutes of runner-variance headroom, and it
+  // has to be re-measured whenever the spread moves, not re-used forever.
+  const MEASURED_SLOWEST_PASS_SECONDS = 1477;
   const RUNNER_VARIANCE_HEADROOM_SECONDS = 8 * 60;
   const vitestStep = Number(yml.match(/Vitest suite[\s\S]*?timeout-minutes:\s*(\d+)/)?.[1] ?? 0);
 
