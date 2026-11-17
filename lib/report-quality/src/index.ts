@@ -64,6 +64,17 @@ export {
   declaresWholeSpineScreening,
   intersectCoverage,
 } from "./reportingRegion";
+// One cranio-caudal order for spine levels and regions. The workspace Impression sorter
+// and the report Composer's observation ledger both need it, and two tables would
+// eventually disagree about which sentence names the higher level.
+export {
+  levelSortKey,
+  namesSpineLevel,
+  anatomicalSortKey,
+  compareAnatomical,
+  orderAnatomically,
+} from "./text/anatomicalOrder";
+export type { AnatomicallyOrderable, AnatomicalSortKey } from "./text/anatomicalOrder";
 export type {
   ReportingFamily,
   SpineSegment,
