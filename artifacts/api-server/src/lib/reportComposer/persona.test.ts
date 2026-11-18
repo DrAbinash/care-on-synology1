@@ -1172,3 +1172,94 @@ describe("§S 21. Task-arm switch integrity — no duplicate case labels", () =>
     );
   });
 });
+
+// ─── §S 22. Normal-vs-abnormal advisory — the measured 1413 shape ─────────
+
+// A real-model draft on the isolated audit environment carried the supplied
+// abnormalities verbatim AND appended the scaffold normals "Normal L4-L5 and
+// L5-S1 neural foramina." / "Normal L4-L5 and L5-S1 nerve roots." beside the
+// input's "left foraminal narrowing indenting the traversing left L5 nerve
+// root" — and the validator returned ok=true with zero warnings. Rule 4 could
+// not see it: its alias test `\bforamin` matched the INPUT's own "foraminal"
+// and licensed the normality claim without ever asking whether the supplied
+// sentence about that anatomy was abnormal. (The workspace snapshot's region
+// scaffold licensed the draft's L5-S1 additions for the level gate; this unit
+// test pins the irreducible same-level core, which no scaffold can license.)
+// Advisory only, because "other levels are normal" is legitimate and an error
+// would discard drafts that need one reconciling sentence, not a rewrite.
+describe("§S 22. Normal-vs-abnormal advisory", () => {
+  const MEASURED_INPUT =
+    "Posterior disc bulge at L4-L5 with left foraminal narrowing indenting the traversing left L5 nerve root.\n"
+    + "Modic type 1 endplate change at L4-L5.";
+  const MEASURED_DRAFT =
+    "Posterior disc bulge at L4-L5 with left foraminal narrowing indenting the traversing left L5 nerve root.\n"
+    + "Modic type 1 endplate change at L4-L5.\n"
+    + "Normal lumbar lordosis. Normal lumbar vertebral bodies and marrow.\n"
+    + "Normal L4-L5 neural foramina. Normal L4-L5 nerve roots.";
+
+  it("a normal claimed over anatomy the supplied report describes as abnormal is named", () => {
+    const snap = snapshot({
+      modality: "MR",
+      region: "LS Spine",
+      family: "spine",
+      spineSegment: "lumbar",
+      findings: MEASURED_INPUT,
+      impression: "L4-L5 disc bulge with left foraminal narrowing.",
+    });
+    const v = validateComposerOutput(snap, {
+      findings: MEASURED_DRAFT,
+      impression: "L4-L5 disc bulge with left foraminal narrowing.",
+      recommendation: "",
+      unresolvedQuestions: [],
+      warnings: [],
+    }, { kind: "FULL_REPORT" });
+    expect(v.warnings.some((w) => w.includes("neural foramina"))).toBe(true);
+    expect(v.warnings.some((w) => w.includes("nerve root") && w.includes("describes as abnormal"))).toBe(true);
+    expect(v.warnings.join(" ")).toContain("Reconcile");
+    // Advisory, never an error: the draft must still reach the radiologist.
+    expect(v.errors).not.toContain("normal_against_abnormal");
+    expect(v.ok).toBe(true);
+  });
+
+  it("does not fire when the supplied sentence itself grants the normal", () => {
+    const snap = snapshot({
+      modality: "MR",
+      region: "LS Spine",
+      family: "spine",
+      spineSegment: "lumbar",
+      findings:
+        "Disc bulge at L4-L5. Facet joint arthropathy at L4-L5. Neural foramina are patent bilaterally at all other levels.",
+      impression: "Disc bulge at L4-L5.",
+    });
+    const v = validateComposerOutput(snap, {
+      findings:
+        "Disc bulge at L4-L5. Facet joint arthropathy at L4-L5. Neural foramina are patent bilaterally at all other levels.",
+      impression: "Disc bulge at L4-L5.",
+      recommendation: "",
+      unresolvedQuestions: [],
+      warnings: [],
+    }, { kind: "FULL_REPORT" });
+    expect(v.warnings.some((w) => w.includes("describes as abnormal"))).toBe(false);
+    expect(v.ok).toBe(true);
+  });
+
+  it("does not fire for normals about anatomy the supplied report never mentions", () => {
+    const snap = snapshot({
+      modality: "MR",
+      region: "Brain",
+      family: "brain",
+      findings: "Few punctate T2/FLAIR hyperintense white matter lesions, Fazekas grade 1.",
+      impression: "Mild chronic small-vessel ischemic changes.",
+    });
+    const v = validateComposerOutput(snap, {
+      findings:
+        "Few punctate T2/FLAIR hyperintense white matter lesions, Fazekas grade 1. "
+        + "Normal sella and pituitary gland. Normal mastoid air cells are seen.",
+      impression: "Mild chronic small-vessel ischemic changes.",
+      recommendation: "",
+      unresolvedQuestions: [],
+      warnings: [],
+    }, { kind: "FULL_REPORT" });
+    expect(v.warnings.some((w) => w.includes("describes as abnormal"))).toBe(false);
+  });
+});

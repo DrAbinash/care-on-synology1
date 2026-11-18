@@ -1656,6 +1656,42 @@ export function detectClinicalRelationLosses(
     );
   }
 
+  // 4b) The other direction rule 4 cannot see: the draft asserts a NORMAL about
+  // anatomy the supplied report DOES mention — but only as abnormal. The alias
+  // check above licenses the sentence because "foraminal" matches "foramin",
+  // yet a draft that keeps "left foraminal narrowing indenting the traversing
+  // left L5 nerve root" and adds "Normal L4-L5 and L5-S1 neural foramina" has
+  // contradicted itself about the same structures (measured in the wild: a
+  // real-model draft carried exactly that pair with no warning at all).
+  // Advisory, never an error: normals can be legitimately broader than the
+  // abnormality ("other levels are normal"), so an error would discard drafts
+  // that only need one reconciling sentence.
+  const normalAgainstAbnormal: string[] = [];
+  for (const sentence of claimSentences(outputClaims)) {
+    if (!NORMALITY_RE.test(sentence)) continue;
+    const lower = sentence.toLowerCase();
+    for (const [label, aliases] of CONSTRUCTED_STRUCTURES) {
+      if (!aliases.some((a) => new RegExp(`\\b${a}`, "i").test(lower))) continue;
+      for (const inSentence of claimSentences(inputClaims)) {
+        const inLower = inSentence.toLowerCase();
+        if (!aliases.some((a) => new RegExp(`\\b${a}`, "i").test(inLower))) continue;
+        // The supplied sentence itself grants the normal (mixed or normal
+        // wording): ambiguous, so neither direction may judge it.
+        if (NORMALITY_RE.test(inSentence)) break;
+        if (!ABNORMALITY_HINTS.some((h) => inLower.includes(h))) continue;
+        if (!normalAgainstAbnormal.includes(label)) normalAgainstAbnormal.push(label);
+        break;
+      }
+    }
+  }
+  if (normalAgainstAbnormal.length > 0) {
+    warnings.push(
+      `The draft states a normal for ${[...new Set(normalAgainstAbnormal)].join(", ")}, `
+      + "which the supplied report describes as abnormal. Reconcile the two before applying — "
+      + "a normal the findings contradict is not a finding that went away.",
+    );
+  }
+
   // 5) The examination itself may not be embellished.
   for (const fs of fieldStrengths(outputClaims)) {
     if (!fieldStrengths(techniqueCorpus).has(fs)) inventedTechnique.push(fs.toUpperCase());
