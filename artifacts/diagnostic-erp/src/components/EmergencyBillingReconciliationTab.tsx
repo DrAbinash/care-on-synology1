@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -257,6 +258,7 @@ export function EmergencyBillingReconciliationTab() {
   const [voidRow, setVoidRow] = useState<PreviewRow | null>(null);
   const [voidReason, setVoidReason] = useState("");
   const [closeSessionReason, setCloseSessionReason] = useState("Closed from CARE admin — session left open");
+  const [seedWithPatients, setSeedWithPatients] = useState(true);
 
   const { data: config, isLoading } = useQuery<NasConfig>({
     queryKey: ["emergency-nas-config"],
@@ -318,9 +320,15 @@ export function EmergencyBillingReconciliationTab() {
   const downloadUsbSeed = useMutation({
     mutationFn: async () => {
       const day = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).replace(/-/g, "");
-      await api.downloadFile("/api/emergency-billing/usb-seed", `CARE_ULTRA_EMERGENCY_SEED_${day}.zip`);
+      const suffix = seedWithPatients ? "" : "_NO_PATIENTS";
+      await api.downloadFile(`/api/emergency-billing/usb-seed${suffix ? "?patients=0" : ""}`, `CARE_ULTRA_EMERGENCY_SEED_${day}${suffix}.zip`);
     },
-    onSuccess: () => toast({ title: "USB seed downloaded", description: "Copy seed/ onto the pendrive. This zip is not a bill import." }),
+    onSuccess: () => toast({
+      title: "USB seed downloaded",
+      description: seedWithPatients
+        ? "Copy seed/ onto the pendrive. This zip is not a bill import."
+        : "No patient cache in this zip — the stick will find nobody by name, so type each patient at the desk.",
+    }),
     onError: (e: Error) => toast({ title: "USB seed download failed", description: e.message, variant: "destructive" }),
   });
 
@@ -558,6 +566,20 @@ Staff: ${fmtCount(status.counts.staffCount)}`}</pre>
               Download doctors + tests (and the master JSON) for the USB stick when CARE and DS225+ are both down.
               Do not upload this zip as emergency bills. Super admin login only.
             </p>
+            <label className="flex items-start gap-2 text-xs">
+              <Checkbox
+                checked={seedWithPatients}
+                onCheckedChange={(v) => setSeedWithPatients(Boolean(v))}
+                data-testid="emergency-usb-seed-patients"
+                className="mt-0.5"
+              />
+              <span>
+                <span className="font-medium">Include the patient cache</span>
+                <br />
+                Uncheck to ship a catalogue-only seed (no names, no phone numbers). The stick then needs
+                every patient typed at the desk.
+              </span>
+            </label>
             <Button variant="outline" onClick={() => downloadUsbSeed.mutate()} disabled={downloadUsbSeed.isPending}>
               <Download size={14} className="mr-1" /> Download USB seed
             </Button>

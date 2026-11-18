@@ -1,7 +1,19 @@
 import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
-import { MASTER_FORMAT, stampMasterSnapshot } from "@workspace/emergency-billing";
-import { buildUsbSeedZip, usbSeedZipFilename } from "./emergencyUsbSeed";
+import { MASTER_FORMAT, stampMasterSnapshot, type MasterDataSnapshot } from "@workspace/emergency-billing";
+import { buildUsbSeedZip, seedPatientLimit, usbSeedZipFilename } from "./emergencyUsbSeed";
+
+function samplePatient(id: number) {
+  return {
+    id, patientId: `P-0000${id}`, firstName: "Abc", lastName: "Def", phone: "9000000000",
+    gender: "M", dateOfBirth: null, ageValue: 30, ageUnit: "years",
+  };
+}
+
+async function readmeOf(patients: MasterDataSnapshot["patients"]) {
+  const zip = await JSZip.loadAsync(await buildUsbSeedZip({ ...sampleSnap(), patients }));
+  return zip.file("README.txt")!.async("string");
+}
 
 function sampleSnap() {
   return stampMasterSnapshot({
@@ -41,5 +53,32 @@ describe("USB catalogue seed zip", () => {
     expect(json.staff[0].pinHash).toBe("hash");
     const readme = await zip.file("README.txt")!.async("string");
     expect(readme).toMatch(/NOT a bill import/i);
+  });
+});
+
+describe("seedPatientLimit", () => {
+  it("honours patients=0 as a request for no patient cache", () => {
+    expect(seedPatientLimit("0")).toBe(0);
+    expect(seedPatientLimit("false")).toBe(0);
+  });
+
+  it("keeps CARE's default cache when the query is absent or malformed", () => {
+    expect(seedPatientLimit(undefined)).toBeUndefined();
+    expect(seedPatientLimit("")).toBeUndefined();
+    expect(seedPatientLimit("5000")).toBeUndefined();
+    expect(seedPatientLimit(["0"])).toBeUndefined();
+  });
+});
+
+describe("USB seed README", () => {
+  it("counts the patients that shipped and only warns about names when they did", async () => {
+    const withCache = await readmeOf([samplePatient(1)]);
+    expect(withCache).toContain("Patients: 1");
+    expect(withCache).toContain("Contains patient names and staff PIN hashes");
+
+    const withoutCache = await readmeOf([]);
+    expect(withoutCache).toContain("Patients: 0");
+    expect(withoutCache).toContain("No patient cache in this seed");
+    expect(withoutCache).not.toContain("Contains patient names");
   });
 });
