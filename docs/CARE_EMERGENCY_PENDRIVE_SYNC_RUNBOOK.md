@@ -114,7 +114,9 @@ Therefore, when a second stick is issued:
 | Stick | PC / desk | First bill number | Agreed EMG range on a day | stick `repoCommit` | `care.pathCommit` | Issued |
 | --- | --- | --- | --- | --- | --- | --- |
 | A (in drawer) | Bill desk PC 1 | `0` (default) | `-00001`…`-00999` | `9cfcc75c` | `338a5336` | 2026-11-18 |
-| B — not yet issued | Bill desk PC 2 | `1000` | `-01000`…`-01999` | — | — | — |
+| B (packed, not yet at PC 2) | Bill desk PC 2 | `1000` | `-01000`…`-01999` | `9cfcc75c` | `338a5336` | 2026-11-18 |
+
+The two sticks carry the same stamps because they were unpacked from the same zip — what makes them separate ledgers is that B has its own empty `data/` and its own seed download, never a copy of A's store. B spent its first number on that packing check: `EMG-20261118-01000`, left `VOID`, so its first patient bill will be `-01001`.
 
 The field is honoured only by a stick packed from `disaster-care-erp-pendrive` `1aa6e83` (2026-11-18) or later; an older build has no such field and starts at `-00001` no matter what this table says. So before two sticks bill on two PCs at the same time, read `E:/BUILD.json` on both (§"Is my stick current?") and check each `repoCommit`. If either stick is older than that build, **run only one stick at a time.**
 
