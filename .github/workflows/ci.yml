@@ -194,21 +194,25 @@ jobs:
       - name: Bootstrap the test database (full migration path)
         run: pnpm db:bootstrap
       - name: Vitest suite (sequential — one shared DB)
-        # Measured on `main`, from the Actions steps API (completed_at - started_at)
-        # on 2026-11-17: the twelve most recent passing runs are 810, 859, 888, 900,
-        # 931, 1005, 1020, 1175, 1293, 1299, 1306 and 1477 s — 13.5 to 24.6 minutes
-        # for a suite that printed nothing but PASS. Two constants have gone stale
-        # against that spread. The old 22-minute cap killed run 43939656413 attempt 4
-        # at 1333 s and run 44106726009 (`3d0c8c297`, PR #1391 on `main`) at 1333 s,
-        # both with zero failing tests; the 30-minute cap that replaced it then had
-        # only 323 s over the run that just passed at 1477 s. A gate that fails
-        # because the suite is long is not a gate: nobody reads red CI as "green
-        # apart from the clock", so every real failure hides behind this one.
-        # 35 min is the slowest measured passing suite plus the 8 min of
-        # runner-variance headroom the floor asks for (1477 + 480 = 1957 s <= 2100 s),
+        # Measured on `main`, from the Actions steps API (completed_at - started_at),
+        # re-measured 2026-11-18: the sixteen most recent passing runs are 810, 900,
+        # 931, 1005, 1020, 1023, 1030, 1039, 1175, 1203, 1299, 1306, 1360, 1454,
+        # 1477 and 1535 s — 13.5 to 25.6 minutes for a suite that printed nothing
+        # but PASS, slowest run 44149508590 at `338a53362` (the #1393 merge). The
+        # AI-integration stack (#1390/#1395/#1396) landed the same day and its
+        # squashes sit inside that envelope at 1030-1454 s. Two constants have gone
+        # stale against earlier spreads. The old 22-minute cap killed run 43939656413
+        # attempt 4 at 1333 s and run 44106726009 (`3d0c8c297`, PR #1391 on `main`)
+        # at 1333 s, both with zero failing tests; the 30-minute cap that replaced it
+        # then had only 323 s over the run that just passed at 1477 s. A gate that
+        # fails because the suite is long is not a gate: nobody reads red CI as
+        # "green apart from the clock", so every real failure hides behind this one.
+        # 35 min still clears the re-measured floor with the 8 min of
+        # runner-variance headroom the floor asks for (1535 + 480 = 2015 s <= 2100 s),
         # and scripts/ci-workflow-timeouts.test.mjs enforces exactly that floor — it
-        # fails if this line is lowered again. Re-measure before changing it: the
-        # floor is only honest while the constant beside it is current.
+        # fails if this line is lowered again or the constant beside it goes stale.
+        # Re-measure before changing either: the floor is only honest while the
+        # constant is current.
         timeout-minutes: 35
         # --no-file-parallelism because the DB-dependent tests share one Postgres
         # database; parallel files collide on rows/ids (proven flaky otherwise).
