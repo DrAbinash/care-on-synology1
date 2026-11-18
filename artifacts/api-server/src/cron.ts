@@ -29,6 +29,7 @@ import { PACS_REARCHIVE_JOB, RADIOLOGY_JOB_HANDLERS } from "./lib/radiologyJobHa
 import { runScheduledAuditChainVerification } from "./lib/auditVerification";
 import { todayIST, istHourMinute } from "./lib/istDate";
 import { isClinicPeakHours, clinicPeakHoursLabel, isXrayModality } from "./lib/clinicPeakHours";
+import { runBillLinkReconcilerIfDue } from "./lib/pacs/billLinkReconciler";
 import {
   markRadiologyJobConsumerRegistered,
   recordRadiologyJobCronTick,
@@ -56,6 +57,7 @@ const firedToday = new Set<string>();
 
 export function startCronScheduler() {
   scheduleDaily();
+  scheduleBillLinkReconciler();
   scheduleCommissionReconcile();
   scheduleDeferredPaymentVouchers();
   scheduleDicomAutoPull();
@@ -1414,6 +1416,25 @@ function scheduleDaily() {
   });
 
   console.log("[cron] Daily summary scheduler started (checks every minute, catch-up safe, IST-based, up to 3 sends/day)");
+}
+
+// Films that arrive before their bill are unlinkable at intake — the matching
+// study simply does not exist yet — and they sit unlinked until someone presses
+// Verify. This runs that same pass every evening at 19:00 IST over the last two
+// clinic days. Same shape as scheduleDaily above: the container clock is UTC, so
+// the slot is compared in IST and a durable per-day stamp makes it catch-up safe
+// across a restart inside the minute. See lib/pacs/billLinkReconciler.ts for the
+// kill switch and why the window is two days.
+function scheduleBillLinkReconciler() {
+  cron.schedule("* * * * *", async () => {
+    try {
+      await runBillLinkReconcilerIfDue();
+    } catch (err) {
+      console.error("[cron] bill-link reconcile check failed:", err);
+    }
+  });
+
+  console.log("[cron] Bill-link reconciler started (19:00 IST daily, catch-up safe, pacs_settings bill_link_reconciler_enabled=false stops it)");
 }
 
 // ── WhatsApp reminder scheduler ───────────────────────────────────────────────

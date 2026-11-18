@@ -54,7 +54,7 @@ import { computeStudyPriority, applyPriorityToStudy } from "../lib/studyPriority
 import { assignRadiologistToStudy } from "../lib/radiologistAssignment";
 import { runUsgExtraction, getUsgAdminSettings } from "../lib/usgExtractor";
 import { isUltrasoundModality, isObstetricUsgStudy } from "../lib/usgModality";
-import { isXrayModality } from "../lib/clinicPeakHours";
+import { isBillLinkLaneModality } from "../lib/pacs/nameReferralLink";
 import { mwlOrdersInternalStatuses, mwlOrdersStatusCondition, mwlTier4ModalityCondition } from "../lib/pacs/mwlReturnLegSql";
 import { checkPcpndtFormFCompliance, PCPNDT_OVERRIDE_ROLES } from "../lib/pcpndtCompliance";
 import {
@@ -1185,37 +1185,48 @@ router.post("/radiology/studies", requireInternalApiKey, async (req, res) => {
       });
     }
 
-    // Bill-desk link for the modalities that cannot identify themselves.
+    // Bill-desk link for every modality whose films cannot identify themselves.
     //
-    // The USG unit has no MWL, so it cannot know CARE's accession and sends no
-    // StudyInstanceUID the ERP already holds: measured 666 of 668 US worklist
-    // rows arriving with study_id NULL while 711 billed US studies sat waiting
-    // with an accession. autoLinkBilledStudyForWorklist already solves this —
-    // name / modality / date ranked, unique-or-refuse, capped to YELLOW for
-    // Match Center review — but it only ran from the ERP UI and from the
-    // finalize path, which USG no longer uses. Running it here is what puts
-    // bill, test name, referring doctor and demographics on the row the Studio
-    // reads, without inventing a patient to hang them on.
+    // Measured on production for the 10 days to 19 Nov: 1,241 arrivals, 251 of
+    // them left with study_id NULL. All 251 carry NO_LINKED_STUDY and 0 match
+    // points, which is why the on-screen "Unlinked" badge could not tell the two
+    // very different failures apart:
+    //   140 had been put to the name±referral lane and refused for want of one
+    //     confident candidate — an honest refusal, and it is logged in
+    //     radiology_audit_log, which is the only place the difference exists.
+    //   111 had never been asked at all, because the gate below excluded them.
+    // By modality: US 53/688 unlinked, CT 48/201, MR 27/150, DX 65/107, OT 55/62,
+    // CR 3/33.
     //
-    // X-ray joins the same lane because the console behaves like the USG unit,
-    // not like MR/CT: measured on production for the 30 days to 7 Nov, 142 DX
-    // rows plus 30 OT rows (29 print forwards, 1 self-test) reached intake with
-    // study_id NULL and accession_number blank — all 172 — and all 172 with
-    // patient_id NULL too, so the patient-scoped lane could not see any of them
-    // either, while 544 billed CR studies sat in the same window. The CS-7
-    // refuses C-FIND, so there is no accession for it to echo back.
+    // The USG unit and the X-ray console were in this gate already. MRI and CT
+    // join it now — and not for the reason the comment here used to give, which
+    // was that their consoles echo an accession. Measured over the same 10 days:
+    // 150 of 153 linked CT rows and 96 of 123 linked MR rows arrived with
+    // accession_number BLANK. What links them today is the MWL putting a
+    // patient_id on the row for the patient-scoped lane to read, never the
+    // accession. So the residual is a different population: 40 of 48 unlinked CT
+    // rows and 15 of 27 unlinked MR rows carry patient_id NULL as well, and for
+    // those 55 films the name±referral lane is the only route to a bill — the one
+    // thing the old gate never asked them about. All of them do have a study
+    // date, so the search window is not what was stopping it. Of the candidate
+    // pairs that lane would rank, 36 MR and 32 CT clear the matcher's modality
+    // leg today, so it can actually answer them.
     //
-    // MR/CT stay out for now, and the old reason given for that needs correcting:
-    // their consoles are not reliably echoing an accession either — measured in
-    // the same window, 281 of 291 unlinked CT rows and 149 of 150 MR rows arrived
-    // with accession_number blank too. They are excluded because opening
-    // ~440 rows a month to a name-based lane is a different decision from
-    // attaching X-ray films that have no other route home, and it is the owner's
-    // to make. The name lane still refuses unless one candidate wins, and a link
-    // reached this way is capped to YELLOW for a person to confirm.
+    // OT joins because the CS-7 refuses C-FIND and its films only reach us as
+    // print-SCP forwards; the matcher now reads OT as X-ray (see the modMap in
+    // matchingEngine), so a forward is no longer refused for a contradiction with
+    // its own placeholder modality.
+    //
+    // Nothing here links a study to a patient on a guess alone. A name-lane link
+    // is capped to YELLOW for Match Center unless the owner's X-ray auto-GREEN
+    // qualifier passes, that qualifier requires DX/CR so OT and MR/CT never get
+    // it, and a link never overrides an APPROVED association belonging to a
+    // different patient — all of which is enforced at the single write point in
+    // worklistBillingLink, not here.
+    //
     // Placed after the priority/assignment block so a fresh link cannot trigger
     // them, and before the re-score below so the matcher sees the link.
-    if (!row.studyId && (isUltrasoundModality(modality) || isXrayModality(modality))) {
+    if (!row.studyId && isBillLinkLaneModality(modality)) {
       try {
         const { autoLinkBilledStudyForWorklist } = await import("../lib/pacs/worklistBillingLink");
         const link = await autoLinkBilledStudyForWorklist(row.id, "pacs-intake");

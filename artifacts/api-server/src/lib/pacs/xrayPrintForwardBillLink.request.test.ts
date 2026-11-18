@@ -32,6 +32,31 @@
  * ways that is refused — switch off, no area, ultrasound, and the score the
  * screen actually reads — is asserted separately.
  *
+ * THE 18 NOV WIDENING (owner: "do a+b and reconciler at 7 pm", "look for the
+ * xray too"), and why this file is where it is pinned
+ * Measured on production for the 10 days to 19 Nov: of 1,241 worklist arrivals,
+ * 251 ended with `study_id` NULL. All 251 carry NO_LINKED_STUDY and 0 match
+ * points, and the badge cannot separate the two failures underneath it: 140 of
+ * the 251 had been put to the name±referral lane and refused for want of one
+ * confident candidate, while 111 had never been asked at all, because the intake
+ * gate read `isUltrasoundModality() || isXrayModality()`. The never-asked ones
+ * are MR 27 of 150 unlinked, CT 48 of 201, DX 65 of 107 and OT 55 of 62. X-ray
+ * had already been opened by the 7 Nov work, which is why DX and OT sit so far
+ * apart on identical equipment.
+ *
+ * Two of those modalities needed more than the gate. OT is DICOM for "Other",
+ * and here it is always the X-ray console: every one of the 62 OT rows in the
+ * window carries `study_description` "Print Job dicom:<uid>" or "SELFTEST only",
+ * because the CS-7 refuses C-FIND and its films reach CARE only as print-SCP
+ * forwards, which Orthanc relabels OT. Those forwards were being scored against
+ * their own bills as a critical modality contradiction — 117 of 117 OT candidate
+ * pairs failed the engine's modality leg, and 57 of those pairs are OT against a
+ * CR bill, i.e. the film and the bill are the same examination — so `modMap` now
+ * reads OT as X-ray. MR and CT needed nothing of the kind: 36 MR and 32 CT pairs
+ * already clear that leg, they were simply never being asked. That is why the
+ * last cases below test the lane and the modality map together, and why one of
+ * them tests the refusal that survives the change (OT against an MRI bill).
+ *
  * DATABASE_ONLY: skipped without DATABASE_URL, like every *.request.test.ts.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -86,6 +111,9 @@ const DOC_LONE_SWITCH = `Bijayanti Toppo ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_NOAREA = `Kameshwar Bagha ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_US = `Suranjita Beso ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_INTAKE = `Dhruvanand Bhoi ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_OT = `Haria Mannan ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_OT_VS_MR = `Bhonglibalari Naik ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_MR_INTAKE = `Ibotembamacha Chanu ${randomUUID().slice(0, 6)}`;
 
 /** One shared token set so rule 5 fires identically on every candidate. */
 const EXAM_DESC = `Chest PA ${RUN}`;
@@ -105,6 +133,18 @@ const DESC_WITHOUT_AREA = "Shoulder Oblique";
 const XRAY_TEST_CODE = `XPL-${RUN}-X`;
 const MR_TEST_CODE = `XPL-${RUN}-M`;
 const US_TEST_CODE = `XPL-${RUN}-U`;
+
+/**
+ * How a billed study row is built for each kind of bill a fixture can be. An
+ * MRI bill is here because MR is now in the name±referral lane, and the case
+ * that proves it needs the modality legs of the score to agree.
+ */
+type BillKind = "xray" | "us" | "mr";
+const BILL_SHAPE: Record<BillKind, { code: string; modality: string; department: string; description: string }> = {
+  xray: { code: XRAY_TEST_CODE, modality: "CR", department: "X-Ray", description: EXAM_DESC },
+  us: { code: US_TEST_CODE, modality: "US", department: "USG", description: US_DESC },
+  mr: { code: MR_TEST_CODE, modality: "MR", department: "MRI", description: MR_DESC },
+};
 
 /**
  * One DISTINCT invented given name per fixture. Both patients inside a fixture
@@ -130,6 +170,9 @@ const PEOPLE: Record<string, string> = {
   a7: "Lakshmi",
   a8: "Jyoshna",
   a9: "Topseni",
+  b1: "Debarati",
+  b2: "Khukumbar",
+  b3: "Ibeton",
 };
 
 const cleanupWorklistIds: number[] = [];
@@ -298,14 +341,14 @@ async function makeArrival(
  */
 async function makeLoneBill(
   tag: string,
-  opts: { kind: "xray" | "us"; doctor: string },
+  opts: { kind: BillKind; doctor: string },
 ): Promise<{ patientId: number; studyId: number; patientName: string }> {
-  const isUs = opts.kind === "us";
+  const shape = BILL_SHAPE[opts.kind];
   const [[testRow], [doctor]] = await Promise.all([
     db
       .select({ id: testsTable.id })
       .from(testsTable)
-      .where(eq(testsTable.code, isUs ? US_TEST_CODE : XRAY_TEST_CODE))
+      .where(eq(testsTable.code, shape.code))
       .limit(1),
     db.select({ id: doctorsTable.id }).from(doctorsTable).where(eq(doctorsTable.name, opts.doctor)).limit(1),
   ]);
@@ -337,10 +380,10 @@ async function makeLoneBill(
       orderId: order!.id,
       patientId: patient!.id,
       testId: testRow.id,
-      modality: isUs ? "US" : "CR",
-      department: isUs ? "USG" : "X-Ray",
+      modality: shape.modality,
+      department: shape.department,
       studyDate: WINDOW_ISO,
-      studyDescription: isUs ? US_DESC : EXAM_DESC,
+      studyDescription: shape.description,
       referringDoctor: null,
       status: "scheduled",
     })
@@ -444,6 +487,9 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
         { name: DOC_LONE_SWITCH, specialization: "Medicine" },
         { name: DOC_LONE_NOAREA, specialization: "Medicine" },
         { name: DOC_LONE_US, specialization: "Medicine" },
+        { name: DOC_LONE_OT, specialization: "Medicine" },
+        { name: DOC_LONE_OT_VS_MR, specialization: "Medicine" },
+        { name: DOC_LONE_MR_INTAKE, specialization: "Medicine" },
         { name: DOC_LONE_INTAKE, specialization: "Medicine" },
       ])
       .returning();
@@ -548,7 +594,7 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
     expect(JSON.parse(linked!.details || "{}").method).toBe("name-referral");
   });
 
-  it("audits an X-ray refusal, and audits nothing for MR — the widening stops at X-ray", async () => {
+  it("attempts X-ray and MR alike at intake, and still attempts nothing for mammography", async () => {
     const xray = await makeHomonymBills("g2", "CR");
     const mr = await makeHomonymBills("g3", "MR");
 
@@ -581,16 +627,31 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
     });
     cleanupWorklistIds.push(mrWorklistId);
 
-    // Both arrivals are equally hard: two same-name bills, no accession, no
-    // referrer. The only difference is the modality, so the difference in the
-    // audit trail can only be the gate.
+    // An out-of-lane modality, and deliberately no bill for it to find: what is
+    // being asserted is the ABSENCE of an attempt, so a fixture that could have
+    // matched would make the assertion weaker rather than stronger.
+    const mammoWorklistId = await makeArrival(
+      { tag: "mg1", patientName: `Fakirani Skol ${RUN}z9` },
+      { modality: "MG", description: "Bilateral Mammography" },
+    );
+
+    // X-ray and MR are both equally hard — two same-name bills, no accession, no
+    // referrer — so both refusals come from the lane's ambiguity rule, not from
+    // one modality being looked at and the other ignored. MR is the change: the
+    // gate used to skip it here, and the row stayed silent about why.
     const xrayActions = (await auditActions(xrayWorklistId)).map((a) => a.action);
     expect(xrayActions).toContain("AUTO_LINK_REFUSED");
     expect((await readWorklist(xrayWorklistId)).studyId).toBeNull();
 
     const mrActions = (await auditActions(mrWorklistId)).map((a) => a.action);
-    expect(mrActions).not.toContain("AUTO_LINK_REFUSED");
-    expect(mrActions).not.toContain("AUTO_LINK_BILLED");
+    expect(mrActions, "MR was not attempted, so the widened gate never fired").toContain("AUTO_LINK_REFUSED");
+    expect((await readWorklist(mrWorklistId)).studyId).toBeNull();
+
+    // Mammography keeps the old behaviour, which is the only remaining proof that
+    // this is a modality policy and not a blanket "try for everything".
+    const mammoActions = (await auditActions(mammoWorklistId)).map((a) => a.action);
+    expect(mammoActions).not.toContain("AUTO_LINK_REFUSED");
+    expect(mammoActions).not.toContain("AUTO_LINK_BILLED");
   });
 
   // ── the X-ray auto-GREEN trial (owner ruling, 7 Nov 2026) ──────────────────
@@ -769,6 +830,90 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
 
     const audit = (await auditActions(worklistId)).find((a) => a.action === "AUTO_LINK_BILLED");
     expect(JSON.parse(audit!.details || "{}").method).toBe(XRAY_AUTO_GREEN_METHOD);
+  });
+
+  // ── the widened lane: MR films and OT print forwards ──────────────────────
+  it("links an MR film with no accession to the one MRI bill it can be", async () => {
+    await setKillSwitch(null);
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("b3", { kind: "mr", doctor: DOC_LONE_MR_INTAKE });
+
+    const res = await request(app)
+      .post("/api/internal/radiology/studies")
+      .set("Content-Type", "application/json")
+      .set("Authorization", `Bearer ${staffToken}`)
+      .send({
+        patientName: bill.patientName,
+        modality: "MR",
+        studyDate: WINDOW_DICOM,
+        studyDescription: MR_DESC,
+        sex: "F",
+        age: "35Y",
+        studyInstanceUID: `1.2.826.xpl.${RUN}.intake.b3`,
+        patientId: `XPL-${RUN}-NOPATIENT`,
+      });
+    expect([200, 201]).toContain(res.status);
+    const worklistId = Number(res.body?.worklistId);
+    cleanupWorklistIds.push(worklistId);
+
+    // This is the whole point of opening MR to the lane: the row reaches the
+    // Studio carrying its bill, test and demographics instead of nothing.
+    const row = await readWorklist(worklistId);
+    expect(row.studyId, JSON.stringify(await auditActions(worklistId))).toBe(bill.studyId);
+    expect(row.patientId).toBe(bill.patientId);
+    // And the review cap holds: an MRI linked on a name is a person's call, so
+    // the row must ask for one. The X-ray auto-GREEN qualifier reads DX/CR only.
+    expect(row.matchScore).toBe("YELLOW");
+    const audit = (await auditActions(worklistId)).find((a) => a.action === "AUTO_LINK_BILLED");
+    expect(JSON.parse(audit!.details || "{}").method).toBe("name-referral");
+  });
+
+  it("links an OT print forward to the X-ray bill it is a film of", async () => {
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("b1", { kind: "xray", doctor: DOC_LONE_OT });
+    // No referring doctor: what the CS-7's print job actually sends. The engine
+    // used to label this film "OT" against a "CR" bill and call that a critical
+    // modality contradiction, so the lane refused every one of them.
+    const worklistId = await makeArrival(
+      { tag: "b1", patientName: bill.patientName },
+      { modality: "OT" },
+    );
+
+    const result = await autoLinkBilledStudyForWorklist(worklistId, "vitest:ot");
+
+    expect(result.linked, JSON.stringify(result.reason)).toBe(true);
+    expect(result.studyId).toBe(bill.studyId);
+    // Same evidence as the DX case above, which is GREEN: what keeps this YELLOW
+    // is the modality gate on the owner's trial, which stays DX/CR-only.
+    expect(result.matchScore).toBe("YELLOW");
+    expect(result.method).toBe("name-referral");
+  });
+
+  it("still refuses an OT film against an MRI bill, because OT is only ever X-ray", async () => {
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("b2", { kind: "mr", doctor: DOC_LONE_OT_VS_MR });
+    // The body area deliberately agrees, so the single contradiction left on the
+    // pair is the modality. Teaching the matcher that OT means X-ray must not
+    // turn it into a wildcard that matches anything.
+    const worklistId = await makeArrival(
+      { tag: "b2", patientName: bill.patientName },
+      { modality: "OT", description: MR_DESC },
+    );
+
+    const result = await autoLinkBilledStudyForWorklist(worklistId, "vitest:ot");
+
+    expect(result.linked).toBe(false);
+    expect(result.reason).toContain("no confident");
+    expect((await readWorklist(worklistId)).studyId).toBeNull();
+    // The candidate really was there, and really an MRI bill. Without this the
+    // refusal would be indistinguishable from "nothing in the window", which is
+    // a different failure and one this case is not about.
+    const [rival] = await db
+      .select({ id: radiologyStudiesTable.id, modality: radiologyStudiesTable.modality })
+      .from(radiologyStudiesTable)
+      .where(eq(radiologyStudiesTable.id, bill.studyId))
+      .limit(1);
+    expect(rival?.modality).toBe("MR");
   });
 });
 

@@ -179,6 +179,15 @@ export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): M
   const bMod = (bill.modality || "").toUpperCase();
   const modMap: Record<string, string> = {
     CR: "XRAY", DX: "XRAY", XRAY: "XRAY",
+    // OT means "Other" in DICOM, and here it is always the X-ray console: the
+    // CS-7 refuses C-FIND, so its films reach us only as print-SCP forwards,
+    // which Orthanc re-labels OT. Measured on production (10 days to 18 Nov):
+    // all 62 OT worklist rows carry study_description "Print Job dicom:<uid>"
+    // or "SELFTEST only", and MRI/CT/USG send their true codes (150 MR, 201 CT,
+    // 688 US rows in the same window). So this cannot silence a real
+    // cross-modality contradiction — an OT film against an MRI or CT bill still
+    // gets MODALITY_MISMATCH. It only stops the films having no route to a bill.
+    OT: "XRAY",
     MR: "MRI", MRI: "MRI",
     CT: "CT",
     US: "USG", USG: "USG",

@@ -6,6 +6,7 @@
  * same-day window, and modality — used for Match Center suggestions and
  * unique auto-link that must stay YELLOW (owner review), never GREEN.
  */
+import { isUltrasoundModality } from "../usgModality";
 import {
   calculateMatchScore,
   nameSimilarity,
@@ -14,6 +15,26 @@ import {
   type DicomInput,
   type MatchResult,
 } from "./matchingEngine";
+
+/**
+ * Modalities whose films reach CARE with no usable accession, so this lane is
+ * their only route to a bill. Owned here, next to the lane's own floors, because
+ * intake and the nightly reconciler must ask the same question — a modality
+ * intake declines to look at is a row the reconciler would silently skip too.
+ *
+ * Deliberately not `XRAY_MODALITY_CODES` from clinicPeakHours: that constant
+ * also exempts pulls from the clinic peak-hours pause and shapes the MWL return
+ * leg, and "should we try to link this film" is a different question from "is
+ * this pull light enough to run during clinic hours".
+ */
+export const BILL_LINK_LANE_MODALITIES = ["DX", "CR", "OT", "MR", "MRI", "CT"] as const;
+
+export function isBillLinkLaneModality(modality: string | null | undefined): boolean {
+  const raw = (modality ?? "").trim().toUpperCase();
+  if (!raw) return false;
+  if (isUltrasoundModality(raw)) return true;
+  return (BILL_LINK_LANE_MODALITIES as readonly string[]).includes(raw);
+}
 
 /** Same floor as queue-token name match / high-confidence name points. */
 export const NAME_REFERRAL_NAME_FLOOR = 0.85;

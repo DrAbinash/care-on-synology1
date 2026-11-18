@@ -1,6 +1,6 @@
 import { getTableColumns } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { backupJobsTable, backupJobLogsTable, radiologyOpsChecksTable, watchdogStatusTable } from "@workspace/db/schema";
+import { backupJobsTable, backupJobLogsTable, pacsSettingsTable, radiologyOpsChecksTable, watchdogStatusTable } from "@workspace/db/schema";
 
 /**
  * In-memory stand-in for the relations the backup code reads, so a `vi.mock("@workspace/db")` can
@@ -44,6 +44,12 @@ const PROPS_BY_RELATION: Record<string, Record<string, string>> = {
   // `service_name = $1` — a mock that returns every watchdog row would let one job inherit another's
   // "already notified" memory and the cooldown would look correct while being nonsense.
   [relationName(watchdogStatusTable)]: columnToProps(watchdogStatusTable),
+  // The bill-link reconciler keeps its kill switch and its "already ran today"
+  // stamp in pacs_settings, both keyed by `key = $1 AND category = $2`. Honouring
+  // those predicates is the only way its at-most-once guard can be tested: a mock
+  // that answered every read with every row would report a stamp that was never
+  // written, and a reconciler that re-ran all night would look correct.
+  [relationName(pacsSettingsTable)]: columnToProps(pacsSettingsTable),
 };
 
 const COMPARISONS = [">=", "<=", "<>", "!=", "=", ">", "<"] as const;
