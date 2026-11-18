@@ -55,4 +55,14 @@ describe("GET /usb-seed wiring", () => {
     );
     expect(src).toMatch(/get\(\s*"\/usb-seed"\s*,\s*requireSuperAdminRole/);
   });
+
+  it("feeds ?patients=0 to the snapshot builder and records it in the audit", () => {
+    const src = readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "emergencyBilling.ts"),
+      "utf8",
+    );
+    expect(src).toMatch(/const patientLimit = seedPatientLimit\(req\.query\.patients\);/);
+    expect(src).toMatch(/buildEmergencyMasterSnapshot\(patientLimit\)/);
+    expect(src).toMatch(/patientsIncluded: patientLimit !== 0/);
+  });
 });

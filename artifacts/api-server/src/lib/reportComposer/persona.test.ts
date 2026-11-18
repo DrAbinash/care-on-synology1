@@ -21,6 +21,9 @@
  *  17. Client/server/API regression — #654 and #656 hashes remain unchanged.
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 import type { AiComposeJobKind } from "@workspace/db/schema";
 import { buildCareSystemPrompt, selectPersonaModules, hasScreeningComponent } from "./persona";
 import { normaliseSpineSegment, resolvePrimaryRegionLabel } from "./persona";
@@ -1127,6 +1130,46 @@ describe("§S 20. CT spine routing + spine-segment synonyms", () => {
       snapshot({ modality: "MR", region: "LS Spine", family: "spine", spineSegment: "lumbar" }),
     );
     expect(prompt).toMatch(/Every supplied observation, level, laterality and measurement must be preserved\./);
+  });
+});
+
+// ─── §S 21. Task-arm switch integrity ─────────────────────────────────────
+//
+// The job-kind switch in persona/index.ts grew a second copy of three of its
+// arms (PROFESSIONALIZE, OBSERVATIONS, COMBINE). JavaScript takes the FIRST
+// matching case, so the later copies were unreachable — invisible dead code,
+// until someone "fixed" the wording in the second copy and saw no change in
+// any draft. The structural guard below fails while a duplicated case label
+// exists; the behaviour assertions pin the surviving arms' task text so the
+// fix cannot drop the live arm by accident.
+
+describe("§S 21. Task-arm switch integrity — no duplicate case labels", () => {
+  const personaIndexSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "persona", "index.ts"),
+    "utf8",
+  );
+
+  it("every case label in the job-kind switch is unique", () => {
+    const labels = [...personaIndexSource.matchAll(/case\s+"([A-Z_]+)"/g)].map((m) => m[1]!);
+    expect(labels).toContain("PROFESSIONALIZE");
+    expect(labels).toContain("OBSERVATIONS");
+    expect(labels).toContain("COMBINE");
+    const seen = new Set<string>();
+    const duplicates = labels.filter((l) => (seen.has(l) ? true : (seen.add(l), false)));
+    expect(duplicates).toEqual([]);
+  });
+
+  it("PROFESSIONALIZE / OBSERVATIONS / COMBINE still carry their task contracts", () => {
+    const snap = snapshot({ modality: "MR", region: "LS Spine", family: "spine", spineSegment: "lumbar" });
+    expect(buildCareSystemPrompt("PROFESSIONALIZE" as AiComposeJobKind, snap)).toContain(
+      "CONSERVATION IS THE CONTRACT",
+    );
+    expect(buildCareSystemPrompt("OBSERVATIONS" as AiComposeJobKind, snap)).toContain(
+      "discrete observation rows",
+    );
+    expect(buildCareSystemPrompt("COMBINE" as AiComposeJobKind, snap)).toContain(
+      "Merge the CURRENT REPORT",
+    );
   });
 });
 

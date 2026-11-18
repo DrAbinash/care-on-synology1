@@ -16,4 +16,11 @@ describe("USB seed download is super-admin ERP login only", () => {
     expect(tab).toContain("/api/emergency-billing/usb-seed");
     expect(tab).toContain("USB seed download is available only when logged in as super admin.");
   });
+
+  it("ships the patient cache by default and offers a PHI-free seed", () => {
+    expect(tab).toContain("const [seedWithPatients, setSeedWithPatients] = useState(true);");
+    expect(tab).toContain('data-testid="emergency-usb-seed-patients"');
+    expect(tab).toContain("?patients=0");
+    expect(tab).toContain('"_NO_PATIENTS"');
+  });
 });

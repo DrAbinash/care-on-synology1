@@ -104,7 +104,7 @@ export function parseDoctorsSeedCsv(raw: string): { doctors: SeedDoctorRow[]; er
   return { doctors, errors };
 }
 
-export function usbSeedReadme(snapshot: Pick<MasterDataSnapshot, "syncedAt" | "services" | "doctors">): string {
+export function usbSeedReadme(snapshot: Pick<MasterDataSnapshot, "syncedAt" | "services" | "doctors" | "patients">): string {
   return [
     "CARE ultra-emergency USB seed",
     "",
@@ -116,13 +116,16 @@ export function usbSeedReadme(snapshot: Pick<MasterDataSnapshot, "syncedAt" | "s
     `Snapshot time (UTC): ${snapshot.syncedAt}`,
     `Tests: ${snapshot.services.length}`,
     `Doctors: ${snapshot.doctors.length}`,
+    `Patients: ${snapshot.patients.length}`,
     "",
     "Copy onto the stick as:",
     "  CARE-ULTRA-EMERGENCY/data/seed/tests.csv",
     "  CARE-ULTRA-EMERGENCY/data/seed/doctors.csv",
     "  CARE-ULTRA-EMERGENCY/data/seed/CARE_EMERGENCY_MASTER_V1.json",
     "",
-    "Contains patient names and staff PIN hashes in the JSON. Keep the stick locked.",
+    snapshot.patients.length > 0
+      ? "Contains patient names and staff PIN hashes in the JSON. Keep the stick locked."
+      : "No patient cache in this seed: the stick searches nobody, so every patient is typed at the desk. Staff PIN hashes are still in the JSON — keep the stick locked.",
     "Refresh after tariff or doctor changes. Super admin login only.",
     "",
   ].join("\n");

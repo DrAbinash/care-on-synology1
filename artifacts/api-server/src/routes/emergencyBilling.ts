@@ -22,7 +22,7 @@ import {
   normalizeEmergencyVoidReason,
 } from "../lib/emergencyAdminOps";
 import { buildEmergencyMasterSnapshot } from "../lib/emergencyMasterSnapshot";
-import { buildUsbSeedZip, usbSeedZipFilename } from "../lib/emergencyUsbSeed";
+import { buildUsbSeedZip, seedPatientLimit, usbSeedZipFilename } from "../lib/emergencyUsbSeed";
 
 export const emergencyBillingRouter = Router();
 
@@ -85,7 +85,8 @@ emergencyBillingRouter.post("/master-snapshot", async (_req, res) => {
 });
 
 emergencyBillingRouter.get("/usb-seed", requireSuperAdminRole, async (req: StaffAuthRequest, res) => {
-  const snapshot = await buildEmergencyMasterSnapshot();
+  const patientLimit = seedPatientLimit(req.query.patients);
+  const snapshot = await buildEmergencyMasterSnapshot(patientLimit);
   const zip = await buildUsbSeedZip(snapshot);
   const filename = usbSeedZipFilename();
   await auditFromRequest(req, {
@@ -97,6 +98,7 @@ emergencyBillingRouter.get("/usb-seed", requireSuperAdminRole, async (req: Staff
     entityType: "emergency_usb_seed",
     newValue: JSON.stringify({
       filename,
+      patientsIncluded: patientLimit !== 0,
       serviceCount: snapshot.services.length,
       doctorCount: snapshot.doctors.length,
       patientCount: snapshot.patients.length,

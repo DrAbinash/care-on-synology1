@@ -76,7 +76,7 @@ The stick holds PHI and staff PIN hashes. It is also the only component with no 
 1. Export any pending bills off the old stick first (`export/` files), and confirm they are imported into CARE. Importing is idempotent per `emergency_transaction_uuid`, so a repeat import does not create a second bill.
 2. Unzip `CARE-ULTRA-EMERGENCY.zip` onto the stick. Expected root: `BUILD.json`, `README-OPERATOR.txt`, `START-EMERGENCY.bat`, `START-EMERGENCY.sh`, `STOP.txt`, `app`, `data`, `export`, `public`, `receipts`, `runtime`.
 3. **Do not delete `data/`.** `data/emergency-store.json` is the ledger of every bill the stick issued. Replace `app`, `public`, `runtime`, `BUILD.json`; leave `data/` and `export/` alone unless you are deliberately retiring the stick.
-4. Download a fresh seed as **super admin** — CARE → Settings → Billing → Emergency Billing → *Download USB seed* — and unzip it into `data/seed/` (`tests.csv`, `doctors.csv`, `CARE_EMERGENCY_MASTER_V1.json`). Move the previous seed to `data/seed/old-YYYY-MM-DD/` rather than overwriting it. A regular admin login cannot download this zip; it is master data, not a bill import.
+4. Download a fresh seed as **super admin** — CARE → Settings → Billing → Emergency Billing → *Download USB seed* — and unzip it into `data/seed/` (`tests.csv`, `doctors.csv`, `CARE_EMERGENCY_MASTER_V1.json`). Move the previous seed to `data/seed/old-YYYY-MM-DD/` rather than overwriting it. A regular admin login cannot download this zip; it is master data, not a bill import. Unchecking *Include the patient cache* (or `?patients=0`) ships the same catalogue with `patients: []` — no names, no phone numbers — so the stick searches nobody and every patient is typed at the desk; billing itself still works, and the file is named `..._NO_PATIENTS.zip` so the two cannot be confused in Downloads.
 5. Double-click `START-EMERGENCY.bat`, then check the stamp (§"Is my stick current?") before handing it back.
 
 ## Procedure C: "Is my stick current?"
@@ -114,7 +114,9 @@ Therefore, when a second stick is issued:
 | Stick | PC / desk | First bill number | Agreed EMG range on a day | stick `repoCommit` | `care.pathCommit` | Issued |
 | --- | --- | --- | --- | --- | --- | --- |
 | A (in drawer) | Bill desk PC 1 | `0` (default) | `-00001`…`-00999` | `9cfcc75c` | `338a5336` | 2026-11-18 |
-| B — not yet issued | Bill desk PC 2 | `1000` | `-01000`…`-01999` | — | — | — |
+| B (packed, not yet at PC 2) | Bill desk PC 2 | `1000` | `-01000`…`-01999` | `9cfcc75c` | `338a5336` | 2026-11-18 |
+
+The two sticks carry the same stamps because they were unpacked from the same zip — what makes them separate ledgers is that B has its own empty `data/` and its own seed download, never a copy of A's store. B spent its first number on that packing check: `EMG-20261118-01000`, left `VOID`, so its first patient bill will be `-01001`.
 
 The field is honoured only by a stick packed from `disaster-care-erp-pendrive` `1aa6e83` (2026-11-18) or later; an older build has no such field and starts at `-00001` no matter what this table says. So before two sticks bill on two PCs at the same time, read `E:/BUILD.json` on both (§"Is my stick current?") and check each `repoCommit`. If either stick is older than that build, **run only one stick at a time.**
 

@@ -144,10 +144,17 @@ REDIS_SERVICE="redis"; REDIS_CONTAINER="care-redis"
 API_SERVICE="api";     API_CONTAINER="care-api"
 WEB_SERVICE="web";     WEB_CONTAINER="care-web"
 
-# How long each wait may take. Postgres recovery is seconds; the API needs the
-# startup-migration window, measured at 176 s on 2026-11-12 — which is why the
-# endpoint probes below LOOP instead of sampling once.
-DB_READY_TIMEOUT="${DB_READY_TIMEOUT:-120}"
+# How long each wait may take. The API needs the startup-migration window,
+# measured at 176 s on 2026-11-12 — which is why the endpoint probes below LOOP
+# instead of sampling once.
+#
+# DB was 120 s on the assumption that Postgres recovery is seconds. On this box it
+# is not always: a btrfs "commit trans" of 105,592 ms was measured on 2026-11-18,
+# the same morning the guard gave up on care-db at rc=6. A single long commit sat
+# inside that 120 s budget, so the guard declared the database unrecoverable,
+# re-started nothing further, and disarmed itself. 300 s puts the wait outside the
+# measured commit high-water instead of underneath it.
+DB_READY_TIMEOUT="${DB_READY_TIMEOUT:-300}"
 REDIS_READY_TIMEOUT="${REDIS_READY_TIMEOUT:-60}"
 API_READY_TIMEOUT="${API_READY_TIMEOUT:-300}"
 ENDPOINT_TIMEOUT="${ENDPOINT_TIMEOUT:-300}"

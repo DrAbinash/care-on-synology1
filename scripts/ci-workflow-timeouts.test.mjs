@@ -134,10 +134,19 @@ describe("the build-identity job fits the build it actually runs (measured 2026-
   });
 });
 
-describe("the Vitest step cap fits the suite that actually runs (measured 2026-11-17)", () => {
-  // Re-measured from the Actions steps API (completed_at − started_at) across the
-  // twelve most recent passing `main` runs: 810, 859, 888, 900, 931, 1005, 1020,
-  // 1175, 1293, 1299, 1306, 1477 s. The old constant (608 s, main at 1841668b, run
+describe("the Vitest step cap fits the suite that actually runs (measured 2026-11-18)", () => {
+  // Re-measured 2026-11-18 from the Actions steps API (completed_at − started_at)
+  // across the sixteen most recent passing `main` runs: 810, 900, 931, 1005, 1020,
+  // 1023, 1030, 1039, 1175, 1203, 1299, 1306, 1360, 1454, 1477 and 1535 s. The
+  // slowest passing suite is now run 44149508590 at `338a53362` (the #1393 merge,
+  // 2026-11-17) — 58 s over the constant this floor carried until today. The
+  // AI-integration stack landed the same day and its squashes sit INSIDE that
+  // envelope: runs 44194492939 (`243c96266`, 1454 s), 44199180802 (`4d60adfef`,
+  // 1360 s) and 44203150328 (`fcf743f93`, 1030 s), so the new tests grew the
+  // spread without breaking it.
+  //
+  // History of the previous measurement (2026-11-17, twelve runs: 810–1477 s): the
+  // old constant (608 s, main at 1841668b, run
   // 38698375279, 2026-10-15) had gone stale by a factor of two as the suite grew,
   // and the cap sized against it — 22 min — was then only 14 s above the slowest
   // suite that still went green (run 43621090839 at `2d8717e734`). Two runs were
@@ -149,7 +158,7 @@ describe("the Vitest step cap fits the suite that actually runs (measured 2026-1
   // measurement and starts being a lucky number. So the floor is the slowest
   // measured PASSING suite plus eight minutes of runner-variance headroom, and it
   // has to be re-measured whenever the spread moves, not re-used forever.
-  const MEASURED_SLOWEST_PASS_SECONDS = 1477;
+  const MEASURED_SLOWEST_PASS_SECONDS = 1535;
   const RUNNER_VARIANCE_HEADROOM_SECONDS = 8 * 60;
   const vitestStep = Number(yml.match(/Vitest suite[\s\S]*?timeout-minutes:\s*(\d+)/)?.[1] ?? 0);
 
