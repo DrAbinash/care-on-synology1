@@ -299,7 +299,17 @@ export function FindingsEditor({
 
   return (
     <div
-      className={cn("relative w-full", fillHeight && "flex min-h-0 flex-1 flex-col")}
+      className={cn(
+        "relative w-full",
+        // overflow-y-auto is the overlap guard: when the section is too short for
+        // this editor's floor (toolbar rows + the textarea's own minHeight, which
+        // an inline style pins and no flex squeeze can shrink), min-h-0 lets the
+        // root shrink BELOW that floor and the positioned textarea/overlay then
+        // paint straight over the warning cards rendered after this editor. A
+        // scrollable root clips every descendant at its own edge instead — the
+        // squeezed editor scrolls within its window and the cards stay below it.
+        fillHeight && "flex min-h-0 flex-1 flex-col overflow-y-auto",
+      )}
       data-report-field={field}
       data-testid={`findings-editor-${field}`}
       data-fill-height={fillHeight ? "true" : undefined}

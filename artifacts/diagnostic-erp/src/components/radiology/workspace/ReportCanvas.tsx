@@ -130,6 +130,7 @@ import {
   ReportAccordionSection,
 } from "@/components/radiology/zai-workspace/report-section-accordion";
 import { ImpressionWarningStrip } from "@/components/radiology/reporting-canvas/ImpressionWarningStrip";
+import { OwnershipReviewCard } from "@/components/radiology/workspace/OwnershipReviewCard";
 import { MultiStudyFindingsEditors } from "@/components/radiology/zai-workspace/multi-study-findings-editor";
 import { OwnershipTracePanel } from "@/components/radiology/zai-workspace/ownership-trace-panel";
 import { ChocolateBoxMacros } from "@/components/radiology/zai-workspace/chocolate-box-macros";
@@ -1718,25 +1719,10 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                       </div>
                     )}
                     {ownershipReviewWarnings.length > 0 && (
-                      <div
-                        data-testid="unowned-sibling-warning"
-                        className="mt-1.5 rounded-md border border-amber-200 bg-amber-50/80 px-2 py-1 text-[10px] text-amber-950"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold">{ownershipReviewWarnings[0]?.hint}</span>
-                          <button type="button" className="underline" onClick={() => useWorkspace.getState().dismissOwnershipReview()}>Dismiss</button>
-                        </div>
-                        <p className="mt-0.5 text-amber-900/80">Kept as written — not deleted. Nearby sentence may now conflict.</p>
-                        <ul className={`mt-1 space-y-0.5 ${ownershipReviewWarnings.length > 2 ? "max-h-16 overflow-y-auto" : ""}`}>
-                          {ownershipReviewWarnings.map((w, i) => (
-                            <li key={`${w.token}-${i}`} data-testid={`unowned-sibling-warning-${i}`}>
-                              <span className="font-semibold">“{w.token}”</span>
-                              {" — "}
-                              <span>{w.sentence}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
+                      <OwnershipReviewCard
+                        warnings={ownershipReviewWarnings}
+                        onDismiss={() => useWorkspace.getState().dismissOwnershipReview()}
+                      />
                     )}
                     {/* U28 — this debug panel was mounted inside a permanently
                         `hidden` div, so its care_ownership_trace=1 gate could
