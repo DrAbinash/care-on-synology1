@@ -67,6 +67,12 @@ export type RankedBillCandidate = {
   suggestable: boolean;
   /** Eligible for unique auto-link (still capped to YELLOW after link). */
   autoLinkEligible: boolean;
+  /**
+   * The film and this bill are both X-ray and name a common body region.
+   * False for every other modality, because the leg that sets it is gated on
+   * the X-ray bucket in `calculateMatchScore`.
+   */
+  examRegionMatch: boolean;
   /** ISO when the bill was raised, if the caller supplied it. */
   billCreatedAt: string | null;
   /**
@@ -141,11 +147,15 @@ function hasModalityMismatch(warnings: string[]): boolean {
 }
 
 function doctorConflict(
-  dicomRef: string | null | undefined,
+  dicom: Pick<DicomInput, "referringDoctor" | "referringDoctorSource">,
   billRef: string | null | undefined,
   refSim: number,
 ): boolean {
-  return Boolean(dicomRef?.trim() && billRef?.trim() && refSim < NAME_REFERRAL_REF_CONFLICT);
+  // See leg 3b: a doctor lifted out of the console's composite PatientName is
+  // not an assertion by the modality, so it may not veto a link. `suggestable`
+  // ignores conflicts entirely, so this only ever relaxes `autoLinkEligible`.
+  if (dicom.referringDoctorSource === "composite") return false;
+  return Boolean(dicom.referringDoctor?.trim() && billRef?.trim() && refSim < NAME_REFERRAL_REF_CONFLICT);
 }
 
 /**
@@ -165,7 +175,7 @@ export function rankBillCandidate(
   const refSim = referringDoctorSimilarity(dicom.referringDoctor, bill.referringDoctor);
   const lane = classifyMatchLane(match);
   const modalityBad = hasModalityMismatch(match.warnings);
-  const conflict = doctorConflict(dicom.referringDoctor, bill.referringDoctor, refSim);
+  const conflict = doctorConflict(dicom, bill.referringDoctor, refSim);
 
   const suggestable =
     !modalityBad &&
@@ -192,6 +202,7 @@ export function rankBillCandidate(
     lane,
     suggestable,
     autoLinkEligible,
+    examRegionMatch: match.examRegionMatch,
     billCreatedAt:
       bill.billCreatedAt instanceof Date
         ? bill.billCreatedAt.toISOString()
@@ -243,6 +254,16 @@ export function pickNameReferralSuggestions(
  * Center suggestions; it must never decide a link, because two same-name
  * patients scanned an hour apart are separated by minutes and that is not
  * evidence of identity.
+ *
+ * The body region is consulted, and only as the last resort when the points gap
+ * fails. Measured basis: the six X-ray "ambiguous name±referral" refusals in a
+ * 7-day window were all the same patient with two CR bills that day, which the
+ * gap rule refuses because name, modality, date and sex are identical for both.
+ * A film that burns `C-SpineAP` onto its own image while one bill reads
+ * `X-RAY CERVICAL SPINE AP/LAT` and the other reads `X-RAY KUB` is not an
+ * ambiguous pile — the console said which exam it shot. `examRegionMatch` is
+ * false for every non-X-ray candidate, so ultrasound and CT cannot reach this
+ * arm and keep their existing refusal.
  */
 export function selectUniqueNameReferralAutoLink(
   ranked: RankedBillCandidate[],
@@ -259,8 +280,20 @@ export function selectUniqueNameReferralAutoLink(
   const top = eligible[0]!;
   const second = eligible[1]!;
   if (top.points - second.points >= minGap) return top;
+  if (regionIsSoleDisambiguator(eligible)) return top;
   // Ambiguous same-name pile — owner must pick.
   return null;
+}
+
+/**
+ * True when exactly one candidate agrees on body region and no other does. Two
+ * region-agreeing candidates are back to the ambiguity the owner must resolve.
+ */
+export function regionIsSoleDisambiguator(
+  eligible: Array<{ examRegionMatch: boolean }>,
+): boolean {
+  const agreeing = eligible.filter((c) => c.examRegionMatch);
+  return agreeing.length === 1 && eligible.length > 1;
 }
 
 /** Cap any auto name-referral outcome to YELLOW for Match Center review. */

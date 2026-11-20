@@ -88,6 +88,13 @@ const CRITICAL_WARNING_PREFIXES = [
   "Age mismatch",
   "Referring doctor name differs",
   "Patient name differs slightly",
+  // The film and the bill each named a body part and named different ones. The
+  // trial's own evidence is "name + body area", so an area that contradicts is
+  // the trial's central leg failing — it must never be promoted silently.
+  // `EXAM_REGION_MISMATCH` only fires when BOTH sides named a part, so an
+  // `XRAY AP/LAT` bill or a print-forward description that names nothing keeps
+  // its previous answer instead of being refused by a gap in the text.
+  "EXAM_REGION_MISMATCH",
 ] as const;
 
 export type XrayAutoGreenEvidence = {

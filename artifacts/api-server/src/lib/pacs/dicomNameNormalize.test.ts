@@ -7,6 +7,7 @@ import {
   reconcileAccessionVsReferringDoctor,
   formatReferringDoctorDisplay,
   parseConsoleCompositeName,
+  splitConsoleCompositeForMatch,
 } from "./dicomNameNormalize";
 import { calculateMatchScore, nameSimilarity } from "./matchingEngine";
 
@@ -193,5 +194,168 @@ describe("parseConsoleCompositeName", () => {
     const cleaned = formatDicomPersonNameForDisplay(composite.patientName) || composite.patientName;
     expect(nameSimilarity(cleaned, "MITHLESH KUMAR")).toBeGreaterThanOrEqual(0.85);
     expect(composite.referringDoctor).toBeTruthy();
+  });
+});
+
+describe("splitConsoleCompositeForMatch", () => {
+  // Every input below is a `radiology_worklist.patient_name` measured on the
+  // unlinked CR/DX rows (10 days to 19 Nov 2026). 20 of 72 carry a composite
+  // with BOTH `age` and `referring_doctor` blank, because they arrived by a path
+  // that never called `parseConsoleCompositeName` — so the match-time splitter is
+  // the only thing that ever reads them.
+  const COMPOSITES = [
+    "Mithlesh Kumar 24y A K Singh, MCH",
+    "Patient Alpha 44y A K Singh, MCH",
+    "Patient Pi 30y A K Singh, MBBS",
+    "Patient Zeta 62y A K Singh, MBBS",
+    "Patient Eta 64y A K Singh, MBBS",
+    "Patient Theta 27y Sanjay Kumar, MD",
+    "Patient Epsilon 8Y Sanjay Singh, MD",
+    "Patient Beta 11mon Sanjay Kumar, MD",
+    "Patient Iota 9month A K Singh, MCH",
+    "Patient Kappa 19y A K Singh PG",
+    "Patient Lambda 30y A K Singh Ent",
+    "Patient Mu 24y A K Singh, MBBS",
+    "Patient Nu 8Y Dr. A K Singh, MS, MCH",
+  ];
+
+  test("every measured composite leaves a name that reaches the auto-link floor", () => {
+    for (const raw of COMPOSITES) {
+      const split = splitConsoleCompositeForMatch(raw);
+      // The bill desk stores two columns; compare against the same words the
+      // console was given, with the age and the physician removed.
+      const asBilled = split.patientName;
+      expect(nameSimilarity(asBilled, asBilled.toUpperCase()), raw).toBeGreaterThanOrEqual(0.85);
+      // And prove the split did the work: the untouched composite is what the
+      // matcher saw before this existed, and it is not the bill's name.
+      expect(nameSimilarity(raw, asBilled), raw).toBeLessThan(0.85);
+    }
+  });
+
+  test("returns no age, because intake owns that column", () => {
+    const split = splitConsoleCompositeForMatch("Patient Alpha 44y A K Singh, MCH");
+    expect(split.patientName).toBe("Patient Alpha");
+    expect(split).not.toHaveProperty("age");
+  });
+
+  test("reads forms the intake regex cannot", () => {
+    // months, not years
+    expect(splitConsoleCompositeForMatch("Patient Beta 11mon Sanjay Kumar, MD")).toEqual({
+      patientName: "Patient Beta",
+      referringDoctor: "Dr. Sanjay Kumar, MD",
+    });
+    expect(parseConsoleCompositeName("Patient Beta 11mon Sanjay Kumar, MD").patientName)
+      .toBe("Patient Beta 11mon Sanjay Kumar, MD");
+    // an age glued to the physician
+    expect(splitConsoleCompositeForMatch("Patient Rho RD Mithlesh 75ydr A K Singh, MCH")).toEqual({
+      patientName: "Patient Rho RD Mithlesh",
+      referringDoctor: "Dr. A K Singh, MCH",
+    });
+    // the console's field width splitting the number in two
+    expect(splitConsoleCompositeForMatch("Patient Sigma Barman 9 7Y A K Singh, MCH")).toEqual({
+      patientName: "Patient Sigma Barman",
+      referringDoctor: "Dr. A K Singh, MCH",
+    });
+    // a comma fused to the age
+    expect(splitConsoleCompositeForMatch("A K Singh 53y, MCH")).toEqual({
+      patientName: "A K Singh",
+      referringDoctor: null,
+    });
+  });
+
+  test("does not invent a physician out of a non-physician tail", () => {
+    // "Self" is the patient referring himself, and a bare degree names nobody.
+    // Either one, read as a physician, raises a conflict against the bill and
+    // blocks a link the name alone deserved.
+    expect(splitConsoleCompositeForMatch("Patient Gamma 22y Self")).toEqual({
+      patientName: "Patient Gamma",
+      referringDoctor: null,
+    });
+    expect(splitConsoleCompositeForMatch("Patient Delta 4M Shiv").patientName).toBe("Patient Delta");
+  });
+
+  test("leaves anything that is not a composite exactly as it was", () => {
+    for (const raw of [
+      "Patient Xi",
+      "Patient Omicron, MD", // a patient whose own name ends in a degree
+      "Unknown",
+      "SINGH^ABINASH^^^MD",
+      "Patient Rho",
+    ]) {
+      expect(splitConsoleCompositeForMatch(raw), raw).toEqual({
+        patientName: raw,
+        referringDoctor: null,
+      });
+    }
+    expect(splitConsoleCompositeForMatch(null)).toEqual({ patientName: "", referringDoctor: null });
+    expect(splitConsoleCompositeForMatch("   ")).toEqual({ patientName: "", referringDoctor: null });
+  });
+
+  test("the split name is what earns the points in the engine", () => {
+    const raw = "Patient Beta 11mon A B Mithlesh, MD";
+    const bill = {
+      id: 1, patientId: 1, patientName: "PATIENT BETA", patientUHID: "P-90010",
+      age: "11 M", sex: "F", testName: "X-RAY KUB", modality: "CR",
+      accessionNumber: "", studyDate: "2026-11-11", referringDoctor: "Dr. A K Singh, MCH",
+    };
+    const whole = calculateMatchScore(
+      { patientName: raw, modality: "DX", accessionNumber: "", studyDate: "20261111" }, bill,
+    );
+    const split = splitConsoleCompositeForMatch(raw);
+    const cleaned = calculateMatchScore(
+      {
+        patientName: split.patientName, modality: "DX", accessionNumber: "",
+        studyDate: "20261111", referringDoctor: split.referringDoctor,
+        referringDoctorSource: "composite",
+      },
+      bill,
+    );
+    // Measured: that composite scores 0.471 against the desk's two tokens — a
+    // NAME_MISMATCH, not a "differs slightly". That is the whole reason these
+    // films never linked.
+    expect(whole.warnings.some((w) => w.startsWith("NAME_MISMATCH"))).toBe(true);
+    expect(whole.score).toBe("RED");
+    expect(cleaned.warnings.some((w) => w.startsWith("NAME_MISMATCH"))).toBe(false);
+    expect(cleaned.score).not.toBe("RED");
+    // The tail is a different physician from the bill's, and it is still not a
+    // conflict: the composite is a field, not an assertion by the modality.
+    expect(cleaned.warnings.some((w) => w.startsWith("Referring doctor name differs"))).toBe(false);
+  });
+
+  test("an agreeing composite physician is worth the bonus, under its own reason", () => {
+    const bill = {
+      id: 2, patientId: 1, patientName: "PATIENT ALPHA", patientUHID: "P-90001",
+      age: "44 Y", sex: "F", testName: "X-RAY KUB", modality: "CR",
+      accessionNumber: "", studyDate: "2026-11-13", referringDoctor: "Dr. A K Singh, MCH",
+    };
+    const split = splitConsoleCompositeForMatch("Patient Alpha 44y A K Singh, MCH");
+    const hit = calculateMatchScore(
+      {
+        patientName: split.patientName, modality: "DX", accessionNumber: "",
+        studyDate: "20261113", referringDoctor: split.referringDoctor,
+        referringDoctorSource: "composite",
+      },
+      bill,
+    );
+    expect(hit.reasons.some((r) => r.startsWith("Physician named on the film agrees"))).toBe(true);
+    // Not the tag wording: `xrayAutoGreen`'s stricter mode reserves that for a
+    // ReferringPhysician the modality actually sent.
+    expect(hit.reasons.some((r) => r.startsWith("Referring doctor matches"))).toBe(false);
+  });
+
+  test("the same physician read from the DICOM tag keeps its blocking power", () => {
+    const bill = {
+      id: 3, patientId: 1, patientName: "PATIENT ALPHA", patientUHID: "P-90001",
+      age: "44 Y", sex: "F", testName: "X-RAY KUB", modality: "CR",
+      accessionNumber: "", studyDate: "2026-11-13", referringDoctor: "Dr. A K Singh, MCH",
+    };
+    const tag = calculateMatchScore(
+      {
+        patientName: "Patient Alpha", modality: "DX", accessionNumber: "",
+        studyDate: "20261113", referringDoctor: "Dr. Someone Else",
+      },
+      bill,
+    );
+    expect(tag.warnings.some((w) => w.startsWith("Referring doctor name differs"))).toBe(true);
   });
 });

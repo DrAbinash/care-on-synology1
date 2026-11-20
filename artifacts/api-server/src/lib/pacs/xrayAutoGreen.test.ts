@@ -222,4 +222,43 @@ describe("qualifiesForXrayAutoGreen", () => {
     // The default is the ruling as given, not the widened mode.
     expect(qualifiesForXrayAutoGreen(FULL)).toBe(true);
   });
+
+  it("refuses a film whose own body part contradicts the bill's", () => {
+    // The trial's evidence is "name + body area". An area that disagrees is the
+    // central leg failing, so the leg that scores it must also be able to veto
+    // it — a silent GREEN here would attach a cervical film to a KUB slip.
+    const contradicting: XrayAutoGreenEvidence = {
+      ...FULL,
+      warnings: [
+        ...FULL.warnings,
+        "EXAM_REGION_MISMATCH: film names CERVICAL_SPINE but the bill names ABDOMEN",
+      ],
+    };
+    expect(qualifiesForXrayAutoGreen(contradicting, "name-area")).toBe(false);
+    expect(qualifiesForXrayAutoGreen(contradicting, "referrer")).toBe(false);
+  });
+
+  it("does not refuse a bill that simply names no part", () => {
+    // Silence is the common answer: `XRAY AP/LAT` bills and print forwards carry
+    // no part, and the leg treats that as no evidence rather than as a conflict.
+    // Nothing is added to `warnings`, so the trial keeps its old answer.
+    expect(qualifiesForXrayAutoGreen(FULL, "name-area")).toBe(true);
+  });
+
+  it("will not count a physician lifted out of the composite as the referrer leg", () => {
+    // `referrer` mode is the owner's ruling as given: a ReferringPhysician the
+    // modality asserted. The console's packed PatientName also holds a name
+    // after the age, and that is a field, not an assertion — so it earns points
+    // under its own reason and must not satisfy this leg.
+    const compositeDoctor: XrayAutoGreenEvidence = {
+      ...FULL,
+      reasons: FULL.reasons.map((r) =>
+        r.startsWith("Referring doctor matches")
+          ? "Physician named on the film agrees with the bill's referrer (100%)"
+          : r,
+      ),
+    };
+    expect(qualifiesForXrayAutoGreen(compositeDoctor, "referrer")).toBe(false);
+    expect(qualifiesForXrayAutoGreen(compositeDoctor, "name-area")).toBe(true);
+  });
 });

@@ -215,6 +215,81 @@ export function formatReferringDoctorDisplay(raw: string | null | undefined): st
 }
 
 /**
+ * The console's composite PatientName, read for matching only: the name and the
+ * referrer, never the age.
+ *
+ * `parseConsoleCompositeName` above is what the intake write path uses, and it
+ * persists an age. Measured on the unlinked CR/DX rows (10 days to 19 Nov), 20
+ * of 72 carry a composite in `radiology_worklist.patient_name` with both
+ * `age` and `referring_doctor` blank — they arrived by a path that never called
+ * the parser — and the composite forms are wider than its one regex:
+ *   `Patient Alpha 44y A K Singh, MCH`   (what the parser handles)
+ *   `A K Singh 53y, MCH`              (comma glued to the age)
+ *   `Patient Iota 9month A K Singh`   (months, not years)
+ *   `Patient Beta 11mon Sanjay Kumar`
+ *   `Patient Delta 4M Father`
+ *   `Patient Sigma Barman 9 7Y A K Singh, MCH` (age split across two tokens)
+ *   `Patient Rho RD Mithlesh 75ydr A K Singh, MCH` (age and "dr" run together)
+ * Left unsplit, each of those scores its name leg against a string that has the
+ * doctor's name in it, which is how a film for a patient who was certainly
+ * billed comes back as "no confident name±referral match".
+ *
+ * The age is dropped on purpose. The owner closed the age question on 19 Nov
+ * 2026 ("dont code for the age thing"), so this function uses the age token only
+ * as the marker that tells it where the name stops — it returns no age, stores
+ * nothing, and cannot add or withhold the matcher's ±5-year points.
+ */
+export function splitConsoleCompositeForMatch(raw: string | null | undefined): {
+  patientName: string;
+  referringDoctor: string | null;
+} {
+  const glued = String(raw ?? "").replace(/([0-9][ymd])(?=dr\b)/gi, "$1 ");
+  const s = glued.replace(/\s+/g, " ").trim();
+  if (!s) return { patientName: "", referringDoctor: null };
+  const toks = s.split(" ");
+
+  for (let i = 1; i < toks.length - 1; i++) {
+    const ageEnd = ageSpanEnd(toks, i);
+    if (ageEnd === 0) continue;
+    const patientName = toks.slice(0, i).join(" ");
+    const doctorTokens = toks.slice(ageEnd);
+    if (!patientName || !doctorTokens.length) continue;
+    return { patientName, referringDoctor: cleanCompositeDoctor(doctorTokens.join(" ")) };
+  }
+
+  return { patientName: s, referringDoctor: null };
+}
+
+/** End index (exclusive) of an age clause starting at `i`, or 0 for "not an age". */
+function ageSpanEnd(toks: string[], i: number): number {
+  if (ageTokenValue(toks[i]!)) return i + 1;
+  // "9 7Y" and "31 3y": the console's own field width splits the number.
+  if (/^\d{1,3}$/.test(toks[i]!) && ageTokenValue(toks[i + 1] ?? "")) return i + 2;
+  return 0;
+}
+
+/** A number carrying an age unit: `24y`, `53y,`, `9month`, `11mon`, `4M`, `21d`. */
+function ageTokenValue(raw: string): string | null {
+  const t = raw.toLowerCase().replace(/[.,;:]+$/, "");
+  const m = t.match(/^(\d{1,3})(y|yr|yrs|year|years|m|mon|month|months|d|day|days)$/);
+  return m ? t : null;
+}
+
+/**
+ * A referrer only if the tail really names somebody. `Patient Gamma 22y Self`
+ * and `A K Singh 53y, MCH` both have a tail, and treating either as a physician
+ * would raise a referring-doctor conflict against the bill and block a link that
+ * the name alone deserved — which is worse than saying nothing about the doctor.
+ */
+function cleanCompositeDoctor(raw: string): string | null {
+  const s = raw.trim();
+  if (!s || isJunkReferringDoctor(s)) return null;
+  const meaningful = nameTokensForMatch(s);
+  if (!meaningful.length) return null;
+  return formatReferringDoctorDisplay(s) || null;
+}
+
+/**
  * Parse X-ray console composite name format: "NAME <age>y <doctor>"
  * Example: "Mithlesh Kumar 24y A K Singh, MCH"
  * Returns: { patientName: "Mithlesh Kumar", age: "24y", referringDoctor: "A K Singh, MCH" }
@@ -222,6 +297,12 @@ export function formatReferringDoctorDisplay(raw: string | null | undefined): st
  * The console packs patient name, age, and referring doctor into a single
  * PatientName DICOM tag. This parser extracts the parts so the matching engine
  * sees clean fields instead of a composite string.
+ *
+ * This is the intake write path, so it stays narrower than
+ * `splitConsoleCompositeForMatch` on purpose: it persists whatever age it
+ * reads, and widening it would start storing ages for forms the write path has
+ * never stored. Reading the wider forms for matching only is that function's
+ * job, and the age question is closed (owner, 19 Nov 2026).
  */
 export function parseConsoleCompositeName(raw: string | null | undefined): {
   patientName: string;

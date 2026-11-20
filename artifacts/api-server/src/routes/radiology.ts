@@ -3362,6 +3362,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         autoLinkEligible: rank.autoLinkEligible,
         billCreatedAt: rank.billCreatedAt,
         minutesFromArrival: rank.minutesFromArrival,
+        examRegionMatch: rank.examRegionMatch,
       };
     });
 
@@ -3390,6 +3391,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         autoLinkEligible: c.autoLinkEligible,
         billCreatedAt: c.billCreatedAt,
         minutesFromArrival: c.minutesFromArrival,
+        examRegionMatch: c.examRegionMatch,
       })),
       5,
     );

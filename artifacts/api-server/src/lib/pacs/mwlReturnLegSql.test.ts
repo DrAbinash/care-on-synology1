@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, lte, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import { radiologyStudiesTable as T } from "@workspace/db/schema";
 import {
+  billLinkPoolModalityCondition,
   mwlOrdersInternalStatuses,
   mwlOrdersStatusCondition,
   mwlTier4ModalityCondition,
@@ -64,6 +65,57 @@ describe("mwlTier4ModalityCondition — the arrival leg back to the booking", ()
     // `patient = $1 and date = $2 and modality in (…) OR department = 'usg'`
     // — Postgres would then return every USG row in the database, including
     // other patients', because AND binds tighter than OR.
+    const lastArm = rendered.slice(rendered.lastIndexOf(" and ") + " and ".length);
+    expect(lastArm.startsWith("(") && lastArm.endsWith(")")).toBe(true);
+    expect(lastArm).toContain(" or ");
+  });
+});
+
+describe("billLinkPoolModalityCondition — the modality bucket the bill pool reads", () => {
+  const paramsOf = (condition: SQL | null) =>
+    condition === null ? [] : dialect.sqlToQuery(condition).params;
+
+  it("keeps a print forward inside its own bucket, which tier 4 does not", () => {
+    // `XRAY_MODALITY_CODES` excludes OT on purpose — the peak-hours pause and
+    // the MWL return leg must not treat "Other" as a film. Here the print
+    // forwards ARE the subject: reusing tier 4's X-ray arm would hide a
+    // forwarded film's own bill, and the row would refuse with "no confident
+    // name±referral match" while its bill sat in the window unread.
+    const pool = paramsOf(billLinkPoolModalityCondition("OT"));
+    expect(pool).toContain("ot");
+    expect(paramsOf(billLinkPoolModalityCondition("DX"))).toEqual(pool);
+    expect(pool).not.toContain("ct");
+    expect(pool).not.toContain("us");
+    expect(paramsOf(mwlTier4ModalityCondition("DX"))).not.toContain("ot");
+  });
+
+  it("leaves the ultrasound department fallback in place", () => {
+    // Rows the desk left with an unnormalised modality are reachable through
+    // `department = 'usg'`; a narrower pool that drops them is a regression
+    // dressed as an optimisation.
+    const rendered = renderWhere(billLinkPoolModalityCondition("US")!);
+    expect(rendered).toContain(`lower("radiology_studies"."department") = `);
+    expect(rendered).toContain("'usg'");
+  });
+
+  it("narrows nothing when the arriving modality is unknown", () => {
+    // A blank arrival code must not be allowed to select a bucket and drop the
+    // whole window: null means the caller keeps the unscoped pool it had before.
+    expect(billLinkPoolModalityCondition(null)).toBeNull();
+    expect(billLinkPoolModalityCondition("")).toBeNull();
+    expect(billLinkPoolModalityCondition("   ")).toBeNull();
+  });
+
+  it("stays parenthesised inside the caller's date guard", () => {
+    // The precedence defect that put 8,712 of 15,251 rows into an ultrasound
+    // fallback: drizzle parenthesises a conjunction but not an inserted
+    // fragment, so a bare OR escapes the caller's WHERE.
+    const composed = and(
+      gte(T.studyDate, "2026-11-12"),
+      lte(T.studyDate, "2026-11-14"),
+      billLinkPoolModalityCondition("US")!,
+    )!;
+    const rendered = renderWhere(composed);
     const lastArm = rendered.slice(rendered.lastIndexOf(" and ") + " and ".length);
     expect(lastArm.startsWith("(") && lastArm.endsWith(")")).toBe(true);
     expect(lastArm).toContain(" or ");
