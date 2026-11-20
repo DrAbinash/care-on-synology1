@@ -4,6 +4,13 @@ import {
   nameComparisonKeys,
   nameTokensForMatch,
 } from "./dicomNameNormalize";
+import { CONSOLE_KEY_POINTS, consoleStudyKeyMatch } from "./consoleStudyKey";
+import {
+  EXAM_REGION_MISMATCH_PREFIX,
+  EXAM_REGION_POINTS,
+  EXAM_REGION_REASON,
+  compareExamText,
+} from "./xrayExamText";
 
 export interface DicomInput {
   patientName: string;
@@ -17,6 +24,18 @@ export interface DicomInput {
   studyTime?: string | null;
   studyInstanceUID?: string | null;
   referringDoctor?: string | null;
+  /**
+   * Where `referringDoctor` came from. `"tag"` (or absent) is the DICOM
+   * ReferringPhysician, which the modality asserted. `"composite"` is a name
+   * read out of the Filmplus console's packed PatientName — the same field that
+   * carries the patient's age, and on a paediatric film often the parent rather
+   * than a physician.
+   *
+   * The distinction decides only one thing: agreement is worth points either
+   * way, but disagreement may refuse a link only when the modality itself named
+   * the doctor. See leg 3b and `doctorConflict`.
+   */
+  referringDoctorSource?: "tag" | "composite";
 }
 
 export interface BilledTestInput {
@@ -46,6 +65,13 @@ export interface MatchResult {
   points: number;
   reasons: string[];
   warnings: string[];
+  /**
+   * The film and the bill are both X-ray and both name a body part, and at
+   * least one part is common. Carried separately from `reasons` because Lane B
+   * uses it to break a tie between two of the patient's own X-ray bills, and a
+   * `reasons.some(…)` string test is how the two would start disagreeing.
+   */
+  examRegionMatch: boolean;
 }
 
 /** Strip separators so ACC-20260817-US-01 and ACC20260817US01 match. */
@@ -127,10 +153,73 @@ export function referringDoctorSimilarity(
 
 export { formatDicomPersonNameForDisplay, nameTokensForMatch, compactNameKey };
 
+/**
+ * DICOM modality code → the queue it belongs to.
+ *
+ * Shared with the bill-link candidate pool (`mwlReturnLegSql`) so the SQL that
+ * narrows the rows this function ever sees cannot disagree with the bucket the
+ * score uses. A pool scoped by a different list than the matcher's own bucket
+ * silently removes matchable bills from the very query that finds them.
+ */
+const MODALITY_BUCKET_MAP: Record<string, string> = {
+  CR: "XRAY", DX: "XRAY", XRAY: "XRAY",
+  // OT means "Other" in DICOM, and here it is always the X-ray console: the
+  // CS-7 refuses C-FIND, so its films reach us only as print-SCP forwards,
+  // which Orthanc re-labels OT. Measured on production (10 days to 18 Nov):
+  // all 62 OT worklist rows carry study_description "Print Job dicom:<uid>"
+  // or "SELFTEST only", and MRI/CT/USG send their true codes (150 MR, 201 CT,
+  // 688 US rows in the same window). So this cannot silence a real
+  // cross-modality contradiction — an OT film against an MRI or CT bill still
+  // gets MODALITY_MISMATCH. It only stops the films having no route to a bill.
+  OT: "XRAY",
+  MR: "MRI", MRI: "MRI",
+  CT: "CT",
+  US: "USG", USG: "USG",
+  MG: "MAMMO", MAMMO: "MAMMO",
+};
+
+/**
+ * Bill-side spellings the console never sends, so the codes above do not list
+ * them. `radiology_studies.modality` is typed at the desk, not by a modality.
+ */
+const EXTRA_BUCKET_CODES: Record<string, readonly string[]> = {
+  XRAY: ["xr"],
+  USG: ["ultrasound"],
+  MAMMO: ["mammography"],
+};
+
+export function modalityBucket(modality: string | null | undefined): string {
+  const raw = (modality || "").trim().toUpperCase();
+  return MODALITY_BUCKET_MAP[raw] || raw;
+}
+
+/** Every code that normalises to `bucket`, lowercased for a SQL `in (…)`. */
+export function modalityBucketCodes(bucket: string): string[] {
+  const fromMap = Object.keys(MODALITY_BUCKET_MAP)
+    .filter((code) => MODALITY_BUCKET_MAP[code] === bucket)
+    .map((code) => code.toLowerCase());
+  const extra = EXTRA_BUCKET_CODES[bucket] ?? [];
+  return [...new Set([...fromMap, ...extra])];
+}
+
 export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): MatchResult {
   const reasons: string[] = [];
   const warnings: string[] = [];
   let points = 0;
+
+  const dMod = (dicom.modality || "").toUpperCase();
+  const bMod = (bill.modality || "").toUpperCase();
+  const normalizedDMod = modalityBucket(dMod);
+  const normalizedBMod = modalityBucket(bMod);
+  /**
+   * The two liberal X-ray legs below are gated on this pair, and nothing else
+   * in this function changes. Ultrasound, CT, MRI and mammography therefore
+   * score exactly as they did before, byte for byte — the justification for
+   * leniency is that this console burns the patient's name and the exam onto the
+   * image itself, which is true of these films and not of the others.
+   */
+  const isXrayPair = normalizedDMod === "XRAY" && normalizedBMod === "XRAY";
+  let examRegionMatch = false;
 
   // 1. Accession Number exact match (Highest Priority)
   const cleanDicomAcc = normalizeAccessionKey(dicom.accessionNumber);
@@ -152,6 +241,24 @@ export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): M
     reasons.push("Patient ID / UHID matches exactly");
   }
 
+  // 2b. The console's own day+month+UHID key (`18NOV90003`), X-ray only.
+  // Leg 2 above cannot read it: `18NOV90003` is not the string `P-90003`, and
+  // widening leg 2 to substring or zero-stripped compares is what the internal-
+  // PK guard exists to forbid. So this is its own leg, with its own reason, and
+  // it validates the day and month against the film's own StudyDate rather than
+  // against anything on the bill.
+  if (isXrayPair) {
+    const consoleKey = consoleStudyKeyMatch(
+      dicom.dicomPatientId,
+      dicom.studyDate,
+      bill.patientUHID,
+    );
+    if (consoleKey) {
+      points += CONSOLE_KEY_POINTS;
+      reasons.push(consoleKey.reason);
+    }
+  }
+
   // 3. Name Similarity matching (DICOM-aware)
   const sim = nameSimilarity(dicom.patientName, bill.patientName);
   if (sim >= 0.85) {
@@ -167,35 +274,29 @@ export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): M
 
   // 3b. Referring doctor — soft bonus only (never forces RED by itself)
   const refSim = referringDoctorSimilarity(dicom.referringDoctor, bill.referringDoctor);
+  // A physician read off the console composite is a name in a field, not a
+  // claim by the modality: on `Patient Epsilon 8Y Sanjay Singh, MD` the tail may
+  // be the referring doctor or the father. It therefore earns the bonus when it
+  // agrees and is said nothing about when it does not — refusing a link that the
+  // name alone deserved is the worse mistake.
+  const refFromComposite = dicom.referringDoctorSource === "composite";
   if (refSim >= 0.85) {
     points += 5;
-    reasons.push(`Referring doctor matches (${Math.round(refSim * 100)}%)`);
-  } else if (dicom.referringDoctor?.trim() && bill.referringDoctor?.trim() && refSim < 0.5) {
+    reasons.push(
+      refFromComposite
+        ? `Physician named on the film agrees with the bill's referrer (${Math.round(refSim * 100)}%)`
+        : `Referring doctor matches (${Math.round(refSim * 100)}%)`,
+    );
+  } else if (
+    !refFromComposite
+    && dicom.referringDoctor?.trim()
+    && bill.referringDoctor?.trim()
+    && refSim < 0.5
+  ) {
     warnings.push("Referring doctor name differs after cleaning titles/degrees (non-blocking)");
   }
 
   // 4. Modality Compatibility
-  const dMod = (dicom.modality || "").toUpperCase();
-  const bMod = (bill.modality || "").toUpperCase();
-  const modMap: Record<string, string> = {
-    CR: "XRAY", DX: "XRAY", XRAY: "XRAY",
-    // OT means "Other" in DICOM, and here it is always the X-ray console: the
-    // CS-7 refuses C-FIND, so its films reach us only as print-SCP forwards,
-    // which Orthanc re-labels OT. Measured on production (10 days to 18 Nov):
-    // all 62 OT worklist rows carry study_description "Print Job dicom:<uid>"
-    // or "SELFTEST only", and MRI/CT/USG send their true codes (150 MR, 201 CT,
-    // 688 US rows in the same window). So this cannot silence a real
-    // cross-modality contradiction — an OT film against an MRI or CT bill still
-    // gets MODALITY_MISMATCH. It only stops the films having no route to a bill.
-    OT: "XRAY",
-    MR: "MRI", MRI: "MRI",
-    CT: "CT",
-    US: "USG", USG: "USG",
-    MG: "MAMMO", MAMMO: "MAMMO",
-  };
-  const normalizedDMod = modMap[dMod] || dMod;
-  const normalizedBMod = modMap[bMod] || bMod;
-
   if (normalizedDMod === normalizedBMod) {
     points += 10;
     reasons.push(`Modality matches (${dMod})`);
@@ -213,6 +314,24 @@ export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): M
     if (overlap.length > 0) {
       points += 10;
       reasons.push("Study description matches billing test name keywords");
+    }
+  }
+
+  // 5b. Body region, X-ray only, when the word leg above found nothing to share.
+  if (isXrayPair) {
+    const regions = compareExamText(dicom.studyDescription, bill.testName);
+    if (regions.agree) {
+      points += EXAM_REGION_POINTS;
+      reasons.push(EXAM_REGION_REASON);
+      examRegionMatch = true;
+    } else if (regions.contradict) {
+      // Named as a warning, not a critical one: `XRAY AP/LAT` bills carry no part
+      // and print forwards carry none either, and this arm only fires when both
+      // sides did name a part. It is here so the Match Center row can say why a
+      // same-patient, same-day, same-modality bill lost to another.
+      warnings.push(
+        `${EXAM_REGION_MISMATCH_PREFIX}: film names ${regions.filmRegions.join("/")} but the bill names ${regions.billRegions.join("/")}`,
+      );
     }
   }
 
@@ -286,5 +405,6 @@ export function calculateMatchScore(dicom: DicomInput, bill: BilledTestInput): M
     points,
     reasons,
     warnings,
+    examRegionMatch,
   };
 }

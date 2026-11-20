@@ -11,6 +11,7 @@ import { inArray, or, sql, type Column, type SQL } from "drizzle-orm";
 import { radiologyStudiesTable } from "@workspace/db/schema";
 import { isXrayModality, XRAY_MODALITY_CODES } from "../clinicPeakHours";
 import { isUltrasoundModality } from "../usgModality";
+import { modalityBucket, modalityBucketCodes } from "./matchingEngine";
 
 /** A column reference, or a caller-supplied expression over a stand-in row. */
 export type MwlSqlColumn = Column | SQL;
@@ -85,4 +86,46 @@ export function mwlTier4ModalityCondition(
     return inArray(sql`lower(${modalityColumn})`, XRAY_MODALITY_CODES.map((m) => m.toLowerCase()));
   }
   return sql`lower(${modalityColumn}) = lower(${modality})`;
+}
+
+/**
+ * Scope the bill-link candidate pool to the arriving study's modality bucket.
+ *
+ * The name ± referral lane pulled every billed study inside a three-day window
+ * regardless of modality — an X-ray film ranked against ultrasounds, MRIs and
+ * CTs, and the matcher then threw each of them away on `MODALITY_MISMATCH`.
+ * Nothing linked wrongly because of it, so this is not a correctness fix: it is
+ * the difference between the `NAME_REFERRAL_POOL_LIMIT` ceiling counting the
+ * whole clinic and counting one queue. A breach of that ceiling is silent for
+ * the oldest bills in the window, which is the failure the constant's own
+ * comment describes.
+ *
+ * It is also what makes "solve it by modality" readable in one place: the two
+ * liberal X-ray legs in `calculateMatchScore` are gated on the same bucket this
+ * derives from the same map, so a film and a bill can only be compared
+ * leniently when the pool actually kept them in the same bucket.
+ *
+ * Deliberately NOT `mwlTier4ModalityCondition` for X-ray: that arm reads
+ * `XRAY_MODALITY_CODES`, which excludes `OT` because the peak-hours pause and
+ * the MWL return leg must not treat "Other" as a film. Here the print forwards
+ * ARE the subject — excluding OT would hide a forwarded film's own bill.
+ *
+ * Returns null for an unknown modality, which means "do not narrow the pool" —
+ * the pre-existing behaviour. A blank arrival code must never be allowed to
+ * select a bucket and drop the whole window.
+ */
+export function billLinkPoolModalityCondition(
+  modality: string | null | undefined,
+  columns: { modality?: MwlSqlColumn; department?: MwlSqlColumn } = {},
+): SQL | null {
+  const raw = (modality ?? "").trim();
+  if (!raw) return null;
+  // Ultrasound keeps its `department = 'usg'` fallback: rows the desk left with
+  // an unnormalised modality are reachable that way, and a narrower pool that
+  // loses them would be a regression dressed as an optimisation.
+  if (isUltrasoundModality(raw)) return mwlTier4ModalityCondition(raw, columns);
+  const codes = modalityBucketCodes(modalityBucket(raw));
+  if (!codes.length) return null;
+  const modalityColumn = columns.modality ?? radiologyStudiesTable.modality;
+  return inArray(sql`lower(${modalityColumn})`, codes);
 }

@@ -20,8 +20,10 @@ import {
 } from "@workspace/db/schema";
 import { and, desc, eq, gte, lte, notInArray, sql } from "drizzle-orm";
 import { logger } from "../logger";
+import { splitConsoleCompositeForMatch } from "./dicomNameNormalize";
 import { calculateMatchScore, normalizeAccessionKey, type DicomInput } from "./matchingEngine";
 import { isApprovedMatchDecision, pickUniqueRow } from "../radiologyIdentity";
+import { billLinkPoolModalityCondition } from "./mwlReturnLegSql";
 import {
   NAME_REFERRAL_AUTO_DAY_RADIUS,
   capNameReferralAutoScore,
@@ -110,9 +112,30 @@ type StudyJoinRow = {
   billCreatedAt: Date | null;
 };
 
+/**
+ * The worklist row's own fields, widened for matching.
+ *
+ * `radiology_worklist.patient_name` is not always a clean name. Intake runs
+ * `parseConsoleCompositeName` on the way in, but that parser only recognises
+ * `<name> <NN>y <doctor>`; the console also emits `11mon`, `4M`, `21d`, a split
+ * number (`Das 9 7Y`) and a glued one (`75ydr`), and on every one of those the
+ * composite lands in the column whole. A whole composite compared against the
+ * bill's two-column name is a longer token list than the patient's, so it loses
+ * the name floor — `Patient Beta 11mon Sanjay Kumar, MD` vs `Patient Beta`
+ * shares only the two tokens that are the patient, and measured 0.471.
+ *
+ * Re-splitting here with the wider match-time splitter recovers both the name
+ * and, when the DICOM ReferringPhysician tag was empty, the physician the same
+ * string carries. Only blank fields are filled: a tag the modality actually
+ * sent outranks a guess read off the composite. Ages are not filled from it —
+ * intake owns that column and this lane must not rewrite what it stored.
+ */
 function dicomFromWorklist(worklistItem: WorklistRow): DicomInput {
+  const composite = splitConsoleCompositeForMatch(worklistItem.patientName);
+  const patientName = composite.patientName || worklistItem.patientName;
+  const storedReferrer = (worklistItem.referringDoctor ?? "").trim();
   return {
-    patientName: worklistItem.patientName,
+    patientName,
     dicomPatientId: worklistItem.dicomPatientId,
     age: worklistItem.age,
     sex: worklistItem.sex,
@@ -122,7 +145,8 @@ function dicomFromWorklist(worklistItem: WorklistRow): DicomInput {
     studyDate: worklistItem.studyDate,
     studyTime: null,
     studyInstanceUID: worklistItem.studyInstanceUID,
-    referringDoctor: worklistItem.referringDoctor,
+    referringDoctor: storedReferrer || composite.referringDoctor || null,
+    referringDoctorSource: storedReferrer ? "tag" : composite.referringDoctor ? "composite" : undefined,
   };
 }
 
@@ -371,14 +395,19 @@ async function attemptAutoLink(
   }
 
   const linkedIds = await alreadyLinkedStudyIds();
-  const dateCond = and(
+  // The pool is the arriving study's own modality bucket, not the whole clinic.
+  // Cross-bucket rows were never linkable — `calculateMatchScore` flags them
+  // `MODALITY_MISMATCH` and this lane drops every candidate carrying it — so
+  // keeping them only consumed the ceiling whose breach is logged below. For an
+  // unknown modality this is null and the window stays unscoped, exactly as
+  // before: a blank arrival code must not be allowed to pick a bucket.
+  const poolModality = billLinkPoolModalityCondition(worklistItem.modality);
+  const whereClause = and(
     gte(radiologyStudiesTable.studyDate, window.from),
     lte(radiologyStudiesTable.studyDate, window.to),
+    ...(poolModality ? [poolModality] : []),
+    ...(linkedIds.length > 0 ? [notInArray(radiologyStudiesTable.id, linkedIds)] : []),
   );
-  const whereClause =
-    linkedIds.length > 0
-      ? and(dateCond, notInArray(radiologyStudiesTable.id, linkedIds))
-      : dateCond;
 
   const nameStudies = await db
     .select(studySelect)

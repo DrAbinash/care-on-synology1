@@ -66,7 +66,7 @@ import { auditLog } from "../lib/audit";
 import { genderToDicomSex, sanitizeDicomSex } from "@workspace/pathology";
 import { calculateMatchScore, normalizeAccessionKey, nameSimilarity, referringDoctorSimilarity, type DicomInput, type BilledTestInput } from "../lib/pacs/matchingEngine";
 import { qualifiesForXrayAutoGreen, readXrayAutoGreenMode } from "../lib/pacs/xrayAutoGreen";
-import { formatDicomPersonNameForDisplay, reconcileAccessionVsReferringDoctor, parseConsoleCompositeName } from "../lib/pacs/dicomNameNormalize";
+import { formatDicomPersonNameForDisplay, reconcileAccessionVsReferringDoctor, parseConsoleCompositeName, splitConsoleCompositeForMatch } from "../lib/pacs/dicomNameNormalize";
 import { shouldFallbackToAccessionLookup, isWorklistUidRaceViolation } from "../lib/radiologyWorklistDedup";
 import { STUDY_UID_PROVENANCE } from "../lib/pacs/studyUidBinding";
 import { assessIntakeIdentity, applyIntakeConflictWarning, type IntakeGuardReason } from "../lib/pacs/intakeIdentityGuard";
@@ -153,8 +153,15 @@ export async function runMatchingEngineForWorklist(worklistId: number): Promise<
     return;
   }
 
+  // Re-scored from the raw worklist row, so the composite the console sent is
+  // still whole here. Un-split it the same way the linker does — otherwise the
+  // Match Center would show a score computed against `Patient Beta 11mon Sanjay
+  // Kumar, MD` while the link that created the row saw `Patient Beta`, and the
+  // evidence a person reviews would not be the evidence that decided the link.
+  const storedComposite = splitConsoleCompositeForMatch(row.patientName);
+  const storedReferrer = (row.referringDoctor ?? "").trim();
   const dicomInput: DicomInput = {
-    patientName: row.patientName,
+    patientName: storedComposite.patientName || row.patientName,
     dicomPatientId: row.dicomPatientId,
     age: row.age,
     sex: row.sex,
@@ -164,7 +171,10 @@ export async function runMatchingEngineForWorklist(worklistId: number): Promise<
     studyDate: row.studyDate,
     studyTime: null,
     studyInstanceUID: row.studyInstanceUID,
-    referringDoctor: row.referringDoctor,
+    referringDoctor: storedReferrer || storedComposite.referringDoctor || null,
+    referringDoctorSource: storedReferrer
+      ? "tag"
+      : storedComposite.referringDoctor ? "composite" : undefined,
   };
 
   const billInput: BilledTestInput = {
