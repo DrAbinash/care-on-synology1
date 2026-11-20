@@ -2,10 +2,13 @@
  * Contradiction + stale banners for Reporting Canvas R2.
  * Never silently resolves — surfaces validateReport / impression refresh only.
  *
- * Calm layout P2.11: multi-warning banners collapse to a count summary with a
- * Show-all toggle; a single warning renders in full exactly as before. The
- * display is all that compacts — validateReport, the sign gauntlet and the
- * impression auto-reveal keep running regardless of the toggle state.
+ * Calm layout P2.11, revised: every count — one warning included — renders as a
+ * single compact row with the first warning truncated beside the heading; the
+ * full list and the footer appear behind "Show all". The findings body shares
+ * its vertical budget with the editor's own floor, so a banner that spends
+ * 4–6 lines pushes the writing surface out of its window. The display is all
+ * that compacts — validateReport, the sign gauntlet and the impression
+ * auto-reveal keep running regardless of the toggle state.
  */
 import { useState } from "react";
 
@@ -16,43 +19,49 @@ export function ContradictionBanner({
 }) {
   const [expanded, setExpanded] = useState(false);
   if (warnings.length === 0) return null;
-  const showList = expanded || warnings.length === 1;
   return (
     <div
-      className="rounded-md border border-rose-300 bg-rose-50 px-2 py-1.5 text-[10px] text-rose-950"
+      className="rounded-md border border-rose-300 bg-rose-50 px-2 py-1 text-[10px] text-rose-950"
       data-testid="contradiction-banner"
       role="status"
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="font-bold uppercase tracking-wide text-rose-800">
-          Contradiction — {warnings.length} warning{warnings.length === 1 ? "" : "s"}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="shrink-0 font-bold uppercase tracking-wide text-rose-800">
+            Contradiction — {warnings.length} warning{warnings.length === 1 ? "" : "s"}
+          </span>
+          {!expanded && (
+            <span
+              className="min-w-0 flex-1 truncate text-rose-900"
+              data-testid="contradiction-banner-summary"
+              title={warnings[0]}
+            >
+              {warnings[0]}
+            </span>
+          )}
         </div>
-        {warnings.length > 1 ? (
-          <button
-            type="button"
-            className="shrink-0 rounded border border-rose-300 bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold text-rose-900 hover:bg-rose-100"
-            aria-expanded={showList}
-            onClick={() => setExpanded((v) => !v)}
-            data-testid="contradiction-banner-toggle"
-          >
-            {showList ? "Hide list" : "Show all"}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className="shrink-0 rounded border border-rose-300 bg-white/70 px-1.5 py-0.5 text-[9px] font-semibold text-rose-900 hover:bg-rose-100"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          data-testid="contradiction-banner-toggle"
+        >
+          {expanded ? "Hide list" : "Show all"}
+        </button>
       </div>
-      {showList ? (
-        <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
-          {warnings.map((w) => (
-            <li key={w}>{w}</li>
-          ))}
-        </ul>
-      ) : (
-        <div className="mt-0.5 text-rose-900">
-          {warnings.length} findings conflict with the report — review before signing.
-        </div>
-      )}
-      <p className="mt-1 text-[9px] text-rose-800/80">
-        Never auto-resolved — choose Keep / Edit / Refresh intentionally.
-      </p>
+      {expanded ? (
+        <>
+          <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+            {warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+          <p className="mt-1 text-[9px] text-rose-800/80">
+            Never auto-resolved — choose Keep / Edit / Refresh intentionally.
+          </p>
+        </>
+      ) : null}
     </div>
   );
 }
