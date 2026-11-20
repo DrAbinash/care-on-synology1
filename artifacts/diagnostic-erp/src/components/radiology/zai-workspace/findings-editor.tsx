@@ -141,6 +141,7 @@ export function FindingsEditor({
 }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const canvasOverlayRef = useRef<HTMLDivElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
   const [provenanceOpen, setProvenanceOpen] = useState(false);
   const [highlightActive, setHighlightActive] = useState(false);
   const reduceMotion = typeof window !== "undefined"
@@ -301,13 +302,11 @@ export function FindingsEditor({
     <div
       className={cn(
         "relative w-full",
-        // overflow-y-auto is the overlap guard: when the section is too short for
-        // this editor's floor (toolbar rows + the textarea's own minHeight, which
-        // an inline style pins and no flex squeeze can shrink), min-h-0 lets the
-        // root shrink BELOW that floor and the positioned textarea/overlay then
-        // paint straight over the warning cards rendered after this editor. A
-        // scrollable root clips every descendant at its own edge instead — the
-        // squeezed editor scrolls within its window and the cards stay below it.
+        // The root scrolls so the lint captions and the provenance map after the
+        // editor stay reachable when the section is shorter than this editor's
+        // chrome. It is NOT the overlap guard — clipping the writing surface is
+        // (see the box below): a scroll container only clips at its own edge, and
+        // the spilled text always landed inside this root, over the captions.
         fillHeight && "flex min-h-0 flex-1 flex-col overflow-y-auto",
       )}
       data-report-field={field}
@@ -381,10 +380,22 @@ export function FindingsEditor({
           "shadow-[inset_0_1px_0_rgba(255,255,255,0.9)] transition",
           "focus-within:border-emerald-400 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-400/25 focus-within:shadow-md focus-within:shadow-emerald-100/80",
           "dark:border-emerald-900/50 dark:from-card dark:to-emerald-950/20 dark:focus-within:bg-card dark:focus-within:ring-emerald-700/40 dark:focus-within:shadow-none",
-          fillHeight && "min-h-0 flex-1",
+          // The writing surface clips. Measured 2026-11-20 in the scratch harness
+          // at the radiologist's 1553x1600 viewport: the accordion squeezed this
+          // box to 455 px while the textarea inside it kept a 540 px inline floor,
+          // so the last 86 px of Findings text — "Extra-Axial Spaces:", the
+          // Diffusion block — painted straight over the lint captions rendered
+          // after this box, and Impression spilled 214 px (past the bottom of the
+          // screen, with 5 px of pane scroll left to reach it). `flex-1 min-h-0`
+          // lets the box shrink; only a clip guarantees nothing escapes it.
+          fillHeight && "min-h-0 flex-1 overflow-hidden",
         )}
       >
-        <div className="flex-none w-8 select-none border-r border-emerald-200/40 bg-gradient-to-b from-emerald-50/40 to-emerald-50/10 text-right text-[10px] leading-[1.6] font-mono pt-2.5 text-emerald-600/60" aria-hidden>
+        <div
+          ref={gutterRef}
+          className="flex-none w-8 select-none overflow-hidden border-r border-emerald-200/40 bg-gradient-to-b from-emerald-50/40 to-emerald-50/10 text-right text-[10px] leading-[1.6] font-mono pt-2.5 text-emerald-600/60"
+          aria-hidden
+        >
           {lines.map((_, i) => {
             const ln = i + 1;
             const li = issues.find(x => x.line === ln);
@@ -488,6 +499,12 @@ export function FindingsEditor({
                 canvasOverlayRef.current.scrollTop = ref.current.scrollTop;
                 canvasOverlayRef.current.scrollLeft = ref.current.scrollLeft;
               }
+              // The gutter is a sibling of the scroll box, not a child, so it has
+              // to be told. Without this the line numbers stay at 1 while the
+              // text they number has scrolled away.
+              if (gutterRef.current && ref.current) {
+                gutterRef.current.scrollTop = ref.current.scrollTop;
+              }
             }}
             onFocus={() => onClinicalFocus?.(field)}
             onKeyDown={hk}
@@ -500,7 +517,10 @@ export function FindingsEditor({
               enableDictationBreaks && "whitespace-pre-wrap",
               fillHeight && "h-full min-h-[inherit] overflow-y-auto",
             )}
-            style={fillHeight ? { minHeight, height: minHeight } : { minHeight }}
+            // Under fillHeight the accordion owns the height, so the editor takes
+            // the box and scrolls inside it. Pinning `minHeight` here instead made
+            // the floor invulnerable to the squeeze — see the box comment above.
+            style={fillHeight ? { minHeight: 0 } : { minHeight }}
             data-testid={`canonical-${field}-editor`}
           />
           {gt && gTarget === field && (

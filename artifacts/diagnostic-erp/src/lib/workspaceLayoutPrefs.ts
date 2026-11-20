@@ -379,9 +379,9 @@ export function mountReportPct(
  * writing a report measured 728/393 → 693/576 with the button un-lighting
  * itself, and the ratio was gone from the saved prefs by the next reload. That
  * is the mode's designed behaviour, not a bug in the click — and the mode also
- * switches off the wide-desktop Findings+Impression cockpit on purpose
- * (`shouldUseContinuousPrimarySections` excludes viewerFocus because it starves
- * the report column). A ratio button that reverts while he is using it is worse
+ * starves the report column on purpose, which is why the wide-desktop
+ * Findings+Impression cockpit (retired 2026-11-20, see reportingPaneFocus)
+ * refused to open in it. A ratio button that reverts while he is using it is worse
  * than no button, so the three of them are sizes on `split`, which the owner
  * ruled on 2026-11-17. `viewerFocus` stays where it was: 65/32,
  * `VIEWER_FOCUS_VIEWER_SHARE` (0.67 of the band), the laptop auto pane-focus

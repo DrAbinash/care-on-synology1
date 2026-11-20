@@ -66,9 +66,10 @@ interface SectionProps {
    */
   collapsedWarning?: ReactNode;
   /**
-   * When true, this section body stays visible (no collapse). The live
-   * workspace uses this for Findings / Impression so both clinical surfaces
-   * remain on-screen together in the mouse-first cockpit.
+   * When true, this section body stays visible (no collapse). Built for the
+   * wide-desktop Findings+Impression cockpit, which the owner retired on
+   * 2026-11-20 after it was measured starving both editors — no live call
+   * site passes it today.
    */
   continuous?: boolean;
   /**
@@ -106,8 +107,9 @@ export function ReportAccordionSection({
   const showBody = continuous || active;
   const isPrimary = emphasis === "primary";
   const compact = density === "compact";
-  // Continuous primary (Findings / Impression) share remaining height so both
-  // stay visible without accordion collapse (wide desktop only).
+  // Continuous primary was the dual-open cockpit: both clinical editors alive
+  // at once, splitting the pane. Retired 2026-11-20; the rule survives because
+  // one editor at a time is what the measurements said he needs.
   const continuousPrimary = continuous && isPrimary;
   const compactSummary = !showBody && compact ? compactAccordionSummary(summary) : summary;
   return (
