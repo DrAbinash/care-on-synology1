@@ -130,7 +130,7 @@ import {
   ReportAccordionSection,
 } from "@/components/radiology/zai-workspace/report-section-accordion";
 import { ImpressionWarningStrip } from "@/components/radiology/reporting-canvas/ImpressionWarningStrip";
-import { OwnershipReviewCard } from "@/components/radiology/reporting-canvas/OwnershipReviewCard";
+import { OwnershipReviewCard } from "@/components/radiology/workspace/OwnershipReviewCard";
 import { MultiStudyFindingsEditors } from "@/components/radiology/zai-workspace/multi-study-findings-editor";
 import { OwnershipTracePanel } from "@/components/radiology/zai-workspace/ownership-trace-panel";
 import { ChocolateBoxMacros } from "@/components/radiology/zai-workspace/chocolate-box-macros";
