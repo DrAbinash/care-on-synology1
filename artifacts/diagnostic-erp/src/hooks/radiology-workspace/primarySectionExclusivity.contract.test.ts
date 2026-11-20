@@ -1,21 +1,25 @@
 /**
- * continuousPrimaries.contract.test.ts — wiring contracts for the few-clicks
- * pass 2, Findings+Impression cockpit (owner's order: FEW CLICKS, easy quick
- * reports).
+ * primarySectionExclusivity.contract.test.ts — wiring contracts for the
+ * composer's section chrome (owner's order: FEW CLICKS, and one clinical
+ * editor at a time).
  *
  * THE COST UNDER GUARD
  *   Exclusive accordion mode (the correct density default everywhere) prices
  *   the Findings→Impression hop at one click — the single most-traveled
- *   transition in the composer, paid on every report. The accordion shipped a
- *   `continuous` prop designed for exactly this ("wide desktop
- *   Findings+Impression cockpit") and nothing ever passed it.
+ *   transition in the composer. Few-clicks pass 2 answered that by opening
+ *   BOTH primaries at once on any viewport ≥1536x800. Measured 2026-11-20 in
+ *   the scratch harness at the clinic's 1553x1600 reporting pane, the pair
+ *   split a 1278 px column 600/600: the Findings box kept 455 px for a 540 px
+ *   editor and the Impression box 327, so each spilled its own text over the
+ *   warnings rendered underneath it.
  *
- *   This pass wires it: both primary sections stay open on desktops that can
- *   seat two editors, gated by shouldUseContinuousPrimarySections (pure
- *   helper, pinned in reportingPaneFocus.test.ts). The wiring contracts here:
- *   the gate actually reaches BOTH mounts, a non-primary active section still
- *   collapses the pair (exclusive 66vh economics for Technique/Report), and
- *   the height signal actually reaches the gate from a real resize listener.
+ *   OWNER retired it the same day — "when findings is selected, impression
+ *   should collapse … if i want to see impression i can click". The contracts
+ *   here are what replaced it: the open primary is exactly the section that is
+ *   `active`, the caret moves that section on focus, a click on the collapsed
+ *   header moves it back, and the stale/contradiction strip rides on the
+ *   collapsed header instead of hiding with the body. The second describe
+ *   covers the live preview column, which the same economics decide.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -50,8 +54,20 @@ const CLINICAL = readFileSync(
   resolve(__dirname, "useWorkspaceClinicalUi.tsx"),
   "utf8",
 ).replace(/\r\n/g, "\n");
+const PROPS = readFileSync(
+  resolve(__dirname, "useAccordionPropsBuilder.ts"),
+  "utf8",
+).replace(/\r\n/g, "\n");
+const CHROME = readFileSync(
+  resolve(__dirname, "useReportSectionChrome.ts"),
+  "utf8",
+).replace(/\r\n/g, "\n");
+const PANE = readFileSync(
+  resolve(__dirname, "../../lib/reportingPaneFocus.ts"),
+  "utf8",
+).replace(/\r\n/g, "\n");
 
-describe("the cockpit gate reaches both primary sections (few-clicks pass 2)", () => {
+describe("one clinical editor open at a time — the cockpit must not come back", () => {
   // NOTE: markers are concatenated, not written as literals — this file lives
   // inside hooks/radiology-workspace/, which readModularWorkspaceSrc() scans,
   // and position-pinning suites (radiologyWorkspaceAccordion order test) grep
@@ -59,37 +75,77 @@ describe("the cockpit gate reaches both primary sections (few-clicks pass 2)", (
   const findingsMarker = 'accordionProps("find' + 'ings")';
   const impressionMarker = 'accordionProps("imp' + 'ression")';
 
-  it("Findings and Impression both pass continuous, gated identically", () => {
+  it("neither primary passes continuous — `active` alone decides who is open", () => {
     const findingsMount = CANVAS.indexOf(findingsMarker);
     const impressionMount = CANVAS.indexOf(impressionMarker);
     expect(findingsMount).toBeGreaterThan(0);
     expect(impressionMount).toBeGreaterThan(findingsMount);
     for (const mount of [findingsMount, impressionMount]) {
-      const window = CANVAS.slice(mount, mount + 900);
-      expect(window).toContain("continuous={");
-      expect(window).toContain("continuousPrimarySections");
-      expect(window).toContain('activeReportSection === "findings"');
-      expect(window).toContain('activeReportSection === "impression"');
+      expect(CANVAS.slice(mount, mount + 900)).not.toContain("continuous={");
     }
+    // One state, one meaning: the props builder hands every section
+    // `active: activeReportSection === id`, so being open and owning the pane
+    // are the same fact. There is no second, viewport-sized route by which
+    // both editors could be open at once — which is what the measurements said
+    // he cannot seat.
+    expect(PROPS).toContain("active: activeReportSection === id");
   });
 
-  it("a non-primary active section collapses the pair — exclusive economics survive", () => {
-    // The continuous prop is conjunctive: gate AND (null OR findings OR
-    // impression). When Technique or Report owns the pane, primaries return
-    // to headers like every other section.
+  it("the caret moves the open section, in both directions", () => {
+    // Tapping or tabbing into either editor runs focusClinicalEditor, which
+    // sets the active section and focuses the field; the collapsed one is a
+    // header whose click does the same. So Findings→Impression is still one
+    // click (his "if i want to see impression — i can click"), and Impression
+    // collapses the moment Findings takes the caret.
     const findingsMount = CANVAS.indexOf(findingsMarker);
-    const window = CANVAS.slice(findingsMount, findingsMount + 900);
-    expect(window).toContain("continuousPrimarySections\n");
-    expect(window).toMatch(/activeReportSection == null/);
+    const impressionMount = CANVAS.indexOf(impressionMarker);
+    expect(CANVAS.slice(findingsMount, findingsMount + 900)).toContain(
+      'onActivate={() => focusClinicalEditor("find' + 'ings")}',
+    );
+    expect(CANVAS.slice(impressionMount, impressionMount + 900)).toContain(
+      'onActivate={() => focusClinicalEditor("imp' + 'ression")}',
+    );
+    // Both editors report focus upward, so the section follows the caret even
+    // when he reaches it without touching the header.
+    expect((CANVAS.match(/onClinicalFocus=\{/g) ?? []).length).toBe(2);
+    expect(CHROME).toContain("setActiveReportSection(field)");
   });
 
-  it("the layout hook computes the gate and the clinical hook feeds it height", () => {
-    expect(LAYOUT).toContain("const continuousPrimarySections = shouldUseContinuousPrimarySections({");
-    expect(LAYOUT).toContain("viewportHeightPx,");
-    expect(CLINICAL).toContain("viewportHeightPx,");
-    // A real resize listener, not a one-shot read: maximize/restore must
-    // re-evaluate the cockpit.
-    expect(CLINICAL).toContain('window.addEventListener("resize", sync);');
+  it("a collapsed Impression still shows what it is warning about", () => {
+    // sectionStatuses marks Impression "done"/"empty" and never "attention"
+    // for staleness, so the header icon cannot carry this: with the body hidden
+    // behind Findings, a banner that only renders inside the body is a banner
+    // he never sees. The same element is handed to both places — `collapsed-
+    // Warning` for the header and the body's first child for the open case.
+    const impressionMount = CANVAS.indexOf(impressionMarker);
+    const window = CANVAS.slice(impressionMount, impressionMount + 900);
+    expect(window).toContain("collapsedWarning={impressionWarningStrip}");
+    expect(window).toContain("{impressionWarningStrip}");
+    expect(CANVAS).toContain("const impressionWarningStrip = (");
+    // One definition, two slots — the name occurs nowhere else in the file.
+    expect(CANVAS.match(/impressionWarningStrip/g)!.length).toBe(3);
+    // One element, two render slots, so the Accept/Keep-my-edit choice cannot
+    // drift out of sync between them.
+    expect(CANVAS.match(/<ImpressionWarningStrip/g)!.length).toBe(1);
+    // And the accordion actually renders it: status alone was the old cue.
+    expect(readFileSync(
+      resolve(__dirname, "../../components/radiology/zai-workspace/report-section-accordion.tsx"),
+      "utf8",
+    ).replace(/\r\n/g, "\n")).toContain("{!showBody && collapsedWarning ? (");
+  });
+
+  it("the gate is deleted, not just disconnected", () => {
+    // A helper nobody calls reads as a supported mode, and the next pass wires
+    // it back up. These three files hold no trace of it. (Spelled in two
+    // pieces so this file, which sits in a scanned directory, cannot become
+    // the thing it is proving absent.)
+    expect(PANE).not.toContain("export function shouldUseContinuousPrimary");
+    expect(PANE).not.toContain("CONTINUOUS_PRIMARY_MIN");
+    expect(LAYOUT).not.toContain("continuousPrimary" + "Sections");
+    expect(CLINICAL).not.toContain("viewport" + "HeightPx");
+    // …and the height signal it existed to serve is gone with it: no orphan
+    // resize listener re-rendering the workspace on every drag.
+    expect(CLINICAL).not.toContain('window.addEventListener' + '("resize", sync);');
   });
 });
 

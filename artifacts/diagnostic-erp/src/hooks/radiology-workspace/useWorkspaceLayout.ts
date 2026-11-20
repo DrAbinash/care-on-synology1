@@ -34,7 +34,6 @@ import {
   shouldApplyAutomaticPaneFocus,
   shouldHandBackUnpromptedViewerFocus,
   shouldUseCompactAccordion,
-  shouldUseContinuousPrimarySections,
   shouldUseExclusiveReportSections,
   markPaneManualOverride,
   clearPaneManualOverride,
@@ -49,7 +48,6 @@ export type UseWorkspaceLayoutOptions = {
   studyId: number | undefined;
   modality: string | null | undefined;
   viewportWidthPx: number;
-  viewportHeightPx: number;
   enterReportingFocusModeRef: MutableRefObject<() => void>;
   enterClinicalEditorFocusRef: MutableRefObject<() => void>;
   exclusiveReportSectionsRef: MutableRefObject<boolean>;
@@ -57,7 +55,7 @@ export type UseWorkspaceLayoutOptions = {
 
 export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
   const {
-    myUserId, studyId, modality, viewportWidthPx, viewportHeightPx,
+    myUserId, studyId, modality, viewportWidthPx,
     enterReportingFocusModeRef, enterClinicalEditorFocusRef, exclusiveReportSectionsRef,
   } = opts;
 
@@ -94,14 +92,9 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     viewportWidthPx,
     layoutMode,
   });
-  // FEW-CLICKS (pass 2): the wide-desktop Findings+Impression cockpit — see
-  // shouldUseContinuousPrimarySections for the gate rationale. Exclusive mode
-  // stays on for every viewport; this ADDS both primary bodies on big screens.
-  const continuousPrimarySections = shouldUseContinuousPrimarySections({
-    viewportWidthPx,
-    viewportHeightPx,
-    layoutMode,
-  });
+  // The continuous Findings+Impression cockpit this hook used to compute on top
+  // of exclusive mode is retired — see reportingPaneFocus for why.
+
   const compactAccordion = shouldUseCompactAccordion({
     viewportWidthPx,
     layoutMode,
@@ -648,7 +641,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     layoutMode,
     showEmbeddedViewer,
     exclusiveReportSections,
-    continuousPrimarySections,
     compactAccordion,
     setLayoutMode,
     viewerColumnExpanded,

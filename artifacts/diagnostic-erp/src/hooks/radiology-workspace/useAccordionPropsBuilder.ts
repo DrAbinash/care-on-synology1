@@ -188,8 +188,9 @@ export function useAccordionPropsBuilder(opts: UseAccordionPropsBuilderOptions) 
       },
       collapsedWarning: extra?.collapsedWarning,
       density: (compactAccordion ? "compact" : "comfortable") as "compact" | "comfortable",
-      // Primary clinical sections already get emphasis via continuous/active
-      // height rules — mark Findings / Impression for the larger min-heights.
+      // Primary = the two clinical editors. `active` is what gives them their
+      // height now (66vh exclusive floor); the retired continuous cockpit used
+      // to supply it for both at once.
       ...(clinicalEditor ? { emphasis: "primary" as const } : {}),
     };
   };

@@ -247,7 +247,6 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
     enterViewerPaneFocus,
     exclusiveReportSections,
     exclusiveReportSectionsRef,
-    continuousPrimarySections,
     existingDraft,
     exportingPdf,
     exportingWord,
@@ -575,6 +574,29 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
     worklistDetailQ,
     workspaceEntry,
   } = vm;
+
+  // The stale / contradiction cue has to survive the Impression section being
+  // collapsed. It used to live only inside that body, which was always open on
+  // a wide desktop; now that Findings owns the pane while he dictates, a banner
+  // that only renders when the section is open is a banner he never sees. The
+  // strip returns null when there is nothing to say, so the collapsed header
+  // stays one line for every report that is actually in sync.
+  const impressionWarningStrip = (
+    <ImpressionWarningStrip
+      showStale={impressionNeedsRefresh && impressionManuallyEdited}
+      warnings={impressionContradictionWarnings}
+      disabled={contentLocked}
+      onRefresh={() => useWorkspace.getState().refreshImpressionFromLedger()}
+      // Phase 3, item D — the stale banner previews the derived
+      // Conclusion and asks: Accept update, or Keep my edit.
+      // Both doors are the store's own: the read-only
+      // previewImpressionFromLedger, and markImpressionReviewed,
+      // which records the keep against the clinical content so
+      // the banner re-arms only when Findings change again.
+      onPreview={() => useWorkspace.getState().previewImpressionFromLedger()}
+      onKeepEdit={() => useWorkspace.getState().markImpressionReviewed()}
+    />
+  );
 
   return (
     <>
@@ -1133,23 +1155,20 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                     </ReportAccordionSection>
 
                     {/* 6. FINDINGS — region-aware macros on top, editor as the hero,
-                         and exactly ONE assistance drawer open at a time below. */}
+                         and exactly ONE assistance drawer open at a time below.
+
+                         One clinical editor is open at a time, and it is the one
+                         holding the caret (OWNER, 2026-11-20: "when findings is
+                         selected, impression should collapse … if i want to see
+                         impression i can click"). Both primaries used to render
+                         `continuous` together on any viewport ≥1536x800, which on
+                         the clinic's 1553x1600 screen split the pane 600/600 and
+                         starved both editors. Focusing either field moves the open
+                         section — `onClinicalFocus` below — and the collapsed one
+                         is a one-line header that expands on click or Alt+7. */}
                     <ReportAccordionSection
                       {...accordionProps("findings")}
                       emphasis="primary"
-                      continuous={
-                        // FEW-CLICKS (pass 2): the wide-desktop cockpit — Findings
-                        // and Impression stay open together so the most-traveled
-                        // hop in the composer costs zero clicks. Yields when a
-                        // non-primary section is active (its exclusive 66vh
-                        // economics still apply) and on every laptop/viewport
-                        // the cockpit cannot seat (see
-                        // shouldUseContinuousPrimarySections).
-                        continuousPrimarySections
-                          && (activeReportSection == null
-                            || activeReportSection === "findings"
-                            || activeReportSection === "impression")
-                      }
                       onActivate={() => focusClinicalEditor("findings")}
                       onBodyActivate={() => focusClinicalEditor("findings")}
                       headerExtra={
@@ -1948,34 +1967,18 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                     )}
                     </ReportAccordionSection>
 
-                    {/* 7. IMPRESSION — Quick Select + editor + Generate + dictation */}
+                    {/* 7. IMPRESSION — Quick Select + editor + Generate + dictation.
+                         One editor at a time (see Findings): while he dictates this
+                         collapses to a one-line header, and the stale / contradiction
+                         strip rides on that header rather than hiding with the body. */}
                     <ReportAccordionSection
                       {...accordionProps("impression")}
                       emphasis="primary"
-                      continuous={
-                        // Same cockpit, mirrored for Impression (see Findings).
-                        continuousPrimarySections
-                          && (activeReportSection == null
-                            || activeReportSection === "findings"
-                            || activeReportSection === "impression")
-                      }
+                      collapsedWarning={impressionWarningStrip}
                       onActivate={() => focusClinicalEditor("impression")}
                       onBodyActivate={() => focusClinicalEditor("impression")}
                     >
-                      <ImpressionWarningStrip
-                        showStale={impressionNeedsRefresh && impressionManuallyEdited}
-                        warnings={impressionContradictionWarnings}
-                        disabled={contentLocked}
-                        onRefresh={() => useWorkspace.getState().refreshImpressionFromLedger()}
-                        // Phase 3, item D — the stale banner previews the derived
-                        // Conclusion and asks: Accept update, or Keep my edit.
-                        // Both doors are the store's own: the read-only
-                        // previewImpressionFromLedger, and markImpressionReviewed,
-                        // which records the keep against the clinical content so
-                        // the banner re-arms only when Findings change again.
-                        onPreview={() => useWorkspace.getState().previewImpressionFromLedger()}
-                        onKeepEdit={() => useWorkspace.getState().markImpressionReviewed()}
-                      />
+                      {impressionWarningStrip}
                     <div className="flex items-center gap-2">
                       <div className="flex-1 space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
@@ -2069,7 +2072,6 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                             })}
                           </div>
                         )}
-                        // Floor shares the findings editor's window — see the note above.
                         <FindingsEditor field="impression" label="" minHeight="min(40vh, calc(50dvh - 260px))" fillHeight placeholder="Impression. Ctrl+I for AI impression." showGhost
                         enableDictationBreaks
                         onClinicalFocus={(f) => { if (f === "findings" || f === "impression") focusClinicalEditor(f); }}
