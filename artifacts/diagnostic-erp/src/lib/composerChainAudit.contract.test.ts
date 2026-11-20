@@ -200,9 +200,10 @@ describe("composer audit 2 — PRINT: the preview of a signed report is the sign
     // X-9 — the gate is the report's own signed state, not "has a report
     // row": an unsigned finalized row may be merged, matching the print door.
     expect(block).toMatch(/authorizedArtifact:\s*linkedReportSigned === true/);
-    // The flag itself is the signed state, never the row's existence.
-    const column = read("components/radiology/workspace/ReportLivePreviewColumn.tsx");
-    expect(column).toContain('linkedReportSigned={signedReport.state === "signed"}');
+    // The flag itself is the signed state, never the row's existence — and it is set
+    // once, in the surface both preview mounts share.
+    const surface = read("components/radiology/workspace/ReportPreviewSurface.tsx");
+    expect(surface).toContain('linkedReportSigned={signedReport.state === "signed"}');
   });
 });
 

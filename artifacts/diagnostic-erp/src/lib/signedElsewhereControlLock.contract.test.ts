@@ -53,13 +53,13 @@ const CANVAS = "components/radiology/workspace/ReportCanvas.tsx";
 const RAIL = "components/radiology/workspace/ReportingToolsRail.tsx";
 const VIEWER = "components/radiology/workspace/ViewerColumn.tsx";
 /**
- * Where the rendered report lives since 2026-11-01: the owner's three-column decision
- * moved `ReportExportPanel` out of the report accordion and into a column beside the
- * editors. Deliberately NOT in GATED — it gates nothing, and the panel it mounts is the
- * one that has to stay live on a signed report, which is what the test at the bottom of
- * this file pins.
+ * Where the rendered report's wiring lives since 2026-11-20: `ReportPreviewSurface` is
+ * the single place that feeds `ReportExportPanel`, mounted by the column the owner chose
+ * on 2026-11-01 AND by the report accordion section. Deliberately NOT in GATED — it
+ * gates nothing, and the panel it mounts is the one that has to stay live on a signed
+ * report, which is what the test at the bottom of this file pins.
  */
-const PREVIEW = "components/radiology/workspace/ReportLivePreviewColumn.tsx";
+const PREVIEW = "components/radiology/workspace/ReportPreviewSurface.tsx";
 
 /**
  * Not one of the three gated views, and deliberately not added to GATED: doing
@@ -504,7 +504,7 @@ describe("what this deliberately does not change", () => {
     // radiologist loses the ability to print a signed report — so it is pinned.
     const preview = read(PREVIEW);
     const at = preview.indexOf("<ReportExportPanel");
-    expect(at, "ReportExportPanel must still be rendered, in the live preview column").toBeGreaterThan(-1);
+    expect(at, "ReportExportPanel must still be rendered, by the shared preview surface").toBeGreaterThan(-1);
     const block = preview.slice(at, at + 2000);
     expect(block).toContain("disabled={false}");
     expect(block).toContain("onExportPdf={handleExportPdf}");

@@ -24,13 +24,18 @@
  * unmounting the panel, because a panel that leaves the group reprices its siblings,
  * and the radiologist should not lose the width he set for the editors every time the
  * preview closes.
+ *
+ * What feeds the rendered report lives in `ReportPreviewSurface`, not here — the same
+ * surface is mounted inside the "Report / Layout / Export" accordion section since
+ * 2026-11-20, and one wiring file is what keeps those two previews showing the same
+ * paper. This file owns only the column: its width, its strip and when the layout
+ * folds it.
  */
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { ResizablePanel } from "@/components/ui/resizable";
 import type { ImperativePanelHandle } from "react-resizable-panels";
 import { Eye } from "lucide-react";
-import ReportExportPanel from "@/components/radiology/ReportExportPanel";
-import { BROWSER_DICOMWEB_BASE } from "@/lib/browserDicomWeb";
+import { ReportPreviewSurface } from "./ReportPreviewSurface";
 import {
   MIN_PREVIEW_PANE_PCT,
   PREVIEW_OPEN_KEY,
@@ -60,44 +65,6 @@ export function ReportLivePreviewColumn({
    *  column cannot ask the editor panel how wide it ended up by itself. */
   editorColumnRef: RefObject<HTMLDivElement | null>;
 }) {
-  const {
-    canonicalDemography,
-    draftId,
-    exportingPdf,
-    exportingWord,
-    findingsProvenance,
-    findingsText,
-    focusReportField,
-    frozenKeyImages,
-    handleExportPdf,
-    handleExportWord,
-    handlePrintLikeFinal,
-    headingCase,
-    imageRefs,
-    impressionProvenance,
-    impressionStyle,
-    impressionText,
-    linkedReportId,
-    signedReport,
-    printShareCount,
-    livePrintBodyHtml,
-    presentationTemplates,
-    previewHtml,
-    printFormat,
-    printFormatLocked,
-    printingLikeFinal,
-    reportLayout,
-    saveDraft,
-    sectionSpacing,
-    setHeadingCase,
-    setImpressionStyle,
-    setPreviewLayoutOverride,
-    setSectionSpacing,
-    setShowLetterpadHeader,
-    showLetterpadHeader,
-    stepPrintFormat,
-  } = vm;
-
   const [widthPct, setWidthPct] = useState(() => readPreviewPrefs().widthPct);
   const [collapsed, setCollapsed] = useState(() => !readPreviewPrefs().open);
   const panelRef = useRef<ImperativePanelHandle>(null);
@@ -236,62 +203,7 @@ export function ReportLivePreviewColumn({
         </button>
       ) : (
         <div className="h-full min-h-0 flex flex-col" data-testid="live-preview-column">
-          <ReportExportPanel
-            onCollapseColumn={() => panelRef.current?.collapse()}
-            draftId={draftId ?? null}
-            linkedReportId={linkedReportId}
-            linkedReportSigned={signedReport.state === "signed"}
-            printShareCount={printShareCount}
-            previewHtml={previewHtml}
-            reportLayout={reportLayout}
-            clinicActiveLayout={presentationTemplates?.active?.standard}
-            onLayoutChange={setPreviewLayoutOverride}
-            headingCase={headingCase}
-            onHeadingCaseChange={setHeadingCase}
-            sectionSpacing={sectionSpacing}
-            onSectionSpacingChange={setSectionSpacing}
-            impressionStyle={impressionStyle}
-            onImpressionStyleChange={setImpressionStyle}
-            onExportWord={handleExportWord}
-            onExportPdf={handleExportPdf}
-            onPrintLikeFinal={handlePrintLikeFinal}
-            onEditSection={focusReportField}
-            exportingWord={exportingWord}
-            exportingPdf={exportingPdf}
-            printingLikeFinal={printingLikeFinal}
-            disabled={false}
-            imageRefs={imageRefs}
-            frozenKeyImages={frozenKeyImages}
-            dicomWebBase={BROWSER_DICOMWEB_BASE}
-            showLetterpadHeader={showLetterpadHeader}
-            onShowLetterpadHeaderChange={setShowLetterpadHeader}
-            printFormat={printFormat}
-            printFormatLocked={printFormatLocked}
-            onPrintFormatStep={stepPrintFormat}
-            livePrintBodyHtml={livePrintBodyHtml}
-            findingsText={findingsText}
-            impressionText={impressionText}
-            findingsProvenance={findingsProvenance}
-            impressionProvenance={impressionProvenance}
-            demography={{
-              patientName: canonicalDemography.patientName,
-              age: canonicalDemography.age,
-              sex: canonicalDemography.sex,
-              referringDoctor: canonicalDemography.referringDoctor,
-              studyDate: canonicalDemography.studyDate,
-              // The letterpad patch rebuilds the whole demography table — without the
-              // identifiers it drops the UHID/ACCESSION row the server HTML (and the
-              // durable PDF) prints, and the on-screen preview stops matching Print.
-              uhid: canonicalDemography.uhid,
-              patientId: canonicalDemography.patientId,
-              accessionNumber: canonicalDemography.accessionNumber,
-              // P1-1/P2-5 — the corrections reach the patched STUDY | DOB row and
-              // the fallback header, matching the server render.
-              studyDescription: canonicalDemography.studyDescription,
-              dateOfBirth: canonicalDemography.dateOfBirth,
-            }}
-            onEnsureDraftSaved={() => saveDraft({ silent: true })}
-          />
+          <ReportPreviewSurface vm={vm} onCollapseColumn={() => panelRef.current?.collapse()} />
         </div>
       )}
     </ResizablePanel>

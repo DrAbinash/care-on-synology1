@@ -66,6 +66,14 @@ const PANE = readFileSync(
   resolve(__dirname, "../../lib/reportingPaneFocus.ts"),
   "utf8",
 ).replace(/\r\n/g, "\n");
+const COLUMN = readFileSync(
+  resolve(__dirname, "../../components/radiology/workspace/ReportLivePreviewColumn.tsx"),
+  "utf8",
+).replace(/\r\n/g, "\n");
+const SURFACE = readFileSync(
+  resolve(__dirname, "../../components/radiology/workspace/ReportPreviewSurface.tsx"),
+  "utf8",
+).replace(/\r\n/g, "\n");
 
 describe("one clinical editor open at a time — the cockpit must not come back", () => {
   // NOTE: markers are concatenated, not written as literals — this file lives
@@ -172,7 +180,7 @@ describe("the live preview is a column beside the editors, not a pane under them
   // suite's first match.
   const reportMount = CANVAS.indexOf('accordionProps("re' + 'port")');
 
-  it("section 9 stays exclusive — and no longer carries the rendered report at all", () => {
+  it("section 9 stays exclusive, and carries the preview as a copy — never as a third editor", () => {
     // The first attempt at the live-preview defect mounted this section as a third
     // continuous body so the rendered report could sit beside Findings and
     // Impression. In a real browser at 1536x800 (the smallest viewport the cockpit
@@ -185,10 +193,36 @@ describe("the live preview is a column beside the editors, not a pane under them
     // OWNER DECISION 2026-11-01 made the column decision the comment asked him for: the
     // panel mounts as a column beside the editors, so the section keeps its density and
     // the preview stops depending on which accordion body is open.
+    //
+    // OWNER DECISION 2026-11-20 added the copy back, and this is the line that keeps it
+    // from being the 2026-11-01 mistake in new clothes: the section is still exclusive,
+    // so the preview is bounded by `min-h-[66vh] flex-1 basis-0` and scrolls inside its
+    // own body instead of adding 1,112 px to a column that did not scroll. Measured at
+    // 1366x768 with the copy open: 2 pages and 8 pages both yield a 394 px panel inside
+    // a 458 px body, and the pane's own maximum scroll is 103 px either way — identical
+    // to the section holding only the film strip.
     expect(reportMount).toBeGreaterThan(0);
     expect(CANVAS.slice(reportMount, reportMount + 200)).not.toContain("continuous={");
-    expect(CANVAS).not.toContain("<ReportExportPanel");
+    // One `<ReportExportPanel` in the whole composer, in the shared surface — so the
+    // column and the section cannot be fed different props and disagree about paper.
+    expect(CANVAS).not.toContain("<ReportExport" + "Panel");
+    expect(SURFACE).toContain("<ReportExport" + "Panel");
+    expect(COLUMN).not.toContain("<ReportExport" + "Panel");
+    // The copy is mounted only while he has section 9 open: an accordion body keeps its
+    // children mounted when it is `hidden`, so an unconditional copy would keep a second
+    // preview observer — and a second iframe of the same report — alive all session.
+    const copyAt = CANVAS.indexOf("<ReportPre" + "viewSurface");
+    expect(copyAt, "the report section must mount the same preview surface the column does").toBeGreaterThan(reportMount);
+    expect(CANVAS.slice(reportMount, copyAt)).toContain('activeReportSection === "re' + 'port"');
+    expect(CANVAS.slice(copyAt, copyAt + 120)).toContain("vm={vm} />");
+    // …and the column still mounts it, which is the decision of 2026-11-01 standing.
+    expect(COLUMN).toContain("<ReportPre" + "viewSurface vm={vm} onCollapseColumn=");
+    // …exactly once in the canvas — a second mount would be a third preview nobody asked for.
+    expect(CANVAS.slice(copyAt + 1).indexOf("<ReportPre" + "viewSurface")).toBe(-1);
     expect(SHELL).toContain("<ReportLivePreviewColumn");
+    // A dead control is still a bug: the embedded copy passes no column to fold, and the
+    // panel renders its "Live preview" toggle only when it has one.
+    expect(EXPORT).toContain("{onCollapseColumn ? (");
     // The separator is what makes the column resizable — the owner's "resizable and
     // collapsible". Spelled in two pieces: a literal testid here enters the workspace's
     // testid inventory, which is an inventory of shipped DOM, not of strings in tests.
