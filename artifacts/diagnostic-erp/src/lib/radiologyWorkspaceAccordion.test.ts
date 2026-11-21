@@ -107,15 +107,11 @@ describe("main reporting pane — mouse-first clinical cockpit", () => {
     expect(accordion).not.toMatch(/\{showBody && children\}/);
   });
 
-  it("the active section owns the remaining height and scrolls internally", () => {
-    // Exclusive active / continuous primary need a real min-height — flex-1 alone
-    // collapses to a 1–2 line editor when the canvas was content-sized.
-    expect(accordion).toContain("min-h-[66vh] flex-1 basis-0");
-    // (few-clicks pass 2: the continuous-primary floor became adaptive —
-    // min(42vh, half the dynamic viewport minus chrome) — so two stacked
-    // continuous primaries can never force the bounded pane to clip. The
-    // designed 42vh still applies on tall screens.)
-    expect(accordion).toContain("min-h-[min(42vh,calc(50dvh-200px))] flex-1 basis-0");
+  it("bounds the active clinical/report section by the canvas and scrolls internally", () => {
+    expect(accordion).toContain('(isPrimary || id === "report") && "h-[min(66dvh,100cqh)]"');
+    expect(accordion).toContain("shrink-0 border-emerald-400/80");
+    expect(accordion).not.toContain("min-h-[66vh] flex-1 basis-0");
+    expect(workspace).toContain('style={{ containerType: "size" }}');
     expect(accordion).toContain("overflow-y-auto");
     expect(workspace).toContain('className="flex flex-1 min-w-0 flex-col min-h-0"');
     // The pane is viewport-bound (flex-1 under an h-full min-h-0 column) and SCROLLS on
@@ -129,15 +125,12 @@ describe("main reporting pane — mouse-first clinical cockpit", () => {
     expect(workspace).toContain("overflow-y-auto overflow-x-hidden p-3");
   });
 
-  it("opens Findings/Impression with clinical ~2/3 reporting focus", () => {
+  it("opens Findings/Impression with adaptive editor height", () => {
     expect(workspace).toContain("enterClinicalEditorFocus");
     expect(workspace).toContain('sectionId === "findings" || sectionId === "impression"');
-    // The two clinical editors are sized to the window they are shown through, not to
-    // half the viewport: measured at 1536x800 the section body is 147px and a 50vh
-    // editor is 400px, so the text he was typing sat below its own window behind a
-    // second scrollbar. The designed 50vh / 40vh still applies on a tall monitor.
     expect(workspace).toContain('minHeight="min(50vh, calc(50dvh - 260px))"');
-    expect(workspace).toContain('minHeight="min(40vh, calc(50dvh - 260px))"');
+    expect(workspace).toContain('className="flex min-h-[16rem] flex-1 flex-col"');
+    expect(workspace).toContain('field="recommendation" label="Recommendation" minHeight="160px"');
     expect(workspace).toContain("fillHeight");
   });
 
@@ -153,7 +146,7 @@ describe("main reporting pane — mouse-first clinical cockpit", () => {
   });
 });
 
-describe("clicking the workspace collapses chrome, keeps OHIF", () => {
+describe("clicking the workspace preserves the chosen panel layout", () => {
   it("enters reporting vs viewer focus from the matching pane (pointer capture)", () => {
     // Reporting canvas → reporting focus; OHIF column → viewer focus.
     // onPointerDownCapture + shouldIgnorePaneFocusTarget avoid menu/dropdown thrash.
@@ -166,13 +159,15 @@ describe("clicking the workspace collapses chrome, keeps OHIF", () => {
     expect(workspace).toContain('data-testid="embedded-viewer-column"');
   });
 
-  it("collapses queue/template chrome and app sidebar without hiding OHIF or the tools rail", () => {
-    // Phase 2: collapse/focus logic lives in useWorkspaceLayout; page still owns chrome JSX.
+  it("signals workspace focus without collapsing panels or changing modes", () => {
     const layoutHook = read("hooks/radiology-workspace/useWorkspaceLayout.ts");
-    expect(layoutHook).toContain("leftPanelRef.current?.collapse()");
-    expect(layoutHook).toContain("templatePanelRef.current?.collapse()");
-    expect(layoutHook).toContain("setViewerFocus(true)");
-    expect(layoutHook).toContain('new CustomEvent("care:workspace-focus", { detail: true })');
+    const focus = layoutHook.slice(
+      layoutHook.indexOf("const enterReportingFocusMode ="),
+      layoutHook.indexOf("const handleOuterPanelLayout ="),
+    );
+    expect(focus).not.toMatch(/\.collapse\(|\.expand\(|\.resize\(|setLayoutMode\(|setLayoutPrefs\(/);
+    expect(focus).toContain("setViewerFocus(true)");
+    expect(focus).toContain('new CustomEvent("care:workspace-focus", { detail: true })');
     expect(workspace).toContain("useWorkspaceLayout");
     expect(workspace).toContain("collapsible");
     expect(workspace).toContain('data-testid="right-panel-expand"');
@@ -197,30 +192,21 @@ describe("clicking the workspace collapses chrome, keeps OHIF", () => {
     expect(collapses[0].trim()).toBe("if (state.rightCollapsed) rightPanelRef.current?.collapse();");
   });
 
-  it("§4 gives the editor back the width the open rail costs", () => {
-    // Keeping the rail reachable is only half of it: measured after the first
-    // cut, the Findings box was 530 px with the rail open against 822 px with the
-    // rail collapsed, because the rail's share came out of the report column.
-    // The rail's width is therefore taken out of the viewer — the panel reporting
-    // focus exists to make room past — on both split paths.
+  it("stacks Tools before its maximum share can squeeze the editor, without borrowing viewer width", () => {
     const layoutHook = read("hooks/radiology-workspace/useWorkspaceLayout.ts");
-    const at = layoutHook.indexOf("const giveReportTheRailWidth = useCallback(");
-    expect(at, "the wide-desktop path needs its own rail compensation").toBeGreaterThan(-1);
-    const block = layoutHook.slice(at, layoutHook.indexOf("}, [rightCollapsed, showEmbeddedViewer]);", at));
-    expect(block).toContain("rightPanelRef.current?.getSize()");
-    expect(block).toContain("viewerPanelRef.current?.resize(viewerSize - taken)");
-    expect(block).toContain("reportPanelRef.current?.resize(reportSize + taken)");
-    expect(block).toContain("Math.max(0, viewerSize - VIEWER_MIN_PCT)");
-    expect(block).toContain("if (taken <= 0) return;");
-    expect(block).toContain("paneFocusApplyingRef.current = true;");
-    // …and the constrained path, which already trades viewer for report, trades
-    // the rail's share too rather than paying for it out of the editor.
-    const split = layoutHook.slice(
-      layoutHook.indexOf("const applyPaneFocusSplit = useCallback("),
-      at,
-    );
-    expect(split).toContain("railShare");
-    expect(split).toContain("pct.report + railShare");
+    const shell = read("components/radiology/workspace/WorkspaceShell.tsx");
+    const rail = read("components/radiology/workspace/ReportingToolsRail.tsx");
+    expect(layoutHook).not.toContain("giveReportTheRailWidth");
+    expect(layoutHook).not.toContain("applyPaneFocusSplit");
+    expect(read("lib/reportPreviewPrefs.ts")).toContain("REPORTING_TOOLS_MAX_PCT = 48");
+    expect(rail).toContain("maxSize={REPORTING_TOOLS_MAX_PCT}");
+    expect(shell).toContain("new ResizeObserver(measure)");
+    expect(shell).toContain("observer.observe(group)");
+    expect(shell).toContain("observer.disconnect()");
+    expect(shell).toContain("shouldStackReportingTools(group.clientWidth)");
+    expect(shell).toContain('direction={stackTools ? "vertical" : "horizontal"}');
+    expect(shell).toMatch(/<ReportingToolsRail\b[^>]*stacked=\{stackTools\}/);
+    expect(rail).toContain('writingMode: stacked ? "horizontal-tb" : "vertical-rl"');
   });
 
   it("§4 remembers the rail he opened or closed across studies and reloads", () => {

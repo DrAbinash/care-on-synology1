@@ -120,10 +120,7 @@ export function ReportAccordionSection({
       data-emphasis={emphasis}
       data-density={density}
       className={cn(
-        // Solid backgrounds + overflow clip prevent stacked-row ghosting.
-        // Active / continuous-primary sections MUST get a real flex height —
-        // without min-h-[…] + basis-0, flex-1 collapses to a 1–2 line editor
-        // when the canvas was scrollable (content-sized) instead of viewport-bound.
+        // Container-relative height keeps clinical sections inside the available pane.
         "flex flex-col overflow-hidden rounded-lg border bg-card transition-colors isolate",
         continuousPrimary
           // FEW-CLICKS (pass 2): the 42vh floor yields to the viewport below
@@ -136,7 +133,10 @@ export function ReportAccordionSection({
           : continuous
             ? "shrink-0 border-border/50"
             : active
-              ? "min-h-[66vh] flex-1 basis-0 border-emerald-400/80 bg-card shadow-sm shadow-emerald-200/50"
+              ? cn(
+                  "shrink-0 border-emerald-400/80 bg-card shadow-sm shadow-emerald-200/50",
+                  (isPrimary || id === "report") && "h-[min(66dvh,100cqh)]",
+                )
               : isPrimary
                 ? "shrink-0 border-emerald-200/80 hover:border-emerald-400/70"
                 : "shrink-0 border-border/70 hover:border-emerald-200",

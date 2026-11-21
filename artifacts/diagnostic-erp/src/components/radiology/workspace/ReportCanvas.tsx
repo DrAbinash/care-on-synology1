@@ -688,6 +688,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                         ? "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden p-2"
                         : "flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overflow-x-hidden p-3"
                     }
+                    style={{ containerType: "size" }}
                     data-testid="reporting-canvas-r2"
                     data-report-accordion={exclusiveReportSections ? "exclusive" : "cockpit"}
                     data-pane-focus="reporting"
@@ -714,7 +715,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                       data-testid="full-normal-starting-canvas"
                       data-expanded={startingCanvasExpanded ? "true" : "false"}
                     >
-                      <div className="flex items-center gap-1.5 px-2 py-1">
+                      <div className="flex flex-wrap items-center gap-1.5 px-2 py-1">
                         <button
                           type="button"
                           data-testid="starting-canvas-toggle"
@@ -1979,9 +1980,9 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                       onBodyActivate={() => focusClinicalEditor("impression")}
                     >
                       {impressionWarningStrip}
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-h-fit flex-1 items-stretch gap-2">
+                      <div className="flex min-h-fit min-w-0 flex-1 flex-col gap-1.5">
+                        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                           <span className="text-[10px] font-semibold uppercase text-muted-foreground">Impression</span>
                           {!contentLocked && (
                             <div className="flex items-center gap-2">
@@ -2072,10 +2073,12 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                             })}
                           </div>
                         )}
-                        <FindingsEditor field="impression" label="" minHeight="min(40vh, calc(50dvh - 260px))" fillHeight placeholder="Impression. Ctrl+I for AI impression." showGhost
-                        enableDictationBreaks
-                        onClinicalFocus={(f) => { if (f === "findings" || f === "impression") focusClinicalEditor(f); }}
-                      />
+                        <div className="flex min-h-[16rem] flex-1 flex-col">
+                          <FindingsEditor field="impression" label="" fillHeight placeholder="Impression. Ctrl+I for AI impression." showGhost
+                            enableDictationBreaks
+                            onClinicalFocus={(f) => { if (f === "findings" || f === "impression") focusClinicalEditor(f); }}
+                          />
+                        </div>
                       </div>
                       {!contentLocked && (
                         <FieldCareMic voice={voiceSession} target="impression" />
@@ -2159,7 +2162,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                             )}
                           </div>
                         )}
-                        <FindingsEditor field="recommendation" label="Recommendation" minHeight="60px" placeholder="Follow-up, referral..." showGhost />
+                        <FindingsEditor field="recommendation" label="Recommendation" minHeight="160px" placeholder="Follow-up, referral..." showGhost />
                       </div>
                       {!contentLocked && (
                         <FieldCareMic voice={voiceSession} target="recommendation" />

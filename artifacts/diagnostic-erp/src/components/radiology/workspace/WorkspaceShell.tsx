@@ -3,9 +3,9 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // @ts-nocheck — Phase 4 vm bag; types live in clinical UI hook.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
-import { PREVIEW_STRIP_PCT, readPreviewPrefs } from "@/lib/reportPreviewPrefs";
+import { PREVIEW_STRIP_PCT, REPORTING_TOOLS_MAX_PCT, shouldStackReportingTools, readPreviewPrefs } from "@/lib/reportPreviewPrefs";
 import { mountReportPct } from "@/lib/workspaceLayoutPrefs";
 import type { RadiologyWorkspaceVm } from "./types";
 import { WorkspaceTopBar } from "./WorkspaceTopBar";
@@ -430,6 +430,45 @@ export function WorkspaceShell({ vm }: { vm: RadiologyWorkspaceVm }) {
    *  persisted would silently change on every reload. Writing it back is the preview
    *  column's job. */
   const [previewPrefs] = useState(() => readPreviewPrefs());
+  const editorGroupRef = useRef<HTMLDivElement>(null);
+  const [stackTools, setStackTools] = useState(true);
+  const toolsSizesRef = useRef({
+    horizontal: Math.min(REPORTING_TOOLS_MAX_PCT, Math.max(22, layoutPrefs.byMode[layoutMode].right)),
+    stacked: 36,
+  });
+  const appliedStackToolsRef = useRef(stackTools);
+  const toolsRestorePendingRef = useRef(false);
+  const rememberToolsSize = (size: number) => {
+    // Constraint clamping during a direction change is not a new splitter choice.
+    if (appliedStackToolsRef.current !== stackTools || toolsRestorePendingRef.current || size <= 3) return;
+    toolsSizesRef.current[stackTools ? "stacked" : "horizontal"] = size;
+  };
+
+  useEffect(() => {
+    if (appliedStackToolsRef.current !== stackTools) {
+      toolsRestorePendingRef.current = true;
+      appliedStackToolsRef.current = stackTools;
+    }
+    // Child layout effects have now applied direction and minSize. Never expand a
+    // collapsed rail to restore it; keep the restoration pending until it opens.
+    const panel = rightPanelRef.current;
+    if (!toolsRestorePendingRef.current || !panel || panel.isCollapsed()) return;
+    panel.resize(toolsSizesRef.current[stackTools ? "stacked" : "horizontal"]);
+    toolsRestorePendingRef.current = false;
+  }, [stackTools, rightCollapsed, rightPanelRef]);
+
+  useEffect(() => {
+    const group = editorGroupRef.current;
+    if (!group) return;
+    const measure = () => {
+      if (group.clientWidth <= 0) return;
+      setStackTools(shouldStackReportingTools(group.clientWidth));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     // #1168 bright composer — a more luminous ambient wash: emerald into sky
@@ -476,13 +515,15 @@ export function WorkspaceShell({ vm }: { vm: RadiologyWorkspaceVm }) {
                 defaultSize={previewPrefs.open ? 100 - previewPrefs.widthPct : 100 - PREVIEW_STRIP_PCT}
                 minSize={40}
               >
-                <ResizablePanelGroup direction="horizontal">
-                  <ReportCanvas vm={vm} editorColumnRef={editorColumnRef} />
-                  <ReportingToolsRail vm={vm} />
-                </ResizablePanelGroup>
+                <div ref={editorGroupRef} className="h-full min-h-0" data-testid="report-editor-tools" data-stacked={stackTools}>
+                  <ResizablePanelGroup direction={stackTools ? "vertical" : "horizontal"}>
+                    <ReportCanvas vm={vm} editorColumnRef={editorColumnRef} />
+                    <ReportingToolsRail vm={vm} stacked={stackTools} onResize={rememberToolsSize} />
+                  </ResizablePanelGroup>
+                </div>
               </ResizablePanel>
               <ResizableHandle withHandle data-testid="live-preview-resize" />
-              <ReportLivePreviewColumn vm={vm} editorColumnRef={editorColumnRef} />
+              <ReportLivePreviewColumn vm={vm} editorColumnRef={editorColumnRef} editorGroupRef={editorGroupRef} toolsSizesRef={toolsSizesRef} />
             </ResizablePanelGroup>
           </ResizablePanel>
         </ResizablePanelGroup>

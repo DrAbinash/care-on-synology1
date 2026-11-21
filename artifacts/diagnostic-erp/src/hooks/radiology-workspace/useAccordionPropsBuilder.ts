@@ -177,9 +177,6 @@ export function useAccordionPropsBuilder(opts: UseAccordionPropsBuilderOptions) 
       active: activeReportSection === id,
       onActivate: (sectionId: ReportSectionId) => {
         activateReportSection(sectionId);
-        // Findings / Impression: grow the report column (~2/3) so the editor
-        // is not a 1–2 line slit beside OHIF. Other sections still collapse
-        // chrome on laptop exclusive mode.
         if (sectionId === "findings" || sectionId === "impression") {
           enterClinicalEditorFocus();
         } else if (exclusiveReportSections) {

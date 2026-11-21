@@ -119,6 +119,17 @@ describe("one clinical editor open at a time — the cockpit must not come back"
     expect(CHROME).toContain("setActiveReportSection(field)");
   });
 
+  it("keeps a usable Impression writing area within the scrollable section", () => {
+    const start = CANVAS.indexOf(impressionMarker);
+    const end = CANVAS.indexOf("</ReportAccordionSection>", start);
+    const impression = CANVAS.slice(start, end);
+    expect(impression).toContain('className="flex min-h-fit flex-1 items-stretch gap-2"');
+    expect(impression).toContain('className="flex min-h-fit min-w-0 flex-1 flex-col gap-1.5"');
+    expect(impression).toContain('className="flex min-h-[16rem] flex-1 flex-col"');
+    expect(impression).toMatch(new RegExp("<Findings" + "Editor\\b[^>]*\\bfillHeight\\b"));
+    expect(impression).not.toContain('className="flex-1 space-y-1.5"');
+  });
+
   it("a collapsed Impression still shows what it is warning about", () => {
     // sectionStatuses marks Impression "done"/"empty" and never "attention"
     // for staleness, so the header icon cannot carry this: with the body hidden
@@ -174,7 +185,7 @@ describe("one clinical editor open at a time — the cockpit must not come back"
  * the third continuous body leaves the Impression editor ~30 px tall on the
  * smallest cockpit viewport.
  */
-describe("the live preview is a column beside the editors, not a pane under them", () => {
+describe("the live preview retains a side column and an exclusive lower fallback", () => {
   // Concatenated marker for the reason given above: this directory is scanned by
   // readModularWorkspaceSrc(), and a literal here would become a position-pinning
   // suite's first match.
@@ -194,13 +205,7 @@ describe("the live preview is a column beside the editors, not a pane under them
     // panel mounts as a column beside the editors, so the section keeps its density and
     // the preview stops depending on which accordion body is open.
     //
-    // OWNER DECISION 2026-11-20 added the copy back, and this is the line that keeps it
-    // from being the 2026-11-01 mistake in new clothes: the section is still exclusive,
-    // so the preview is bounded by `min-h-[66vh] flex-1 basis-0` and scrolls inside its
-    // own body instead of adding 1,112 px to a column that did not scroll. Measured at
-    // 1366x768 with the copy open: 2 pages and 8 pages both yield a 394 px panel inside
-    // a 458 px body, and the pane's own maximum scroll is 103 px either way — identical
-    // to the section holding only the film strip.
+    // The lower copy stays exclusive and bounded by the canvas's available height.
     expect(reportMount).toBeGreaterThan(0);
     expect(CANVAS.slice(reportMount, reportMount + 200)).not.toContain("continuous={");
     // One `<ReportExportPanel` in the whole composer, in the shared surface — so the
@@ -238,12 +243,12 @@ describe("the live preview is a column beside the editors, not a pane under them
     const previewAt = SHELL.indexOf("<ReportLivePreviewColumn");
     expect(canvasAt).toBeGreaterThan(0);
     expect(previewAt).toBeGreaterThan(innerClose);
-    expect(SHELL.slice(canvasAt, innerClose)).toContain("<ReportingToolsRail vm={vm} />");
+    expect(SHELL.slice(canvasAt, innerClose)).toMatch(/<ReportingToolsRail\b[^>]*\bvm=\{vm\}[^>]*\bstacked=\{stackTools\}/);
     expect(SHELL.slice(canvasAt, innerClose)).not.toContain("ReportLivePreviewColumn");
     // The editor column is what the preview measures itself against, so the shell hands
     // the same element to both of them.
     expect(SHELL).toContain("const editorColumnRef = useRef<HTMLDivElement>(null);");
-    expect(SHELL).toContain("<ReportLivePreviewColumn vm={vm} editorColumnRef={editorColumnRef} />");
+    expect(SHELL).toMatch(/<ReportLivePreviewColumn\b[^>]*editorColumnRef=\{editorColumnRef\}[^>]*editorGroupRef=\{editorGroupRef\}[^>]*toolsSizesRef=\{toolsSizesRef\}/);
     expect(CANVAS).toContain("<div ref={editorColumnRef}");
     // One read at mount feeds both panels' defaults, so the pair sums to 100 instead of
     // being re-normalised at mount and quietly repricing the width he persisted.
@@ -282,28 +287,19 @@ describe("the live preview is a column beside the editors, not a pane under them
     expect(editorHasRoomForPreview(-40)).toBe(true);
   });
 
-  it("an automatic fold is not a preference, and his own click outranks the rule", () => {
-    // The column, not the pane: the toggle that used to live inside `ReportExportPanel`
-    // governed a height, and the accordion above it governed whether the preview existed.
-    const COLUMN = readFileSync(
-      resolve(__dirname, "../../components/radiology/workspace/ReportLivePreviewColumn.tsx"),
-      "utf8",
-    ).replace(/\r\n/g, "\n");
-    // Folding because the editor lost room must not write `open=0`: he did not close
-    // anything, and the next study would open with a preview he cannot find.
+  it("an automatic fold is not a preference and manual expand respects the editor floor", () => {
     expect(COLUMN).toContain("if (autoFoldRef.current) return;");
-    // Reopening it himself is explicit. The rule stands down while the editor is short,
-    // or the strip he just clicked would fold itself again on the next frame.
-    expect(COLUMN).toContain("armedRef.current = false;");
-    expect(COLUMN).toContain("if (!armedRef.current || settle !== undefined) return;");
-    // And a squeeze only counts once the layout has stopped moving: opening Quick
-    // Select takes the width and the pane-focus compensation hands it back a frame
-    // later — measured at 1536x800 as 558px mid-move against 598px settled, which folded
-    // a preview that had every right to stay open.
+    expect(COLUMN).not.toContain("armed" + "Ref");
     expect(COLUMN).toContain("}, SETTLE_MS);");
     expect(COLUMN).toContain("if (!editorHasRoomForPreview(editor.clientWidth)) {");
-    // …and room returning re-arms it for the next squeeze.
-    expect(COLUMN).toContain("armedRef.current = true;");
+    // A narrow editor opens the lower copy instead of disabling the squeeze guard.
+    const expandAt = COLUMN.indexOf("const expand =");
+    const expand = COLUMN.slice(expandAt, COLUMN.indexOf("const persistWidth", expandAt));
+    expect(expand).toContain("if (!hasRoomToExpand()) {");
+    expect(expand).toContain('vm.setActiveReportSection("re' + 'port")');
+    expect(expand).toContain('scrollIntoView({ block: "start" })');
+    expect(expand).toContain("panelRef.current?.expand()");
+    expect(expand).toContain("panelRef.current?.resize(widthPct)");
     // Only a position he moved is persisted. The drag releases on the separator, not
     // inside this panel — measured: a drag that widened the column 283px -> 370px left
     // `care.reportPreview.width` null with the handler on the panel's own content.
