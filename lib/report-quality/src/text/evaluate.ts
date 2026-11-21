@@ -31,6 +31,7 @@ import {
   SUSPICIOUS_TERMS,
 } from "./clinicalTerms";
 import { findingsImpressionContradictions, lateralityContradictions, withinSectionContradictions } from "./findingsImpression";
+import { houseFormatIssues } from "./houseFormat";
 import { reportPlaceholderWarning } from "./placeholders";
 import { unmetRecommendationDependency } from "./recommendation";
 
@@ -56,7 +57,7 @@ function sentences(text: string): string[] {
 /**
  * Evaluate the free-text tier. Findings are emitted in the EXACT order the
  * legacy computeQualityScore produced its `issues` array:
- *   completeness (Q001-Q005) → validateReport warnings (Q101-Q123) →
+ *   completeness (Q001-Q005) → validateReport warnings (Q101-Q128) →
  *   checklist (Q006) → missing measurements (Q007).
  */
 export function evaluateTextTier(input: TextReportInput): TextTierResult {
@@ -77,7 +78,7 @@ export function evaluateTextTier(input: TextReportInput): TextTierResult {
   const recommendationGap = unmetRecommendationDependency(input.impression, input.recommendation);
   if (recommendationGap) emit("Q005", recommendationGap, 5);
 
-  // ── validateReport warnings (Q101-Q115), each -5, in validateReport order ──
+  // ── validateReport warnings (Q101-Q115, then Q125-Q128), each -5, in validateReport order ──
   emitWarnings(input, emit);
 
   // ── checklist + measurements (Q006/Q007) ──
@@ -358,4 +359,12 @@ function emitWarnings(report: TextReportInput, emit: (id: RuleId, msg: string, d
       seenWords.add(w1);
     }
   }
+
+  // Q125-Q128 — the printed page rather than the clinical content: markup that
+  // reaches the paper as characters, a section heading pasted into the wrong
+  // section, a heading CARE does not print, and identity detail typed into the
+  // body. Called rather than copied — `reportValidator.ts` reads the same
+  // sentences from ./houseFormat.ts, so the badge and the persisted findings
+  // cannot disagree about what CARE's format is.
+  for (const issue of houseFormatIssues(report)) emit(issue.ruleId, issue.message, W);
 }

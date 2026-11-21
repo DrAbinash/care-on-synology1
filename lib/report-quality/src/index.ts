@@ -183,6 +183,13 @@ export {
   reportPlaceholderWarning,
 } from "./text/placeholders";
 export type { PlaceholderKind, PlaceholderDialect, PlaceholderHit, ReportProseFields } from "./text/placeholders";
+// The printed-format reading behind Q125-Q128, for the same reason as the
+// vocabulary above: `./text/evaluate` and the live workspace validator both call
+// it, so what CARE's report format IS is defined once. The issue list is exported
+// beside the sentences because the rule id is part of the contract — the server
+// persists it and the sign dialog groups on it.
+export { houseFormatIssues, houseFormatWarnings } from "./text/houseFormat";
+export type { HouseFormatIssue, HouseFormatRuleId } from "./text/houseFormat";
 // Rule catalog — the single source of rule identity (stable ids + metadata).
 export { RULE_CATALOG, RULE_CATALOG_VERSION, getRuleEntry, findRuleEntry, significanceOfRule } from "./ruleCatalog";
 export type { RuleId, RuleCatalogEntry, RuleSignificance } from "./ruleCatalog";
