@@ -29,8 +29,9 @@
 //     keep most assertions green while testing nothing at all — which is exactly
 //     why `deploy.sh` appends its PATH instead of prepending it.
 //
-// Measured (2026-11-14 22:28–22:35 IST, this box, `--no-file-parallelism`, committed run): 441 s for
-// the whole file — 50 scenarios at 0.42–12.9 s each, and the 53-mutant battery in 309 s. Run it with:
+// Measured on this box with `--no-file-parallelism`: the whole file took 435 s (run 2026-11-22
+// 04:50 IST) and 476 s (05:14 IST) — 57 scenarios, the slowest one 12.7 s, and the 60-mutant
+// battery in 301 s and 327 s. Run it with:
 //   pnpm vitest run scripts/deployScript.test.mjs --no-file-parallelism
 // On Windows that command dies inside pnpm's own dependency check (EPERM while
 // renaming esbuild) without running a single test, so measure with the binary:
@@ -70,6 +71,19 @@ const BATTERY_TIMEOUT_MS = 600_000;
 // older knob, so 31 scenarios finished and the 32nd never did. Killing the child
 // turns that outage into a named, one-line failure.
 const SCENARIO_KILL_MS = 60_000;
+
+// Whether coreutils `timeout` is on this box. `deploy.sh` degrades to an
+// unbounded daemon probe without it (and warns in the output when it does), so
+// the "the engine never answered" scenario can only assert the timeout's OWN
+// words where timeout exists. Everywhere else it still asserts the refusal and
+// the fact that nothing was built — just not the reason, which that box cannot
+// produce. Measured present here (GNU timeout 8.32) and on ubuntu-latest CI.
+const HAS_TIMEOUT = (() => {
+  try {
+    execFileSync("bash", ["-c", "command -v timeout"], { stdio: ["ignore", "pipe", "pipe"] });
+    return true;
+  } catch { return false; }
+})();
 
 const PRE_SHA = "1111111111111111111111111111111111111111";
 const POST_SHA = "2222222222222222222222222222222222222222";
@@ -192,6 +206,17 @@ function evaluate(script, name, opts, subdir) {
     chmodSync(scriptPath, 0o755);
     scenarioEnv.STUB_SELF_MODIFY = scriptPath;
     if (opts.selfModifyLimit !== undefined) scenarioEnv.STUB_SELF_MODIFY_LIMIT = String(opts.selfModifyLimit);
+  }
+  // A scenario that needs a low-memory box passes `memAvailableMB`. The gate
+  // reads MemAvailable through a path seam (DEPLOY_MEMINFO_PATH) rather than a
+  // hard-coded /proc/meminfo precisely because MSYS here has no such file, so
+  // this is the only way to drive that arm at all — and it is why the arm is
+  // testable on Linux CI too, where the real file exists and says something
+  // else entirely.
+  if (opts.memAvailableMB !== undefined) {
+    const meminfo = join(st, "meminfo");
+    writeFileSync(meminfo, `MemTotal: 32433152 kB\nMemAvailable: ${opts.memAvailableMB * 1024} kB\n`);
+    scenarioEnv.DEPLOY_MEMINFO_PATH = meminfo;
   }
   // A stale lock from a killed run must not decide the next scenario. Bash owns
   // that path, so bash creates and removes it — MSYS /tmp is not Node's /tmp.
@@ -816,6 +841,123 @@ const SCENARIOS = [
     expect: { rc: 0, out: ["DEPLOYMENT COMPLETE"],
       downtimeSecMax: 5, checksSecMin: 10, downtimeStamped: true },
   }],
+
+  // ── The pre-build daemon gate ──────────────────────────────────────────────
+  // On 2026-11-18 an image build was started on a dockerd that was already this
+  // sick, the daemon stopped serving, and every container on the NAS went down
+  // with it. These scenarios are the only proof that the gate deploy.sh now
+  // runs actually fires. The thresholds come from 1,034 recorded five-minute
+  // samples on the box: of the 1,009 that were not a storm minute, 959 answered
+  // `docker ps` within 330 ms (p50 30) and the worst reading of them all was
+  // 4,429 ms; the remaining 25 ran 5,180-87,119 ms, and in two the call never
+  // returned inside its own sample at all. Nothing landed between 4,429 and
+  // 5,180 ms, which is why the shipped ceiling is 5,000 and not a rounder
+  // number. A gate that has never been seen refusing is a gate that will not
+  // refuse when it matters, so `ps.sleep`/`ps.rc` in the docker stub are what
+  // make a wedged engine expressible here at all.
+  ["W1-a-slow-engine-stops-the-deploy-before-the-build", {
+    // 1 s of stub against a 100 ms ceiling: the same relationship as a 6 s storm
+    // reading against the shipped 5,000 ms one, just cheap enough to run 60×.
+    env: { DEPLOY_DAEMON_MAX_MS: "100" },
+    state: { "ps.sleep": "1" },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "over the 100 ms a build needs",
+            "No image was rebuilt, no container was restarted, no migration was touched"],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      // The gate sits before `stamp_env_commit`, and this is the assertion that
+      // says so: a refused run must not have rewritten the clinic's secrets file
+      // on its way out. Mutant DG7 moves the gate below the stamp and this fires.
+      dotenvUnchanged: true,
+      lockAfter: "absent" },
+  }],
+
+  ["W2-an-engine-that-never-answers-is-cut-off-not-awaited", {
+    // The probe has to be bounded too, or the check that exists to save a wedged
+    // deploy hangs in exactly the same place. The stub sleeps 30 s; a 1 s window
+    // must end it. Without `timeout(1)` on the box the sleep runs out and the
+    // 100 ms ceiling refuses for that reason instead — same stop, so this
+    // scenario still asserts one, but it cannot claim the cut-off.
+    env: { DEPLOY_DAEMON_PROBE_SECONDS: "1", DEPLOY_DAEMON_MAX_MS: "100" },
+    state: { "ps.sleep": "30" },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "so nothing is being built",
+            ...(HAS_TIMEOUT ? ["did not answer within 1s"] : [])],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      dotenvUnchanged: true },
+  }],
+
+  ["W3-an-engine-that-refuses-the-question-is-not-built-on", {
+    state: { "ps.rc": "1" },
+    // The exit status is read, not the output: a daemon that answers "no" in
+    // ten milliseconds is not a healthy engine, however fast it was.
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "refused the question (docker ps exited 1)",
+            "DEPLOY_SKIP_DAEMON_GATE=1"],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      dotenvUnchanged: true },
+  }],
+
+  ["W4-the-override-is-the-only-way-past-it-and-says-so", {
+    // The escape hatch exists because the gate is a heuristic about a sick box,
+    // and an operator who has just looked at it outranks the heuristic. It must
+    // actually work — a documented override that still stops the deploy is how
+    // people start ignoring every gate — and it must announce itself, because a
+    // deploy made under it is a deploy the log should not let anyone misread.
+    env: { DEPLOY_SKIP_DAEMON_GATE: "1" },
+    state: { "ps.rc": "1" },
+    expect: { rc: 0,
+      out: ["DEPLOY_SKIP_DAEMON_GATE=1: continuing although the engine refused the question",
+            "DEPLOYMENT COMPLETE"],
+      calls: [BUILD, UP] },
+  }],
+
+  ["W5-a-low-memory-box-is-reported-never-refused", {
+    // The measured reason this arm reports and does not refuse: MemAvailable sat
+    // at 1,546-1,982 MB in 63 samples on 21 Nov (five runs, about 5.6 h of wall
+    // clock), and in 40 of them the daemon answered `docker ps` within 400 ms and
+    // in 54 within the 5,000 ms ceiling — the ERP stayed up the whole time. The 9
+    // slow samples in that set were storm minutes the latency arm already
+    // refuses, so memory buys no decision of its own. Refusing on it would have
+    // stopped real deploys for an evening and taught the operator to reach for
+    // the override. So the number is printed and the deploy goes ahead.
+    memAvailableMB: 1500,
+    expect: { rc: 0,
+      out: ["MemAvailable is 1500 MB (under 2000 MB)",
+            "Docker engine answered 'docker ps' in", "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"],
+      calls: [BUILD, UP] },
+  }],
+
+  ["W6-a-calm-engine-is-asked-once-before-the-build", {
+    // The affirmative side, and the one that keeps the happy path honest: the
+    // question is actually asked, it is asked once, it is asked after the
+    // migration pre-flight and BEFORE the build, and the milliseconds it took
+    // are printed so an operator can compare the figure to the threshold
+    // instead of guessing afterwards. Remove the call and this fails; move it
+    // after the build and the order fails.
+    state: { "check.out": checkOut({ pending: 2, applied: 245,
+      names: ["drizzle|0012_ab.sql", "feature|0003_mri_protocols.sql"] }) },
+    expect: { rc: 0,
+      out: ["Docker engine answered 'docker ps' in", "DEPLOYMENT COMPLETE"],
+      order: [CHECK, "docker ps -q", BUILD, MIG, VERIFY, UP],
+      callCounts: { "docker ps -q": 1 } },
+  }],
+
+  ["W7-a-rehearsal-names-the-refusal-it-would-have-made", {
+    // The point of `--check` is to predict a real run, and the surprise this
+    // rehearsal exists to remove is precisely "the deploy stopped on a wedged
+    // daemon". So the engine is asked in rehearsal too, the answer is reported,
+    // and nothing is stopped — including, unlike every other refusal here, the
+    // exit status.
+    args: ["--check"],
+    env: { DEPLOY_DAEMON_MAX_MS: "100" },
+    state: { "ps.sleep": "1" },
+    expect: { rc: 0,
+      out: ["A real run would STOP right here", "over the 100 ms a build needs",
+            "REHEARSAL COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED", "DEPLOYMENT COMPLETE"],
+      notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
 ];
 
 // ── Mutants ──────────────────────────────────────────────────────────────────
@@ -1118,6 +1260,54 @@ const MUTANTS = [
     from: "  HEALTHY_CLOCK=$(date -u +%H:%M:%SZ)",
     to: "  HEALTHY_CLOCK=unreadable", count: 1,
     killedBy: ["V1-downtime-stops-where-the-clinic-comes-back"] },
+
+  // The pre-build daemon gate. DG1 removes the question entirely; DG2 inverts
+  // the latency arm so a healthy engine is the one that stops; DG3 keeps the
+  // cut-off but loses the reason it was cut off (which is the sentence the
+  // operator reads on the phone); DG4 makes the rehearsal a hard stop, the
+  // mistake that teaches people to stop rehearsing; DG5 promotes the memory
+  // report to a refusal — exactly what the measured thresholds refuse to do;
+  // DG6 makes the documented escape hatch decorative; and DG7 leaves the gate
+  // perfectly intact while moving it below the .env stamp, which is the shape
+  // of most real regressions in a script like this one.
+  { id: "DG1", note: "the engine is never asked before the build",
+    from: "  daemon_probe real", to: "  :", count: 1,
+    killedBy: ["W1-a-slow-engine-stops-the-deploy-before-the-build",
+               "W2-an-engine-that-never-answers-is-cut-off-not-awaited",
+               "W3-an-engine-that-refuses-the-question-is-not-built-on",
+               "W6-a-calm-engine-is-asked-once-before-the-build"] },
+
+  { id: "DG2", note: "the latency arm fires on a FAST answer instead of a slow one",
+    from: '[ -n "$ms" ] && [ "$ms" -gt "$DAEMON_MAX_MS" ]',
+    to: '[ -n "$ms" ] && [ "$ms" -lt "$DAEMON_MAX_MS" ]', count: 1,
+    killedBy: ["A1-code-only-nothing-pending", "W1-a-slow-engine-stops-the-deploy-before-the-build"] },
+
+  // Its killer needs `timeout(1)`: without it there is no exit 124 to translate,
+  // and W2 deliberately does not assert the reason on such a box (see HAS_TIMEOUT).
+  { id: "DG3", note: "the cut-off is reported as a refusal, so the operator is told the daemon said no",
+    from: '  if [ "$rc" = 124 ]; then\n    reason="did not answer within ${DAEMON_PROBE_SECONDS}s (timeout ended the call)"',
+    to: '  if [ "$rc" = 4 ]; then\n    reason="answered the question with exit 4"', count: 1,
+    killedBy: ["W2-an-engine-that-never-answers-is-cut-off-not-awaited"] },
+
+  { id: "DG4", note: "a rehearsal stops dead on a slow engine instead of predicting it",
+    from: '  if [ "$mode" = rehearse ]; then', to: "  if false; then", count: 1,
+    killedBy: ["W7-a-rehearsal-names-the-refusal-it-would-have-made"] },
+
+  { id: "DG5", note: "low MemAvailable becomes a refusal rather than a report",
+    from: '    warn "MemAvailable is ${mem} MB (under ${DAEMON_MEM_WARN_MB} MB).',
+    to: '    die "MemAvailable is ${mem} MB (under ${DAEMON_MEM_WARN_MB} MB).', count: 1,
+    killedBy: ["W5-a-low-memory-box-is-reported-never-refused"] },
+
+  { id: "DG6", note: "DEPLOY_SKIP_DAEMON_GATE=1 is read but never honoured",
+    from: '  if [ "${DEPLOY_SKIP_DAEMON_GATE:-0}" = 1 ]; then', to: "  if false; then", count: 1,
+    killedBy: ["W4-the-override-is-the-only-way-past-it-and-says-so"] },
+
+  { id: "DG7", note: "the gate runs after .env has already been stamped",
+    from: '  daemon_probe real\n\n  info "Stamping the build identity into .env"\n  if stamp_env_commit "$POST_SHA"; then',
+    to: '  info "Stamping the build identity into .env"\n  if stamp_env_commit "$POST_SHA"; then\n    daemon_probe real', count: 1,
+    killedBy: ["W1-a-slow-engine-stops-the-deploy-before-the-build",
+               "W2-an-engine-that-never-answers-is-cut-off-not-awaited",
+               "W3-an-engine-that-refuses-the-question-is-not-built-on"] },
 ];
 
 // ── Static validation (Task 6: "perform static validation") ──────────────────
@@ -1205,6 +1395,6 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     // nothing was proven about it.
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
-    expect(MUTANTS.length).toBe(53);
+    expect(MUTANTS.length).toBe(60);
   }, BATTERY_TIMEOUT_MS);
 });
