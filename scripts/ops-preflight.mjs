@@ -738,7 +738,7 @@ function checkBackups(ctx) {
         ? badLineages.map((l) => `${path.basename(l.root)}: ${l.problems.join("; ")}`).join(" · ")
         : lineages.map((l) => `${path.basename(l.root)}: newest ${l.newest} ${(l.newestBytes / 1024 / 1024).toFixed(1)} MB, ${l.ageHours}h ago${l.empties ? ` (${l.empties} older empty file(s) in the directory)` : ""}`).join(" · "),
     remediation: badLineages.length
-      ? "The job writes with `> file`, so the file exists the moment cron starts it, whether or not the daemon ever answers. Publish atomically instead: dump to `<name>.part`, check pg_dump's exit status and the `PGDMP` magic bytes, then `mv` it into place. scripts/synology-nas-backup.sh already does exactly that (`.partial` then `mv`, with `gzip -t` before publishing), and verify-backup-restore.sh sniffs the magic instead of trusting the extension. An empty file dated today is worse than no file, because it looks like a backup."
+      ? "The job writes with `> file`, so the file exists the moment cron starts it, whether or not the daemon ever answers. Repoint the DSM task at `bash /volume1/docker/care-erp-github/scripts/synology-nightly-dumps.sh care` (`hope` for the other directory): it dumps to `<name>.part`, checks pg_dump's exit status and the `PGDMP` magic bytes, reads the archive's table of contents with `pg_restore --list`, and only then `mv`s it into place, so a failed dump publishes nothing. Keep the task's own `find … -mtime +60 -delete` leg — that script never deletes anything. An empty file dated today is worse than no file, because it looks like a backup."
       : "",
   };
 
