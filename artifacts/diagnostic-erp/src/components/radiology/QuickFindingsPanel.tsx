@@ -86,6 +86,8 @@ export type QuickFinding = {
   field?: string | null;
   mnemonic?: string | null;
   scopeModality?: string | null;
+  parentId?: number | null;
+  sonKind?: string;
   // Phase 6.2 Structured Finding Assistant: JSON question definitions. Non-empty
   // → clicking opens a dialog to collect values before generating the text.
   questionsJson: string;
@@ -1133,6 +1135,13 @@ export default function QuickFindingsPanel({
           tabs={activeTabs}
           defaultStudyType={[...effectiveTabs][0] ?? activeTabs[0]?.name ?? ""}
           selectedStudyTabId={selectedStudyTabId}
+          onApply={(f) => {
+            // Apply semantics, not click semantics: an already-on-report box must
+            // be updated in place, never withdrawn.
+            if (isStructured(f) && onFindingClick) onFindingClick(f);
+            else onToggle(f, true);
+          }}
+          reportDisabled={disabled}
           onClose={() => setCatalogEditor(null)}
         />
       )}

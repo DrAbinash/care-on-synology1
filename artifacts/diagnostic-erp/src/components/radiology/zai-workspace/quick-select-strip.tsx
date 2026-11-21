@@ -679,6 +679,19 @@ export function QuickSelectStrip({
           tabs={activeTabs}
           defaultStudyType={editorStudyType}
           defaultField={field}
+          onApply={(box) => {
+            // The two per-radiologist facts come from the strip's own `boxes` memo,
+            // not from the editor's draft: the draft is the wording, and a box that
+            // is not in the catalogue yet has no favourite flag or use count to
+            // inherit — which is why the fallbacks are false and 0 rather than a
+            // copy of some other row's.
+            const chrome = boxes.find((b) => b.id === box.id);
+            // Returned, not discarded: the editor reads the outcome, and a
+            // "refused" must keep the draft open with its error instead of
+            // closing as if the report had accepted the wording.
+            return pick({ ...box, favorite: chrome?.favorite ?? false, usageCount: chrome?.usageCount ?? 0 });
+          }}
+          reportDisabled={disabled}
           onClose={() => {
             setEditing(null);
             void qc.invalidateQueries({ queryKey: ["radiology-quick-select"] });

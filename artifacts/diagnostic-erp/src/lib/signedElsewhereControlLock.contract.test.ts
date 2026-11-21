@@ -160,7 +160,12 @@ const EXPECTED_CONTENT_LOCKED: Record<string, number> = {
   // Both now mount live in ReportingToolsRail (counted there below), still
   // gated on the composed lock. Dead gate arguments removed with dead
   // controls — no live writer lost its gate.
-  [CANVAS]: 59,
+  // 60, not 59: the Technique pencil's "Apply to this report" is a clinical
+  // writer, and it writes from this file — `onApplyTechnique` calls
+  // `setField("technique", text)` — so it is gated here on the composed lock,
+  // alongside the same refusal on `isFinalized` and on a study that stopped
+  // being the active one mid-edit. A gate gained, not weakened.
+  [CANVAS]: 60,
   // 34. The anatomy findings strip is a clinical writer in the rail — a tile press
   // adds or withdraws a Findings sentence — so it gates on the composed lock and
   // counted 35. Then the canal AP tables were gathered onto the Measure tab: the

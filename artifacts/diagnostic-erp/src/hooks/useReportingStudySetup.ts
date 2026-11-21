@@ -700,8 +700,15 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
   ) => {
     if (disabled) return;
     const editing = selectedIds.has(f.id);
-    const saved = editing ? useWorkspace.getState().appliedPathologyPatches
-      .find((p) => p.id === `qf-${f.id}`)?.observation?.structuredInput : undefined;
+    // An ordinary tile click reopens the ANSWERED finding, so its saved template
+    // wins even if the catalogue changed underneath it. The catalogue editor's
+    // "Apply to this report" is different: it supplies the edited snapshot
+    // itself, and that caller-supplied form must win — otherwise rewording a
+    // template and applying it would print the old template back.
+    const saved = f.structuredInput || !editing
+      ? undefined
+      : useWorkspace.getState().appliedPathologyPatches
+        .find((p) => p.id === `qf-${f.id}`)?.observation?.structuredInput;
     // The observation owns the answered form, including its original template snapshot.
     const finding: QuickFinding = saved ? {
       ...f,

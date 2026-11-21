@@ -26,7 +26,7 @@ import {
 } from "./quickSelectContrastGate";
 import { DEFAULT_QUICK_SELECT_TILES, lookupTiles } from "./quick-select-library";
 import {
-  DEFAULT_REPORT_FORMATS, lookupFormats, loadFormats, saveFormats, createFormat, resetFormatsToDefaults,
+  DEFAULT_REPORT_FORMATS, lookupFormats, loadFormats, saveFormats, resetFormatsToDefaults,
 } from "./report-formats-library";
 import { mergeStructuredNormalFormats, type StructuredNormalRow } from "./structuredNormalFormats";
 import {
@@ -34,6 +34,10 @@ import {
   createReportFormatOnServer,
   deleteReportFormatOnServer,
   hydrateReportFormatsLibrary,
+  prepareFormatDraft,
+  updateReportFormatOnServer,
+  updateStructuredFormatOnServer,
+  type FormatSaveInput,
 } from "./reportFormatsApi";
 import { hydrateChocolateMacrosFromServer } from "@/lib/chocolateMacrosApi";
 import type { AppliedPatternMarker } from "@/lib/abnormalPatternDraft";
@@ -81,7 +85,6 @@ import {
 } from "@/lib/zai-workspace/aiProposalContext";
 import {
   EMPTY_REPORTING_STUDY_CONTEXT,
-  canonicalContentRegion,
   reportingContextEqual,
   type ReportingStudyContext,
   type SpineSegment,
@@ -1086,7 +1089,10 @@ interface S {
   structuredNormalRows: StructuredNormalRow[];
   /** Printed heading from the last applied Full Report Format (null = use fallback chain). */
   appliedFormatReportTitle: string | null;
-  saveAsFormatDialogOpen: boolean; mergePreviewOpen: boolean; lastMergeResult: MergeResult | null;
+  saveAsFormatDialogOpen: boolean;
+  formatEditorSession: { studyId: string; source: ReportFormat | null; initial: FormatSaveInput } | null;
+  pendingPreparedFormat: { studyId: string; format: ReportFormat } | null;
+  mergePreviewOpen: boolean; lastMergeResult: MergeResult | null;
   lastMergeFormats: { a: ReportFormat; b: ReportFormat | null } | null; confirmOverwriteOpen: boolean; pendingFormatIds: string[];
   /** Provenance + region analysis for the pending format overwrite dialog. */
   pendingFormatOverwrite: FormatOverwriteAnalysis | null;
@@ -1398,7 +1404,7 @@ export type WorkspaceStore = S & {
    * before the report existed, and a report that opened itself must not come back
    * later claiming the radiologist overrode it.
    */
-  applySelectedFormats: (opts?: { regionChoice?: "radiologist" | "automatic" }) => void;
+  applySelectedFormats: (opts?: { regionChoice?: "radiologist" | "automatic"; preparedFormat?: { studyId: string; format: ReportFormat } }) => void;
   applyFormatById: (id: string, opts?: { regionChoice?: "radiologist" | "automatic" }) => void;
   confirmOverwriteAndApply: () => void; cancelOverwrite: () => void; applyMergedResult: () => void; cancelMerge: () => void;
   /** The radiologist declined to replace the normal on the page. The report keeps what it
@@ -1706,8 +1712,8 @@ export type WorkspaceStore = S & {
   relateralizePatches: (side: Side) => string[];
   /** Host-injected hook for Ctrl+I / command palette — set by RadiologyReportingWorkspace. */
   triggerAiImpression?: () => void | Promise<void>;
-  saveAsFormat: (i: Omit<ReportFormat, "id" | "createdAt" | "updatedAt">) => void; deleteReportFormat: (id: string) => void;
-  openSaveAsFormatDialog: () => void; closeSaveAsFormatDialog: () => void; resetReportFormatsToDefaults: () => void;
+  saveAsFormat: (i: FormatSaveInput, opts?: { mode: "create" | "update"; source?: ReportFormat | null }) => Promise<void>; deleteReportFormat: (id: string) => void;
+  openSaveAsFormatDialog: (format?: ReportFormat) => void; closeSaveAsFormatDialog: () => void; resetReportFormatsToDefaults: () => void;
   /** Hydrate formats (+ chocolate macros) from server; migrate localStorage once. */
   hydrateContentLibraries: () => Promise<void>;
   /** Sibling of hydrateContentLibraries. Missing/invalid key → built-in seeds. */
@@ -1745,7 +1751,8 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
   notification: null, interruptCommsOpen: false, criticalSlaStartedAt: null, criticalSlaMinutes: 15, criticalSlaEscalated: false, criticalSlaStarts: {},
   reportFormats: typeof window !== "undefined" ? loadFormats() : DEFAULT_REPORT_FORMATS, structuredNormalRows: [], selectedFormatIds: [], reportFormatPickerOpen: false,
   appliedFormatReportTitle: null,
-  saveAsFormatDialogOpen: false, mergePreviewOpen: false, lastMergeResult: null, lastMergeFormats: null, confirmOverwriteOpen: false, pendingFormatIds: [],
+  saveAsFormatDialogOpen: false, formatEditorSession: null, pendingPreparedFormat: null,
+  mergePreviewOpen: false, lastMergeResult: null, lastMergeFormats: null, confirmOverwriteOpen: false, pendingFormatIds: [],
   pendingNormalReplacement: null,
   pendingFormatOverwrite: null, pendingFormatRegion: null,
   pendingFormatNormalPlan: null,
@@ -2459,12 +2466,21 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
   setReportFormatPickerOpen: (o) => set({ reportFormatPickerOpen: o }),
   toggleFormatSelection: (id) => { const c = get().selectedFormatIds; if (c.includes(id)) set({ selectedFormatIds: c.filter(x => x !== id) }); else if (c.length < 2) set({ selectedFormatIds: [...c, id] }); },
   clearFormatSelection: () => set({ selectedFormatIds: [] }),
-  applySelectedFormats: (opts?: { regionChoice?: "radiologist" | "automatic" }) => {
+  applySelectedFormats: (opts) => {
     if (get().isFinalized) return;
-    const ids = get().selectedFormatIds;
+    const prepared = opts?.preparedFormat;
+    if (prepared && (!prepared.studyId || prepared.studyId !== get().activeStudyId
+      || get().confirmOverwriteOpen || get().mergePreviewOpen || get().pendingNormalReplacement)) return;
+    // A report-only draft travels with the confirmation, never through the library/cache.
+    const pendingPreparedFormat = prepared ? {
+      studyId: prepared.studyId,
+      format: structuredClone({ ...prepared.format, ...prepareFormatDraft(prepared.format) }),
+    } : null;
+    const ids = pendingPreparedFormat ? [pendingPreparedFormat.format.id] : get().selectedFormatIds;
     if (!ids.length) return;
-    const fs = get().reportFormats.filter((f: ReportFormat) => ids.includes(f.id));
+    const fs = pendingPreparedFormat ? [pendingPreparedFormat.format] : get().reportFormats.filter((f: ReportFormat) => ids.includes(f.id));
     if (!fs.length) return;
+    set({ pendingPreparedFormat });
     const bridge = getFormatApplyBridge();
     const availableRegions = bridge?.availableRegions() ?? [];
     const currentRegion = bridge?.currentRegion() ?? get().reportingContext.region ?? null;
@@ -3273,6 +3289,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       set({
         confirmOverwriteOpen: false,
         pendingFormatIds: [],
+        pendingPreparedFormat: null,
         pendingFormatOverwrite: null,
         pendingFormatRegion: null,
         pendingFormatNormalPlan: null,
@@ -3302,13 +3319,19 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       set({ confirmOverwriteOpen: false, pendingPathologyPatch: null });
       return;
     }
+    const prepared = get().pendingPreparedFormat;
+    if (prepared && prepared.studyId !== get().activeStudyId) {
+      get().cancelOverwrite();
+      return;
+    }
     const ids = get().pendingFormatIds.length ? get().pendingFormatIds : get().selectedFormatIds;
-    const fs = get().reportFormats.filter((f: ReportFormat) => ids.includes(f.id));
+    const fs = prepared ? [prepared.format] : get().reportFormats.filter((f: ReportFormat) => ids.includes(f.id));
     const pendingRegion = get().pendingFormatRegion;
     if (!fs.length) {
       set({
         confirmOverwriteOpen: false,
         pendingFormatIds: [],
+        pendingPreparedFormat: null,
         pendingFormatOverwrite: null,
         pendingFormatRegion: null,
         pendingFormatNormalPlan: null,
@@ -3407,8 +3430,8 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
           }
         }
       }
-      const nf = get().reportFormats.map((x: ReportFormat) => x.id === f.id ? { ...x, usageCount: (x.usageCount ?? 0) + 1 } : x);
-      saveFormats(nf);
+      const nf = prepared ? get().reportFormats : get().reportFormats.map((x: ReportFormat) => x.id === f.id ? { ...x, usageCount: (x.usageCount ?? 0) + 1 } : x);
+      if (!prepared) saveFormats(nf);
       // A full report establishes a new baseline. Keep prior non-baseline
       // observations as stale audit context, then materialize only explicitly
       // curated baseline slots. Legacy prose formats safely produce no patches.
@@ -3446,6 +3469,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
         reportFormats: nf,
         confirmOverwriteOpen: false,
         pendingFormatIds: [],
+        pendingPreparedFormat: null,
         pendingFormatOverwrite: null,
         pendingFormatRegion: null,
         pendingFormatNormalPlan: null,
@@ -3480,7 +3504,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
               : "")
           : "Full report applied as legacy narrative. Prior structured contributions marked stale for review.",
       });
-      void bumpReportFormatUsage(f.id);
+      if (!prepared) void bumpReportFormatUsage(f.id);
       return;
     }
     const [a, b] = fs;
@@ -3492,6 +3516,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       abnormalPatternConfirm: null,
       confirmOverwriteOpen: false,
       pendingFormatIds: [],
+      pendingPreparedFormat: null,
       pendingFormatOverwrite: null,
       pendingFormatRegion: null,
       pendingFormatNormalPlan: null,
@@ -3528,6 +3553,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     set({
       confirmOverwriteOpen: false,
       pendingFormatIds: [],
+      pendingPreparedFormat: null,
       pendingFormatOverwrite: null,
       pendingFormatRegion: null,
       pendingFormatNormalPlan: null,
@@ -6527,25 +6553,31 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     set({ pendingNormalReplacement: null });
     get().generateProfessionalReport(pending.ctx, { ...pending.opts, approvedNormalReplacement: true });
   },
-  saveAsFormat: (i) => {
-    const local = createFormat({
-      ...i,
-      bodyPart: canonicalContentRegion(i.bodyPart) || i.bodyPart,
-      clinicalHistory: i.clinicalHistory ?? "",
-    });
-    const optimistic = [...get().reportFormats, local];
-    saveFormats(optimistic);
-    set({ reportFormats: optimistic, saveAsFormatDialogOpen: false });
-    void createReportFormatOnServer(i)
-      .then((serverFmt) => {
-        const withoutTemp = get().reportFormats.filter((f) => f.id !== local.id);
-        const next = [...withoutTemp, serverFmt];
-        saveFormats(next);
-        set({ reportFormats: next });
-      })
-      .catch(() => {
-        /* offline: local cache remains until next hydrate/migrate */
-      });
+  saveAsFormat: async (i, opts) => {
+    const session = get().formatEditorSession;
+    const source = opts?.source ?? null;
+    const draft = prepareFormatDraft(i, source);
+    if (!draft.name.trim()) throw new Error("Enter a library name.");
+    if (opts?.mode === "update" && !source) throw new Error("Choose an existing format to update.");
+    if (opts?.mode === "update" && source?.structuredTemplateId != null) {
+      const row = await updateStructuredFormatOnServer(source, draft);
+      // This is library ingestion only: no report field, ledger or study callback.
+      get().ingestStructuredNormalFormats([
+        ...get().structuredNormalRows.filter((r) => r.id !== row.id), row,
+      ]);
+    } else {
+      const serverFmt = opts?.mode === "update" && source
+        ? await updateReportFormatOnServer(source, draft)
+        : await createReportFormatOnServer({ ...draft, usageCount: 0, custom: true });
+      const next = [...get().reportFormats.filter((f) => f.id !== serverFmt.id), serverFmt];
+      saveFormats(next);
+      set({ reportFormats: next });
+    }
+    // A save may finish after navigation or after another draft opened. It never
+    // applies to a report, nor closes the other study's/new dialog.
+    if (session && get().formatEditorSession === session && get().activeStudyId === session.studyId) {
+      get().closeSaveAsFormatDialog();
+    }
   },
   deleteReportFormat: (id) => {
     const fs = get().reportFormats.filter((f: ReportFormat) => f.id !== id);
@@ -6553,7 +6585,23 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     set({ reportFormats: fs, selectedFormatIds: get().selectedFormatIds.filter((x: string) => x !== id) });
     void deleteReportFormatOnServer(id).catch(() => { /* offline soft-fail */ });
   },
-  openSaveAsFormatDialog: () => set({ saveAsFormatDialogOpen: true }), closeSaveAsFormatDialog: () => set({ saveAsFormatDialogOpen: false }),
+  openSaveAsFormatDialog: (format) => {
+    const s = get();
+    const study = s.studies.find((x) => x.id === s.activeStudyId);
+    if (!study || !s.activeStudyId) return;
+    const source = format ? structuredClone(format) : null;
+    const initial = source ? prepareFormatDraft(source) : prepareFormatDraft({
+      name: "", modality: study.modality,
+      bodyPart: s.reportingContext.region || study.bodyPart || "Brain",
+      diagnosisTags: [], clinicalHistory: s.clinicalHistoryText,
+      technique: s.techniqueText, findings: s.findingsText, impression: s.impressionText,
+      recommendation: s.recommendationText,
+      reportTitle: s.appliedFormatReportTitle || study.studyDescription || "",
+      protocolScope: s.reportingContext.protocolName || "", isCommon: false, custom: true,
+    });
+    set({ saveAsFormatDialogOpen: true, formatEditorSession: { studyId: s.activeStudyId, source, initial } });
+  },
+  closeSaveAsFormatDialog: () => set({ saveAsFormatDialogOpen: false, formatEditorSession: null }),
   resetReportFormatsToDefaults: () => set({
     reportFormats: mergeStructuredNormalFormats(resetFormatsToDefaults(), get().structuredNormalRows),
     selectedFormatIds: [],
@@ -6651,6 +6699,19 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
 } as WorkspaceStore);
 
 export const useWorkspace: UseBoundStore<StoreApi<WorkspaceStore>> = create<WorkspaceStore>()(createWorkspaceStore);
+
+// Route-driven resets also change activeStudyId directly, not just via selectStudy.
+// Bind these transient format drafts to that boundary, including A → B → A.
+useWorkspace.subscribe((state, previous) => {
+  if (state.activeStudyId === previous.activeStudyId) return;
+  useWorkspace.setState({
+    saveAsFormatDialogOpen: false, formatEditorSession: null, pendingPreparedFormat: null,
+    ...(previous.pendingPreparedFormat ? {
+      confirmOverwriteOpen: false, pendingFormatIds: [], pendingFormatOverwrite: null,
+      pendingFormatRegion: null, pendingFormatNormalPlan: null,
+    } : {}),
+  });
+});
 
 /**
  * Typed selector — shallow equality by default so selectors never trigger

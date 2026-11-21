@@ -1,8 +1,3 @@
-/**
- * Compact add/edit Quick Select finding from the Reporting Workspace.
- * Persists to the global catalog (admin/owner only) via the same API as Settings.
- */
-
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
@@ -14,6 +9,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import type { QuickFinding, QuickStudyTab } from "./QuickFindingsPanel";
 import type { QuickSelectField } from "@/lib/zai-workspace/types";
+import type { QuickToggleOutcome } from "@/lib/zai-workspace/quickSelectTilePayload";
+import { useWorkspace } from "@/lib/zai-workspace/store";
+import { normalizeRole, readStaffSession } from "@/lib/staffSession";
+import { quickFindingLibraryPayload, quickFindingReportDraft } from "@/lib/quickFindingEditor";
 import {
   conflictGroupWordsMissingFromText,
   resolvedOwnershipMode,
@@ -78,55 +77,48 @@ interface Props {
    * with, so editing one from a different surface can never move it.
    */
   defaultField?: QuickSelectField;
+  onApply?: (finding: QuickFinding) => QuickToggleOutcome | "dialog" | void;
+  reportDisabled?: boolean;
   onClose: () => void;
 }
 
-export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStudyType, selectedStudyTabId, defaultField, onClose }: Props) {
+export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStudyType, selectedStudyTabId, defaultField, onApply, reportDisabled, onClose }: Props) {
   const { toast } = useToast();
   const qc = useQueryClient();
+  const [source, setSource] = useState(finding);
   const [draft, setDraft] = useState<Draft>(() => toDraft(finding, defaultStudyType));
   const labelRef = useRef<HTMLInputElement>(null);
   const isEdit = draft.id != null;
+  const activeStudyId = useWorkspace((s) => s.activeStudyId);
+  const finalized = useWorkspace((s) => s.isFinalized);
+  const openedStudyId = useRef(activeStudyId);
+  const openedStudyTabId = useRef(selectedStudyTabId);
+  const [localId] = useState(() => Date.now() * 1024 + crypto.getRandomValues(new Uint16Array(1))[0] % 1024);
+  const [error, setError] = useState<string | null>(null);
+  const canSave = ["admin", "super_admin", "doctor"].includes(normalizeRole(readStaffSession()?.user.role ?? ""));
+  const reportUnavailable = reportDisabled || finalized || !activeStudyId || activeStudyId !== openedStudyId.current
+    || selectedStudyTabId !== openedStudyTabId.current;
+  const body = (copy = false) => quickFindingLibraryPayload(source, draft, tabs, defaultField, copy);
 
   useEffect(() => {
     labelRef.current?.focus();
   }, []);
 
   const save = useMutation({
-    mutationFn: async () => {
-      const byName = tabs.find((t) => t.name === draft.studyType.trim());
-      const studyTabId = selectedStudyTabId ?? finding?.studyTabId ?? byName?.id ?? undefined;
-      // Sent only when it is known. A create from a section's own strip files the
-      // box under that section; a create from anywhere else omits it and the
-      // column default applies, which is what every caller had before. An edit
-      // re-sends the box's own `field` unchanged, and a caller that somehow holds
-      // a box without one omits it — so the server preserves rather than moves it.
-      const fieldForSave = finding?.field ?? (isEdit ? undefined : defaultField);
-      const body = {
-        studyTabId,
-        studyType: draft.studyType.trim(),
-        label: draft.label.trim(),
-        findingText: draft.findingText,
-        impressionText: draft.impressionText,
-        techniqueText: draft.techniqueText,
-        recommendationText: draft.recommendationText,
-        anatomicalSection: draft.anatomicalSection,
-        conflictGroup: draft.conflictGroup,
-        baselineReplaces: draft.baselineReplaces,
-        tags: draft.tags,
-        isActive: true,
-        ...(fieldForSave ? { field: fieldForSave } : {}),
-      };
-      if (!body.studyType || !body.label) throw new Error("Study type and label are required");
-      if (isEdit) return api.patch(`/api/radiology/quick-select/findings/${draft.id}`, body);
-      return api.post("/api/radiology/quick-select/findings", body);
+    mutationFn: async (mode: "update" | "new") => {
+      setError(null);
+      if (!canSave) throw new Error("Only an administrator or reporting doctor can save Quick Select buttons.");
+      const payload = body(mode === "new" && isEdit);
+      if (!payload.studyType || !payload.label) throw new Error("Study type and label are required");
+      if (mode === "update" && draft.id) return api.patch(`/api/radiology/quick-select/findings/${draft.id}`, payload);
+      return api.post("/api/radiology/quick-select/findings", payload);
     },
-    onSuccess: () => {
+    onSuccess: (_row, mode) => {
       void qc.invalidateQueries({ queryKey: ["radiology-quick-select"] });
-      toast({ title: isEdit ? "Quick Select button updated" : "Quick Select button added" });
+      toast({ title: mode === "update" ? "Quick Select button updated" : "Quick Select button added", description: "Saved for reuse. The current report is unchanged." });
       onClose();
     },
-    onError: (err: Error) => toast({ title: "Could not save", description: err.message, variant: "destructive" }),
+    onError: (err: Error) => setError(err.message),
   });
 
   // The radiologist's one-press adoption path for a box they (or the clinic
@@ -139,6 +131,8 @@ export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStud
     mutationFn: async () => api.post<QuickFinding>(`/api/radiology/quick-select/findings/${draft.id}/restore-defaults`, {}),
     onSuccess: (restored: QuickFinding) => {
       void qc.invalidateQueries({ queryKey: ["radiology-quick-select"] });
+      setSource(restored);
+      setError(null);
       setDraft({
         id: restored.id,
         studyType: restored.studyType,
@@ -157,8 +151,23 @@ export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStud
         description: `"${restored.label}" now carries the current shipped text. Close this dialog or keep editing — the restore is already saved.`,
       });
     },
-    onError: (err: Error) => toast({ title: "Could not restore", description: err.message, variant: "destructive" }),
+    onError: (err: Error) => setError(err.message),
   });
+  const busy = save.isPending || restoreDefaults.isPending;
+  const requestClose = () => { if (!busy) onClose(); };
+  const hasText = [draft.findingText, draft.impressionText, draft.techniqueText, draft.recommendationText].some((text) => text.trim());
+  const apply = () => {
+    const state = useWorkspace.getState();
+    if (busy || reportUnavailable || state.activeStudyId !== openedStudyId.current || state.isFinalized || !onApply) return;
+    const box: QuickFinding = { ...body(), id: draft.id ?? localId };
+    const saved = state.appliedPathologyPatches.find((patch) => patch.id === `qf-${box.id}`)?.observation?.structuredInput;
+    const outcome = onApply(quickFindingReportDraft(box, saved));
+    if (outcome === "refused") {
+      setError("The report could not accept this edit. Check its protected text or required parameters.");
+      return;
+    }
+    onClose();
+  };
 
   return (
     <div
@@ -166,12 +175,16 @@ export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStud
       role="dialog"
       aria-modal="true"
       data-testid="workspace-quick-finding-editor"
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onClick={(e) => { if (e.target === e.currentTarget) requestClose(); }}
     >
-      <div className="w-full max-w-lg rounded-lg border bg-background p-4 shadow-lg space-y-3">
+      <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-lg border bg-background p-4 shadow-lg space-y-3">
         <div>
           <h3 className="text-sm font-semibold">{isEdit ? "Edit Quick Select button" : "Add Quick Select button"}</h3>
-          <p className="text-[10px] text-muted-foreground">Saved to the clinic catalog for all reports of this study type.</p>
+          <p className="text-[10px] text-muted-foreground">
+            {isEdit
+              ? "Update the catalog button, keep a copy of it, or just put these words into this report."
+              : "Add the button to the catalog for all reports of this study type, or use it in this report only."}
+          </p>
         </div>
         {isEdit && finding?.provenance && (
           <div className="flex items-center gap-2">
@@ -319,11 +332,73 @@ export default function WorkspaceQuickFindingEditor({ finding, tabs, defaultStud
             </div>
           );
         })()}
-        <div className="flex justify-end gap-2 pt-1">
-          <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" onClick={onClose}>Cancel</Button>
-          <Button type="button" size="sm" className="h-7 text-xs" disabled={save.isPending} onClick={() => save.mutate()}>
-            {save.isPending ? "Saving…" : isEdit ? "Save changes" : "Add button"}
-          </Button>
+        {error && (
+          <p className="text-[10px] text-destructive" role="alert" data-testid="workspace-finding-error">{error}</p>
+        )}
+        {onApply && reportUnavailable && activeStudyId !== openedStudyId.current ? (
+          <p className="text-[10px] text-amber-800" data-testid="workspace-finding-report-stale">
+            The study changed while this editor was open — save for reuse is still available, but "Apply to this report" is disabled.
+          </p>
+        ) : null}
+        <div className="sticky bottom-0 -mx-4 -mb-4 mt-1 flex flex-wrap justify-end gap-2 border-t bg-background px-4 pt-2">
+          <Button type="button" size="sm" variant="ghost" className="h-7 text-xs" disabled={busy} onClick={requestClose}>Cancel</Button>
+          {onApply ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              data-testid="workspace-finding-apply-report"
+              title={reportUnavailable
+                ? "This report is signed, closed, or has changed region while this editor was open."
+                : "Write these words into this report only. The clinic catalog button is unchanged."}
+              disabled={busy || reportUnavailable || !hasText}
+              onClick={apply}
+            >
+              Apply to this report
+            </Button>
+          ) : null}
+          {isEdit ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                data-testid="workspace-finding-save-new"
+                title={canSave
+                  ? "Save a new catalog button alongside this one, carrying its questions and metadata."
+                  : "Only an administrator or reporting doctor can save catalog buttons."}
+                disabled={busy || !canSave}
+                onClick={() => save.mutate("new")}
+              >
+                {save.isPending ? "Saving…" : "Save as new"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 text-xs"
+                data-testid="workspace-finding-save-update"
+                title={canSave ? undefined : "Only an administrator or reporting doctor can save catalog buttons."}
+                disabled={busy || !canSave}
+                onClick={() => save.mutate("update")}
+              >
+                {save.isPending ? "Saving…" : "Update existing"}
+              </Button>
+            </>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 text-xs"
+              data-testid="workspace-finding-save-add"
+              title={canSave ? undefined : "Only an administrator or reporting doctor can save catalog buttons."}
+              disabled={busy || !canSave}
+              onClick={() => save.mutate("update")}
+            >
+              {save.isPending ? "Saving…" : "Add button"}
+            </Button>
+          )}
         </div>
       </div>
     </div>

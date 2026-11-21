@@ -641,7 +641,6 @@ const SESSION_SCOPE_KEYS = [
   "criticalSlaStarts",
   "reportFormats",
   "structuredNormalRows",
-  "saveAsFormatDialogOpen",
   "snippetMacros",
   "macroEditorOpen",
   "editingMacro",

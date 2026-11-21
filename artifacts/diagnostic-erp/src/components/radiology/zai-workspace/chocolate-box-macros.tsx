@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pencil, Plus, RotateCcw, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,19 +13,19 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { useWorkspaceSelector } from "@/lib/zai-workspace/store";
+import { useWorkspace, useWorkspaceSelector } from "@/lib/zai-workspace/store";
 import {
   CHOCOLATE_BOX_CHANGED,
+  chocolateTileEditorDraft,
   deleteChocolateTile,
   listedChocolateBoxSets,
   loadChocolateTiles,
   resetChocolateTiles,
   saveChocolateTiles,
-  upsertChocolateTile,
   type ChocolateBoxSet,
   type ChocolateTile,
 } from "@/lib/findingsMacros";
-import { deleteChocolateTileOnServer, upsertChocolateTileOnServer } from "@/lib/chocolateMacrosApi";
+import { chocolateTileReuseRestriction, deleteChocolateTileOnServer, upsertChocolateTileOnServer } from "@/lib/chocolateMacrosApi";
 import type { MacroSectionsOwned } from "@/lib/chocolateMacroOwnership";
 import { FINDINGS_TOOL_SETTINGS } from "@/lib/reportSectionAccordion";
 import { SectionSettingsLink } from "@/components/radiology/zai-workspace/section-settings-link";
@@ -86,14 +86,18 @@ function useListedSets(): ChocolateBoxSet[] {
 interface EditorState {
   key: string;
   tile: ChocolateTile | null;
+  studyId?: string | null;
+  studyInstanceUID?: string | null;
 }
 
 function MacroBoxEditor({
   state,
   onClose,
+  report,
 }: {
   state: EditorState | null;
   onClose: () => void;
+  report?: { disabledReason: string | null; onApply: (tile: ChocolateTile) => boolean };
 }) {
   const [label, setLabel] = useState(state?.tile?.label ?? "");
   const [text, setText] = useState(state?.tile?.text ?? "");
@@ -112,7 +116,14 @@ function MacroBoxEditor({
   const [legacyAppend, setLegacyAppend] = useState(
     state?.tile ? Boolean(state.tile.legacyAppend) : true,
   );
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  // Retrying after a lost response uses the same clientKey, not a second copy.
+  const draftIds = useRef<Partial<Record<"update" | "copy", string>>>({});
   useEffect(() => {
+    setError(null);
+    draftIds.current = {};
     setLabel(state?.tile?.label ?? "");
     setText(state?.tile?.text ?? "");
     setImpressionText(state?.tile?.impressionText ?? "");
@@ -129,13 +140,15 @@ function MacroBoxEditor({
   }, [state]);
   if (!state) return null;
   const canSave = label.trim().length > 0 && text.trim().length > 0;
-  const handleSave = () => {
-    if (!canSave) return;
-    const sectionsOwned: MacroSectionsOwned = [];
+  const isBundle = Boolean(state.tile?.observations?.length);
+  const reuseRestriction = state.tile ? chocolateTileReuseRestriction(state.key, state.tile) : null;
+  const buildDraft = (mode: "update" | "copy") => {
+    // The editor exposes Findings/Impression; retain other section ownership.
+    const sectionsOwned: MacroSectionsOwned = (state.tile?.sectionsOwned ?? [])
+      .filter((section) => section !== "findings" && section !== "impression");
     if (ownFindings) sectionsOwned.push("findings");
     if (ownImpression) sectionsOwned.push("impression");
-    const tile = upsertChocolateTile(state.key, {
-      id: state.tile?.id,
+    const tile = chocolateTileEditorDraft(state.tile, {
       label,
       text,
       impressionText: impressionText.trim() || undefined,
@@ -145,34 +158,63 @@ function MacroBoxEditor({
       supportsLaterality,
       sectionsOwned: sectionsOwned.length ? sectionsOwned : ["findings"],
       legacyAppend: legacyAppend && !anatomicalSection.trim() && !conflictGroup.trim(),
-    });
-    void upsertChocolateTileOnServer(state.key, { ...tile, serverId: state.tile?.serverId })
-      .then((synced) => {
-        const tiles = loadChocolateTiles(state.key).map((t) =>
-          t.id === synced.id
-            ? {
-              ...t,
-              ...synced,
-              id: t.id,
-              serverId: synced.serverId,
-            }
-            : t,
-        );
-        saveChocolateTiles(state.key, tiles);
-      })
-      .catch(() => { /* offline — local cache remains */ });
-    onClose();
+    }, mode);
+    tile.id = draftIds.current[mode] ?? tile.id;
+    draftIds.current[mode] = tile.id;
+    return tile;
+  };
+  const handleSave = async (mode: "update" | "copy") => {
+    if (!canSave || pendingRef.current || reuseRestriction || (isBundle && mode === "copy")) return;
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      const synced = await upsertChocolateTileOnServer(state.key, buildDraft(mode));
+      const tiles = loadChocolateTiles(state.key);
+      const index = tiles.findIndex((tile) => tile.id === synced.id);
+      if (index >= 0) tiles[index] = synced;
+      else tiles.push(synced);
+      saveChocolateTiles(state.key, tiles);
+      onClose();
+    } catch {
+      setError("Could not save for reuse. The library cache is unchanged and your draft is still here. Check your connection or permissions, then retry.");
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  };
+  const handleApply = () => {
+    if (!canSave || pendingRef.current || !report || report.disabledReason) return;
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      if (report.onApply(buildDraft("update"))) onClose();
+      else setError("This report is locked or the study changed. Reopen the editor on the current report to apply.");
+    } catch {
+      setError("Could not apply to this report. Your draft is still here; the reusable library was not changed.");
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
   };
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-lg" data-testid="chocolate-box-editor">
-        <DialogHeader>
+    <Dialog open onOpenChange={(open) => !open && !pendingRef.current && onClose()}>
+      <DialogContent
+        className={cn("max-w-lg max-h-[90dvh] flex flex-col gap-3 overflow-y-auto p-4 sm:p-6", pending && "[&>button:last-child]:hidden")}
+        onEscapeKeyDown={(event) => { if (pendingRef.current) event.preventDefault(); }}
+        onInteractOutside={(event) => { if (pendingRef.current) event.preventDefault(); }}
+        aria-busy={pending}
+        data-testid="chocolate-box-editor"
+      >
+        <DialogHeader className="shrink-0">
           <DialogTitle>{state.tile ? "Edit macro box" : "Add macro box"}</DialogTitle>
           <DialogDescription>
-            Clicking the box inserts this text into Findings. Use [brackets] for bits to overwrite. Ownership uses the same fields as Quick Select.
+            {report ? "Apply this draft only to the open report, or save it separately for reuse." : "Save reusable wording for future use."}
+            {" "}Saving never modifies existing reports. Use [brackets] for bits to overwrite.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <fieldset disabled={pending} className="min-h-0 space-y-3 overflow-y-auto pr-1">
           <div>
             <Label htmlFor="cb-label" className="text-[11px] uppercase tracking-wider">
               Box label
@@ -189,17 +231,34 @@ function MacroBoxEditor({
           </div>
           <div>
             <Label htmlFor="cb-text" className="text-[11px] uppercase tracking-wider">
-              Inserted text
+              {isBundle ? "Bundle summary (read-only; not the inserted components)" : "Inserted text"}
             </Label>
             <Textarea
               id="cb-text"
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              readOnly={isBundle}
+              onChange={(e) => { if (!isBundle) setText(e.target.value); }}
               placeholder="Extra-axial [dural-based] mass in the [location]…"
               className="min-h-[96px] text-sm"
               data-testid="chocolate-box-text"
             />
           </div>
+          {isBundle && (
+            <div className="space-y-2 rounded-md border bg-muted/20 p-2.5 text-xs" data-testid="chocolate-box-bundle-notice">
+              <p>Linked observations are read-only here. Apply inserts these original components, not the summary above. Use normal report/observation editing for report-specific changes.</p>
+              <p>The server cannot store component definitions. Updating a built-in bundle saves its label/metadata only; components remain built-in or in this device’s cache. Save as new is unavailable to avoid losing the bundle.</p>
+              <ol className="list-decimal space-y-2 pl-4">
+                {state.tile!.observations!.map((observation, index) => (
+                  <li key={index}>
+                    <p className="whitespace-pre-wrap">{observation.findingsText}</p>
+                    {observation.impressionText && <p>Impression: {observation.impressionText}</p>}
+                    {observation.recommendationText && <p>Recommendation: {observation.recommendationText}</p>}
+                    <p className="text-muted-foreground">{[observation.concept, observation.level, observation.laterality].filter(Boolean).join(" · ")}</p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
           <button
             type="button"
             className="text-[11px] font-semibold text-indigo-700 hover:underline"
@@ -209,6 +268,7 @@ function MacroBoxEditor({
           </button>
           {showOwnership && (
             <div className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
+              {isBundle && <p className="text-xs text-muted-foreground">Box metadata only — these fields do not change the linked observations’ text or ownership.</p>}
               <div className="flex items-center gap-2 text-[11px]">
                 <input
                   id="cb-legacy"
@@ -232,7 +292,7 @@ function MacroBoxEditor({
               </div>
               <div>
                 <Label className="text-[10px] uppercase tracking-wider">Impression text (optional)</Label>
-                <Textarea className="min-h-[56px] text-xs" value={impressionText} onChange={(e) => setImpressionText(e.target.value)} placeholder="Acute {side} basal ganglia hemorrhage." />
+                <Textarea className="min-h-[56px] text-xs" value={impressionText} readOnly={isBundle} onChange={(e) => { if (!isBundle) setImpressionText(e.target.value); }} placeholder="Acute {side} basal ganglia hemorrhage." />
               </div>
               <div className="flex flex-wrap gap-3 text-[11px]">
                 <label className="inline-flex items-center gap-1.5">
@@ -250,41 +310,62 @@ function MacroBoxEditor({
               </div>
             </div>
           )}
-        </div>
-        <DialogFooter className="gap-2">
-          {state.tile && (
-            <Button
-              type="button"
-              variant="ghost"
-              className="mr-auto text-rose-600 hover:bg-rose-50"
-              onClick={() => {
-                deleteChocolateTile(state.key, state.tile!.id);
-                // B10: the server row must go too, or the next hydrate re-appends
-                // the deleted tile (mergeChocolateTilesWithServer pushes every
-                // server row the local cache is missing). Same fire-and-forget
-                // policy as the save path: offline, the local cache stays deleted
-                // and the merge is the honest outcome of an unsynced delete.
-                void deleteChocolateTileOnServer(state.key, state.tile!)
-                  .catch(() => { /* offline — local cache remains */ });
-                onClose();
-              }}
-              data-testid="chocolate-box-delete"
-            >
-              <Trash2 className="mr-1 h-3.5 w-3.5" /> Delete
-            </Button>
+        </fieldset>
+        <DialogFooter className="shrink-0 flex-col gap-3 border-t pt-3 sm:flex-col sm:space-x-0">
+          {error && <p role="alert" className="text-xs text-rose-700" data-testid="chocolate-box-error">{error}</p>}
+          {report && (
+            <div className="space-y-1">
+              <Button type="button" onClick={handleApply} disabled={!canSave || pending || Boolean(report.disabledReason)} className="w-full" data-testid="chocolate-box-apply">
+                Apply to this report
+              </Button>
+              <p className="text-xs text-muted-foreground">{report.disabledReason ?? "Only this report changes. The reusable library stays unchanged."}</p>
+            </div>
           )}
-          <Button type="button" variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            onClick={handleSave}
-            disabled={!canSave}
-            className="bg-emerald-600 hover:bg-emerald-700"
-            data-testid="chocolate-box-save"
-          >
-            {state.tile ? "Save" : "Add"}
-          </Button>
+          <section aria-label="Save for reuse" className="space-y-2 rounded-md border p-2.5">
+            <p className="text-xs font-semibold">Save for reuse</p>
+            <p className="text-xs text-muted-foreground">Library only — no current or past report is modified.</p>
+            {isBundle && !reuseRestriction && <p className="text-xs text-amber-800">Save as new is unavailable: the server cannot store linked observation components.</p>}
+            {reuseRestriction && <p className="text-xs text-amber-800">{reuseRestriction}</p>}
+            <div className="flex flex-wrap gap-2">
+              {state.tile && (
+                <Button type="button" variant="outline" onClick={() => void handleSave("update")} disabled={!canSave || pending || Boolean(reuseRestriction)} data-testid="chocolate-box-save">
+                  Update existing
+                </Button>
+              )}
+              <Button type="button" onClick={() => void handleSave("copy")} disabled={!canSave || pending || isBundle} className="bg-emerald-600 hover:bg-emerald-700" data-testid="chocolate-box-save-new" title={isBundle ? "The server cannot store linked observation bundles as new macros." : undefined}>
+                Save as new
+              </Button>
+            </div>
+            {pending && <p role="status" className="text-xs">Saving… Please wait.</p>}
+          </section>
+          <div className="flex flex-wrap justify-end gap-2">
+            {state.tile && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="mr-auto text-rose-600 hover:bg-rose-50"
+                disabled={pending}
+                onClick={() => {
+                  if (pendingRef.current) return;
+                  deleteChocolateTile(state.key, state.tile!.id);
+                  // B10: the server row must go too, or the next hydrate re-appends
+                  // the deleted tile (mergeChocolateTilesWithServer pushes every
+                  // server row the local cache is missing). Preserve the existing
+                  // fire-and-forget delete policy: offline, the local cache stays
+                  // deleted and the next merge reflects the unsynced delete.
+                  void deleteChocolateTileOnServer(state.key, state.tile!)
+                    .catch(() => { /* offline — local cache remains */ });
+                  onClose();
+                }}
+                data-testid="chocolate-box-delete"
+              >
+                <Trash2 className="mr-1 h-3.5 w-3.5" /> Delete
+              </Button>
+            )}
+            <Button type="button" variant="ghost" disabled={pending} onClick={() => { if (!pendingRef.current) onClose(); }}>
+              Cancel
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -307,6 +388,47 @@ export function ChocolateBoxMacros({
   const tiles = useChocolateTiles(setKey);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const patches = useWorkspaceSelector((s) => s.appliedPathologyPatches);
+  const activeStudyId = useWorkspaceSelector((s) => s.activeStudyId);
+  const activeStudyInstanceUID = useWorkspaceSelector((s) => s.activeStudyInstanceUID);
+  const reportLocked = useWorkspaceSelector((s) => s.isFinalized || s.isFinalizing);
+  const latestReport = useRef({ setKey, disabled, onInsert });
+  latestReport.current = { setKey, disabled, onInsert };
+  const invalidated = useRef(false);
+  const [reportInvalidated, setReportInvalidated] = useState(false);
+  const openEditor = (tile: ChocolateTile | null) => {
+    const current = useWorkspace.getState();
+    invalidated.current = false;
+    setReportInvalidated(false);
+    setEditor({ key: setKey, tile, studyId: current.activeStudyId, studyInstanceUID: current.activeStudyInstanceUID });
+  };
+  useEffect(() => {
+    if (!editor) return;
+    const checkBinding = () => {
+      const current = useWorkspace.getState();
+      if (editor.key !== latestReport.current.setKey || editor.studyId !== current.activeStudyId
+        || editor.studyInstanceUID !== current.activeStudyInstanceUID) {
+        invalidated.current = true;
+        setReportInvalidated(true);
+      }
+    };
+    checkBinding();
+    // Latch invalidation even if the user switches away and back before applying.
+    return useWorkspace.subscribe(checkBinding);
+  }, [editor, setKey, activeStudyId, activeStudyInstanceUID]);
+  const reportRestriction = () => {
+    const current = useWorkspace.getState();
+    if (invalidated.current || reportInvalidated || !editor?.studyId || editor.key !== latestReport.current.setKey
+      || editor.studyId !== current.activeStudyId || editor.studyInstanceUID !== current.activeStudyInstanceUID) {
+      return "The study changed or no report is open. Reopen this editor on the current report to apply.";
+    }
+    if (latestReport.current.disabled || current.isFinalized || current.isFinalizing) {
+      return "This report is signed or locked. You can still save reusable library wording.";
+    }
+    return null;
+  };
+  // These selectors make the visible disabled state follow live store changes;
+  // reportRestriction also rechecks synchronously when a callback is invoked.
+  const applyDisabled = disabled || reportLocked || !activeStudyId;
   const activeBundleByTile = new Map<string, string>();
   for (const p of patches) {
     const bid = p.observation?.bundleId ?? "";
@@ -343,7 +465,7 @@ export function ChocolateBoxMacros({
               size="sm"
               variant="outline"
               className={`h-7 ${bundleId ? "pr-10" : "pr-6"} text-[10px] font-bold rounded-lg border shadow-sm hover:shadow-md hover:-translate-y-px transition-all ${PALETTES[i % PALETTES.length]}`}
-              disabled={disabled}
+              disabled={applyDisabled}
               onClick={() => onInsert(tile)}
               data-testid={`chocolate-box-tile-${tile.id}`}
               title={chocolateTileHoverTitle(tile)}
@@ -371,7 +493,7 @@ export function ChocolateBoxMacros({
               title={`Edit ${tile.label}`}
               onClick={(e) => {
                 e.stopPropagation();
-                setEditor({ key: setKey, tile });
+                openEditor(tile);
               }}
               data-testid={`chocolate-box-edit-${tile.id}`}
             >
@@ -382,7 +504,7 @@ export function ChocolateBoxMacros({
         })}
         <button
           type="button"
-          onClick={() => setEditor({ key: setKey, tile: null })}
+          onClick={() => openEditor(null)}
           className="inline-flex h-7 items-center gap-1 rounded-lg border-2 border-dashed border-indigo-300/80 bg-white/60 px-2 text-[10px] font-semibold text-indigo-700 hover:border-indigo-500 hover:bg-indigo-50"
           data-testid="chocolate-box-add"
           title="Add a blank macro box"
@@ -392,7 +514,18 @@ export function ChocolateBoxMacros({
           <span>Add box</span>
         </button>
       </div>
-      <MacroBoxEditor state={editor} onClose={() => setEditor(null)} />
+      <MacroBoxEditor
+        state={editor}
+        onClose={() => setEditor(null)}
+        report={{
+          disabledReason: reportRestriction(),
+          onApply: (tile) => {
+            if (reportRestriction()) return false;
+            latestReport.current.onInsert(tile);
+            return true;
+          },
+        }}
+      />
     </div>
   );
 }

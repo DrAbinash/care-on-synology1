@@ -24,7 +24,7 @@
  * and comments, because loosening the line pattern instead counts destructuring
  * READS as writes (`recomputeCopilot`, `applySelectedFormats`).
  *
- * Of the 29, twenty-two refuse through the shared predicate, three keep a named
+ * Of the 28, twenty-two refuse through the shared predicate, two keep a named
  * one-off `isFinalized` check under an allowlist that has to state why, and four
  * are the reset/hydration paths a legitimate reopen depends on. Undo and
  * `redoLastPatch` are counted through the shared `clinicalRestorePatch`
@@ -43,6 +43,14 @@
  * so there is no clinical write left for a refusal to stop. It left the
  * population with the scanner's blessing (the ratchet below), and the hold it
  * now embodies is pinned in `askFirstHoldSemantics.test.ts`.
+ *
+ * It was 29 until `applyComposerFinding` stopped holding a clinical `set()` of its
+ * own (2026-11-21, the reusable-save work): it builds the observation, then hands it
+ * to `applyPathologyOverlay` or `removeObservation`, and both of those are guarded
+ * predicate users, so it left the census with the delegation pinned rather than
+ * silently. That is why it is absent from the numbers above and present in the
+ * scanner test below — a writer that moves its write into a guarded callee is still
+ * covered, while one whose name simply stops matching is not.
  *
  * What this closes is the on-screen report diverging from the signed artifact: the
  * radiologist reads, prints or quotes a report that no longer says what was
@@ -937,7 +945,6 @@ describe("the boundary cannot regress silently", () => {
    */
   const LEGACY_IF_GUARD: Record<string, string> = {
     seedSystemNormalImpression: "one of three stacked safety refusals, the other two being clinical and not about signing",
-    applyComposerFinding: 'already returns "blocked"; its guard is the first statement',
     setObservationImpressionParticipation: "its guard is the first statement",
   };
 
@@ -1000,13 +1007,34 @@ describe("the boundary cannot regress silently", () => {
       "setLinkedStudies",            // shorthand property
       "clearLinkedStudy",            // shorthand property
       "applyMacroWithValues",        // computed [fieldTextKey(...)] key
-      "applyComposerFinding",        // single-line, key not at line start
     ]) {
       expect(writers.some((w) => w.name === name), `${name} writes clinical state and must be counted`).toBe(true);
     }
     // And the reads it must NOT count.
     for (const name of ["recomputeCopilot", "applySelectedFormats"]) {
       expect(writers.some((w) => w.name === name), `${name} only reads the clinical texts`).toBe(false);
+    }
+    // A third kind of non-writer: `applyComposerFinding` does change the report, but
+    // every clinical set() it causes is made by `applyPathologyOverlay` or
+    // `removeObservation`, both guarded, so its own body holds no payload. That is a
+    // different fact from "this only reads", and it is a fact about the shape of the
+    // code today rather than a property of the scanner — so pin the delegation
+    // itself. If it ever grows a clinical write of its own it reappears in `writers`
+    // and the ratchet above then demands a guard on it by name.
+    const cfdStart = lines.findIndex(
+      (l, i) => i > IMPL_START && i < IMPL_END && METHOD.test(l) && l.includes("applyComposerFinding"),
+    );
+    expect(cfdStart, "applyComposerFinding moved — re-measure this delegation pin").toBeGreaterThan(-1);
+    const cfdEnd = lines.findIndex((l, i) => i > cfdStart && i < IMPL_END && METHOD.test(l));
+    expect(
+      PAYLOADS.some(
+        (p) => p.line >= cfdStart && p.line < cfdEnd && (PROPERTY.test(p.arg) || COMPUTED_KEY.test(p.arg)),
+      ),
+      "applyComposerFinding now writes clinically on its own — it must be guarded by name, not assumed safe",
+    ).toBe(false);
+    const cfdBody = lines.slice(cfdStart, cfdEnd).join("\n");
+    for (const delegate of ["applyPathologyOverlay", "removeObservation"]) {
+      expect(cfdBody.includes(`get().${delegate}(`), `applyComposerFinding no longer routes through ${delegate}`).toBe(true);
     }
   });
 
@@ -1040,7 +1068,7 @@ describe("the boundary cannot regress silently", () => {
     expect(isGuarded({ name: "notAMethod", start: 0, end: 0 })).toBe(false);
     // And allowlist membership alone is not a pass — the entry still has to carry
     // its own isFinalized check in the body, or the allowlist becomes a hiding place.
-    expect(isGuarded({ name: "applyComposerFinding", start: 0, end: 0 })).toBe(false);
+    expect(isGuarded({ name: "seedSystemNormalImpression", start: 0, end: 0 })).toBe(false);
   });
   it("the mutators this boundary guards are detected as guarded", () => {
     const writers = clinicalWriters();
@@ -1059,9 +1087,9 @@ describe("the boundary cannot regress silently", () => {
     // and prose drifted: the comment read "of the 25, eighteen … four … three"
     // while these very lists held nineteen and three. A count a reviewer has to
     // recompute by hand is a count that goes stale silently.
-    expect(writers.length, "the scanner's population changed — update the header comment's split").toBe(29);
+    expect(writers.length, "the scanner's population changed — update the header comment's split").toBe(28);
     expect(guardedByPredicate.length, "header comment: this many refuse through the shared predicate").toBe(22);
-    expect(Object.keys(LEGACY_IF_GUARD).length, "header comment: this many keep a one-off isFinalized check").toBe(3);
+    expect(Object.keys(LEGACY_IF_GUARD).length, "header comment: this many keep a one-off isFinalized check").toBe(2);
     expect(Object.keys(EXEMPT).length, "header comment: this many are reset/hydration paths").toBe(4);
     for (const name of guardedByPredicate) {
       const w = writers.find((x) => x.name === name);

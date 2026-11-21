@@ -206,13 +206,15 @@ describe("a box the radiologist authors himself", () => {
 describe("editing a shipped box keeps what it carries", () => {
   // Checked out with CRLF on this repo, so normalise before slicing: an anchor
   // that does not match silently slices to "" and every assertion below it passes.
-  const editorCode = readFileSync(
-    fileURLToPath(new URL(
-      "../../components/radiology/WorkspaceQuickFindingEditor.tsx",
-      import.meta.url,
-    )),
-    "utf8",
-  ).replace(/\r\n/g, "\n");
+  // The component first, then the module its save body moved into (2026-11-21):
+  // the anchors below are unique across the pair, so the order only keeps every
+  // `indexOf` pointing at the file that still owns it.
+  const readNormalised = (rel: string) =>
+    readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8").replace(/\r\n/g, "\n");
+  const editorCode =
+    readNormalised("../../components/radiology/WorkspaceQuickFindingEditor.tsx") +
+    "\n" +
+    readNormalised("../quickFindingEditor.ts");
 
   it("saves every sentence the box was seeded with, not only the ones with an input", () => {
     // Renaming a box used to delete the sentence it wrote into the Impression,
@@ -220,10 +222,13 @@ describe("editing a shipped box keeps what it carries", () => {
     // The payload is built from the draft, so all four columns have to travel even
     // when the radiologist touched only the label.
     const body = editorCode.slice(
-      editorCode.indexOf("const body = {"),
-      editorCode.indexOf("if (!body.studyType"),
+      editorCode.indexOf("export function quickFindingLibraryPayload"),
+      editorCode.indexOf("export function quickFindingReportDraft"),
     );
     expect(body.length).toBeGreaterThan(0);
+    expect(body, "the payload builder the editor delegates to").toContain(
+      "quickFindingLibraryPayload",
+    );
     for (const column of ["findingText", "impressionText", "techniqueText", "recommendationText"]) {
       expect(body, `${column} must be in the save body`).toMatch(
         new RegExp(`${column}:\\s*draft\\.${column}`),

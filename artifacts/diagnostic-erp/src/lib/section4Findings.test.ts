@@ -413,7 +413,13 @@ describe("Section 4 — migration + API", () => {
   });
 
   it("finding editor saves studyTabId", () => {
-    const editor = read("components/radiology/WorkspaceQuickFindingEditor.tsx");
+    // The save body moved out of the component into `lib/quickFindingEditor.ts`
+    // (2026-11-21), so the pin reads the component and the module it now delegates
+    // to. Read separately, either file would pass while the other carried nothing.
+    const editor = [
+      read("components/radiology/WorkspaceQuickFindingEditor.tsx"),
+      read("lib/quickFindingEditor.ts"),
+    ].join("\n");
     expect(editor).toContain("studyTabId");
   });
 });
