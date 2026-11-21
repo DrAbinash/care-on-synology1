@@ -8,7 +8,7 @@ import {
   sitePhotosTable,
 } from "@workspace/db";
 import { portalSessionsTable, usersTable } from "@workspace/db/schema";
-import { and, eq, asc, desc, gt } from "drizzle-orm";
+import { and, eq, asc, desc, gt, sql } from "drizzle-orm";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs/promises";
@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import multer from "multer";
 import sanitizeHtml from "sanitize-html";
 import { ObjectStorageService } from "../lib/objectStorage";
+import { blockerMessage, evaluatePublish } from "../lib/sitePublishGuard";
 import {
   requireStaffAuth,
   requireStaffPermission,
@@ -290,8 +291,36 @@ websiteRouter.patch("/settings", requireStaffAuth, requireStaffPermission("/webs
   res.json(updated);
 });
 
-websiteRouter.post("/publish", requireStaffAuth, requireStaffPermission("/website"), async (_req, res) => {
+websiteRouter.post("/publish", requireStaffAuth, requireStaffPermission("/website"), async (req, res) => {
   const s = await getOrCreateSettings();
+  // Read the live-page count and the home row BEFORE the write: each page
+  // carries its own draft/published switch, so flipping the site flag used to
+  // publish an EMPTY site — visitors got a front door with nothing on it while
+  // the builder's own preview still looked complete (it reads drafts).
+  const [{ livePages }] = await db
+    .select({ livePages: sql<number>`count(*)::int` })
+    .from(sitePagesTable)
+    .where(eq(sitePagesTable.status, "published"));
+  const [homepage] = await db
+    .select({ status: sitePagesTable.status, sections: sitePagesTable.sections })
+    .from(sitePagesTable)
+    .where(eq(sitePagesTable.slug, "home"));
+  // isPublished is a claim about what a visitor will see, so it is refused when
+  // the claim would be false. A refused publish writes nothing: isPublished
+  // stays as it was and publishedRevision does not advance.
+  const decision = evaluatePublish({ livePages, homepage: homepage ?? null, contact: s });
+  if (decision.blockers.length > 0) {
+    req.log.warn(
+      { blockers: decision.blockers.map((b) => b.code), livePages },
+      "Public site publish refused",
+    );
+    res.status(400).json({
+      error: blockerMessage(decision.blockers),
+      blockers: decision.blockers,
+      warnings: decision.warnings,
+    });
+    return;
+  }
   const [updated] = await db
     .update(siteSettingsTable)
     .set({
@@ -302,7 +331,11 @@ websiteRouter.post("/publish", requireStaffAuth, requireStaffPermission("/websit
     })
     .where(eq(siteSettingsTable.id, 1))
     .returning();
-  res.json(updated);
+  req.log.info(
+    { revision: updated.publishedRevision, livePages, warnings: decision.warnings.map((w) => w.code) },
+    "Public site published",
+  );
+  res.json({ ...updated, publishedPages: livePages, warnings: decision.warnings });
 });
 
 websiteRouter.post("/unpublish", requireStaffAuth, requireStaffPermission("/website"), async (_req, res) => {
