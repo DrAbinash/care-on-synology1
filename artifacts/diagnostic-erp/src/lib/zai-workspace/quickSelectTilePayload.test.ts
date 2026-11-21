@@ -25,6 +25,9 @@ import { DEFAULT_QUICK_SELECT_TILES, lookupTilesForContext } from "./quick-selec
 import { DEFAULT_REPORT_FORMATS } from "./report-formats-library";
 import { MRI_LS_SPINE_STANDARD_NORMAL_NAME } from "./fullReportBaseline";
 import { buildReportingStudyContext } from "@/lib/reportingStudyContext";
+import { draftFromObservation, renderComposerPhrase } from "@/lib/findingComposerModel";
+import { generateStructuredFinding, parseQuestions, type StructuredFindingInput } from "@/lib/structuredFindings";
+import { reapplyInputFromPatch } from "./professionalReport";
 import { useWorkspace } from "./store";
 import type { QuickSelectTile } from "./types";
 
@@ -203,13 +206,15 @@ describe("a box the radiologist authors himself", () => {
 describe("editing a shipped box keeps what it carries", () => {
   // Checked out with CRLF on this repo, so normalise before slicing: an anchor
   // that does not match silently slices to "" and every assertion below it passes.
-  const editorCode = readFileSync(
-    fileURLToPath(new URL(
-      "../../components/radiology/WorkspaceQuickFindingEditor.tsx",
-      import.meta.url,
-    )),
-    "utf8",
-  ).replace(/\r\n/g, "\n");
+  // The component first, then the module its save body moved into (2026-11-21):
+  // the anchors below are unique across the pair, so the order only keeps every
+  // `indexOf` pointing at the file that still owns it.
+  const readNormalised = (rel: string) =>
+    readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8").replace(/\r\n/g, "\n");
+  const editorCode =
+    readNormalised("../../components/radiology/WorkspaceQuickFindingEditor.tsx") +
+    "\n" +
+    readNormalised("../quickFindingEditor.ts");
 
   it("saves every sentence the box was seeded with, not only the ones with an input", () => {
     // Renaming a box used to delete the sentence it wrote into the Impression,
@@ -217,10 +222,13 @@ describe("editing a shipped box keeps what it carries", () => {
     // The payload is built from the draft, so all four columns have to travel even
     // when the radiologist touched only the label.
     const body = editorCode.slice(
-      editorCode.indexOf("const body = {"),
-      editorCode.indexOf("if (!body.studyType"),
+      editorCode.indexOf("export function quickFindingLibraryPayload"),
+      editorCode.indexOf("export function quickFindingReportDraft"),
     );
     expect(body.length).toBeGreaterThan(0);
+    expect(body, "the payload builder the editor delegates to").toContain(
+      "quickFindingLibraryPayload",
+    );
     for (const column of ["findingText", "impressionText", "techniqueText", "recommendationText"]) {
       expect(body, `${column} must be in the save body`).toMatch(
         new RegExp(`${column}:\\s*draft\\.${column}`),
@@ -333,6 +341,80 @@ const ADOPTED_HYDRO = dbBox({
   id: 12, label: "Hydrocephalus", anatomicalSection: "Ventricles & CSF Spaces",
   findingText: "Dilatation of the ventricular system out of proportion to the sulci, suggestive of hydrocephalus.",
   impressionText: "Hydrocephalus.",
+});
+
+describe("structured Quick Select answers travel with the observation", () => {
+  const input: StructuredFindingInput = {
+    catalogKey: "qf-336",
+    label: "Midline shift",
+    questions: parseQuestions(JSON.stringify([
+      { key: "measurement", label: "Shift (mm)", type: "text", required: true },
+      { key: "side", label: "Direction", options: ["right", "left"], required: true },
+      { key: "mass_effect", label: "Mass effect", options: ["None", "subfalcine herniation"] },
+    ])),
+    values: { measurement: "6", side: "left", mass_effect: "None" },
+    templates: {
+      anatomicalSection: "Midline",
+      findingText: "There is midline shift of {measurement} mm to the {side}[ with {mass_effect}].",
+      impressionText: "Midline shift of {measurement} mm to the {side}.",
+      techniqueText: "",
+      recommendationText: "Clinical correlation.",
+    },
+    levelFromRegion: false,
+  };
+
+  function answeredBox() {
+    const rendered = generateStructuredFinding(input.templates, input.values);
+    return {
+      ...dbBox({ id: 336, label: input.label, anatomicalSection: "Midline", concept: "midline" }),
+      findingText: rendered.finding,
+      impressionText: rendered.impression,
+      techniqueText: rendered.technique,
+      recommendationText: rendered.recommendation,
+      structuredInput: structuredClone(input),
+    };
+  }
+
+  it("passes original questions, unrendered templates and null-like answers alongside rendered prose", () => {
+    const patch = quickFindingPatch(answeredBox(), { region: "Brain" }, {
+      side: "left", askedFor: ["side"],
+    });
+    expect(patch.structuredInput).toEqual(input);
+    expect(patch.incoming.findings).toBe("There is midline shift of 6 mm to the left.");
+    expect(patch.templates?.findings).toBe(patch.incoming.findings);
+    expect(patch.structuredInput?.templates.findingText).toContain("[ with {mass_effect}]");
+    expect(patch.structuredInput?.values.mass_effect).toBe("None");
+  });
+
+  it("does not invent structured answers for legacy rendered-only boxes", () => {
+    expect(quickFindingPatch(ADOPTED_HYDRO, { region: "Brain" }).structuredInput).toBeUndefined();
+  });
+
+  it("reopens in the generic composer after ledger save/reload and replay without a catalog", () => {
+    resetWorkspace();
+    const patch = quickFindingPatch(answeredBox(), { region: "Brain" }, {
+      side: "left", askedFor: ["side"],
+    });
+    expect(useWorkspace.getState().applyPathologyOverlay(patch)).toBe("applied");
+    const saved = JSON.parse(JSON.stringify(useWorkspace.getState().serializeObservationLedger()));
+    useWorkspace.setState({ appliedPathologyPatches: [] });
+    expect(useWorkspace.getState().hydrateObservationLedger(saved).ok).toBe(true);
+    const restored = useWorkspace.getState().appliedPathologyPatches.find((p) => p.id === patch.id)!;
+    expect(restored.observation?.structuredInput).toEqual(input);
+
+    const replay = reapplyInputFromPatch(restored)!;
+    expect(replay.structuredInput).toEqual(input);
+    expect(useWorkspace.getState().applyPathologyOverlay({ ...replay, replayLedgerRow: true })).toBe("applied");
+    const replayed = useWorkspace.getState().appliedPathologyPatches.find((p) => p.id === patch.id)!;
+    expect(replayed.observation?.structuredInput).toEqual(input);
+    const draft = draftFromObservation(replayed, [], "Brain");
+    expect(draft.editingId).toBe(patch.id);
+    expect(draft.catalogKey).toBe(input.catalogKey);
+    expect(draft.answers).toEqual(input.values);
+    expect(draft.entrySnapshot?.questions).toEqual(input.questions);
+    expect(draft.entrySnapshot?.findingText).toBe(input.templates.findingText);
+    expect(renderComposerPhrase(draft, draft.entrySnapshot!).findings).toBe(patch.incoming.findings);
+  });
 });
 
 describe("the payload one database box click sends", () => {

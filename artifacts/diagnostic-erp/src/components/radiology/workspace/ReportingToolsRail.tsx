@@ -1107,6 +1107,7 @@ export function ReportingToolsRail({ vm, stacked = false, onResize }: {
                             <ObservationLedgerPanel
                               patches={appliedPathologyPatches}
                               findingsText={findingsText}
+                              impressionText={impressionText}
                               selectedId={selectedObservationId}
                               keyImageCounts={keyImageCounts}
                               measurementChips={measurementChips}

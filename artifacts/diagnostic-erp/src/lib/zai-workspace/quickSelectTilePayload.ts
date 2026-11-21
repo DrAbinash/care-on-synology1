@@ -14,7 +14,7 @@ import type { AppliedPathologyPatch, PendingPathologyPatch } from "./store";
 import type { PathologyIncoming } from "../pathologyPatch";
 import { normalizeForDedupe, splitToSentences } from "../reportFieldMerge";
 import { stripUnfilledMeasurements } from "../unfilledMeasurements";
-import { parseQuestions } from "../structuredFindings";
+import { parseQuestions, type StructuredFindingInput } from "../structuredFindings";
 import {
   type QuickSelectParameterValues,
   unresolvedQuickSelectParameters,
@@ -54,6 +54,7 @@ export type ClinicalQuickFindingBox = {
    * `quickSelectBoxAsksForSide`.
    */
   questionsJson?: string | null;
+  structuredInput?: StructuredFindingInput;
   /**
    * The report section the box was AUTHORED for — the column that decides where
    * a click sends its sentence. `NOT NULL` on `radiology_quick_findings` and
@@ -256,6 +257,7 @@ export function quickFindingPatch(
     label: box.label,
     catalogId: box.id,
     properties: box.properties,
+    structuredInput: box.structuredInput,
     // The text the write produced, not the catalogue column it came from: this field
     // is what the ledger row stores, and a reopened study re-applies ledger rows.
     // Handing it the raw "largest measuring ___ mm" would bring the blank back after

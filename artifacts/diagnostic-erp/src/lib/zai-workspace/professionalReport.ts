@@ -99,6 +99,7 @@ export function reapplyInputFromPatch(
     severity: obs.severity || undefined,
     state: obs.state || undefined,
     measurement: obs.measurement || undefined,
+    structuredInput: obs.structuredInput,
     sectionsOwned: obs.sectionsOwned,
     role: obs.role,
     specificity: obs.specificity,

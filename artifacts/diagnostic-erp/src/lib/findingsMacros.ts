@@ -46,6 +46,8 @@ export type ChocolateTile = {
   custom?: boolean;
   /** Server row id when synced to radiology_chocolate_findings. */
   serverId?: number;
+  isCritical?: boolean;
+  sortOrder?: number;
   /** Explicit canonical concept (preferred). See conceptCanon/contentPacks.ts. */
   concept?: string;
   anatomicalSection?: string;
@@ -307,6 +309,35 @@ export function saveChocolateTiles(key: string, tiles: ChocolateTile[]): void {
   writeStore(store);
 }
 
+/** Build an editor draft without touching the library. Copies never inherit server identity. */
+export function chocolateTileEditorDraft(
+  original: ChocolateTile | null,
+  changes: Pick<ChocolateTile, "label" | "text"> & Partial<ChocolateTile>,
+  mode: "update" | "copy",
+): ChocolateTile {
+  const tile: ChocolateTile = {
+    ...original,
+    ...changes,
+    id: mode === "update" && original ? original.id : uid(),
+    label: changes.label.trim(),
+    text: changes.text.trim(),
+  };
+  if (mode === "copy" || !original) {
+    delete tile.serverId;
+    tile.custom = true;
+  } else {
+    tile.serverId = original.serverId;
+  }
+  // The plain-text editor cannot author bundle components. Never substitute an
+  // edited summary for the observations that the reporting callback actually uses.
+  if (original?.observations?.length) {
+    tile.text = original.text;
+    tile.impressionText = original.impressionText;
+    tile.observations = original.observations;
+  }
+  return tile;
+}
+
 export function upsertChocolateTile(
   key: string,
   input: {
@@ -319,7 +350,7 @@ export function upsertChocolateTile(
   const label = input.label.trim();
   const text = input.text.trim();
   const tiles = loadChocolateTiles(key);
-  const ownership: ChocolateOwnership = {
+  const ownership: ChocolateOwnership = Object.fromEntries(Object.entries({
     concept: input.concept,
     anatomicalSection: input.anatomicalSection,
     conflictGroup: input.conflictGroup,
@@ -327,7 +358,7 @@ export function upsertChocolateTile(
     supportsLaterality: input.supportsLaterality,
     sectionsOwned: input.sectionsOwned,
     legacyAppend: input.legacyAppend,
-  };
+  }).filter(([field]) => Object.prototype.hasOwnProperty.call(input, field)));
   if (input.id) {
     const i = tiles.findIndex((t) => t.id === input.id);
     if (i >= 0) {

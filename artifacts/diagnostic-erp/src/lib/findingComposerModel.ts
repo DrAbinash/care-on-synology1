@@ -28,7 +28,9 @@ import {
 import {
   fillStructuredTemplate,
   generateStructuredFinding,
+  missingRequired,
   parseQuestions,
+  unansweredStructuredMeasurements,
   type StructuredQuestion,
 } from "@/lib/structuredFindings";
 import type { AppliedPathologyPatch, PendingPathologyPatch } from "@/lib/zai-workspace/store";
@@ -67,6 +69,8 @@ export type FindingComposerDraft = {
   level: string;
   severity: string;
   laterality: string;
+  answers?: Record<string, string>;
+  entrySnapshot?: ComposerCatalogEntry;
   /** When editing an existing ledger row — preserve id on same-slot update. */
   editingId?: string | null;
   /** Radiologist override; default from catalog impression text presence. */
@@ -129,7 +133,7 @@ export function levelsForReportingRegion(region: string | null | undefined): str
 
 function supportsLateralityFromProperties(properties: string, questions: StructuredQuestion[]): boolean {
   if (/(^|,)\s*side\s*(,|$)/i.test(properties)) return true;
-  return questions.some((q) => /side|laterality/i.test(q.key) || /side|laterality/i.test(q.label));
+  return questions.some((q) => /^(side|laterality)$/i.test(q.key));
 }
 
 function conceptNeedsLevel(concept: string | null, region: string): boolean {
@@ -142,7 +146,7 @@ function conceptNeedsLevel(concept: string | null, region: string): boolean {
 }
 
 function conceptNeedsSeverity(concept: string | null, questions: StructuredQuestion[]): boolean {
-  if (questions.some((q) => /severity|grade/i.test(q.key))) return true;
+  if (questions.some((q) => /^(severity|grade)$/i.test(q.key))) return true;
   if (!concept) return false;
   return /canal_stenosis|foraminal_stenosis|disc_contour|root_contact|fazekas/.test(concept);
 }
@@ -316,7 +320,7 @@ export function visibleComposerControls(
 
 export function severityOptionsForEntry(entry: ComposerCatalogEntry | undefined): string[] {
   if (!entry) return [...SEVERITY_OPTIONS];
-  const q = entry.questions.find((x) => /severity|grade/i.test(x.key));
+  const q = entry.questions.find((x) => /^(severity|grade)$/i.test(x.key));
   if (q?.options.length) return q.options;
   if (entry.concept === "fazekas") return [...FAZEKAS_GRADES];
   return [...SEVERITY_OPTIONS];
@@ -324,7 +328,7 @@ export function severityOptionsForEntry(entry: ComposerCatalogEntry | undefined)
 
 export function lateralityOptionsForEntry(entry: ComposerCatalogEntry | undefined): string[] {
   if (!entry) return [...LATERALITY_SIDE_OPTIONS];
-  const q = entry.questions.find((x) => /laterality|side/i.test(x.key));
+  const q = entry.questions.find((x) => /^(laterality|side)$/i.test(x.key));
   if (q?.options.length) return q.options;
   return [...LATERALITY_SIDE_OPTIONS];
 }
@@ -354,10 +358,11 @@ export function levelOptionsForEntry(
   return fromRegion;
 }
 
-export function renderComposerPhrase(
-  draft: FindingComposerDraft,
-  entry: ComposerCatalogEntry,
-): ComposerPhrase {
+export function additionalComposerQuestions(entry: ComposerCatalogEntry): StructuredQuestion[] {
+  return entry.questions.filter((q) => !/^(level|severity|grade|laterality|side)$/i.test(q.key));
+}
+
+export function composerValues(draft: FindingComposerDraft, entry: ComposerCatalogEntry): Record<string, string> {
   const values: Record<string, string> = {
     level: draft.level || "",
     severity: draft.severity || "",
@@ -366,20 +371,42 @@ export function renderComposerPhrase(
     side: draft.laterality || "",
   };
   for (const q of entry.questions) {
-    if (values[q.key] == null || values[q.key] === "") {
-      if (q.key === "level") values[q.key] = draft.level;
-      else if (/severity|grade/i.test(q.key)) values[q.key] = draft.severity;
-      else if (/laterality|side/i.test(q.key)) values[q.key] = draft.laterality;
-      else values[q.key] = q.default || "";
-    }
+    const key = q.key.toLowerCase();
+    values[q.key] = /^(level|severity|grade|laterality|side)$/.test(key)
+      ? values[key] ?? ""
+      : draft.answers?.[q.key] ?? "";
   }
+  return values;
+}
+
+export function missingComposerAnswers(draft: FindingComposerDraft, entry: ComposerCatalogEntry): string[] {
+  const values = composerValues(draft, entry);
+  const missing = missingRequired(entry.questions, values);
+  const measurements = unansweredStructuredMeasurements(
+    [entry.findingText, draft.includeInImpression ? entry.impressionText : "", entry.techniqueText, entry.recommendationText],
+    entry.questions, values,
+  );
+  for (const { label } of measurements) if (!missing.includes(label)) missing.push(label);
+  for (const q of entry.questions) {
+    const value = values[q.key]?.trim();
+    const options = q.key.toLowerCase() === "level" ? levelOptionsForEntry(entry, draft.region) : q.options;
+    if (q.type === "select" && value && !options.includes(value) && !missing.includes(q.label)) missing.push(q.label);
+  }
+  return missing;
+}
+
+export function renderComposerPhrase(
+  draft: FindingComposerDraft,
+  entry: ComposerCatalogEntry,
+): ComposerPhrase {
+  const values = composerValues(draft, entry);
 
   let findings = "";
   let impression = "";
-  let technique = "";
-  let recommendation = "";
+  let technique = fillStructuredTemplate(entry.techniqueText, values);
+  let recommendation = fillStructuredTemplate(entry.recommendationText, values);
 
-  if (entry.questions.length > 0 && (entry.findingText.includes("{") || entry.impressionText.includes("{"))) {
+  if ([entry.findingText, entry.impressionText, entry.techniqueText, entry.recommendationText].some((text) => text.includes("{"))) {
     const generated = generateStructuredFinding(
       {
         anatomicalSection: entry.anatomicalSection,
@@ -394,9 +421,6 @@ export function renderComposerPhrase(
     impression = generated.impression;
     technique = generated.technique;
     recommendation = generated.recommendation;
-  } else if (entry.findingText.includes("{")) {
-    findings = fillStructuredTemplate(entry.findingText, values);
-    impression = fillStructuredTemplate(entry.impressionText, values);
   } else if (entry.findingText.trim()) {
     // Static catalog text — still inject level/severity when absent.
     findings = entry.findingText.trim();
@@ -445,21 +469,40 @@ export function draftFromObservation(
   const obs = patch.observation;
   const concept = obs?.concept ?? patch.ownership.concept ?? null;
   const conflictGroup = obs?.conflictGroup || patch.ownership.conflictGroup || "";
-  let entry = catalog.find((e) => e.catalogId != null && String(e.catalogId) === String(obs?.catalogId))
-    ?? catalog.find((e) => e.concept && e.concept === concept)
-    ?? catalog.find((e) => e.conflictGroup && e.conflictGroup === conflictGroup)
-    ?? catalog.find((e) => e.key === patch.id);
-
-  if (!entry && concept) {
-    entry = catalog.find((e) => e.concept === concept);
-  }
+  const saved = obs?.structuredInput;
+  const entrySnapshot: ComposerCatalogEntry | undefined = saved ? {
+    key: saved.catalogKey,
+    label: saved.label,
+    concept,
+    conflictGroup,
+    baselineReplaces: obs?.baselineReplaces || patch.ownership.baselineReplaces || "",
+    ...saved.templates,
+    questions: saved.questions,
+    supportsLaterality: obs?.supportsLaterality ?? false,
+    properties: "",
+    catalogId: typeof obs?.catalogId === "number" ? obs.catalogId : undefined,
+    levelFromRegion: saved.levelFromRegion,
+  } : undefined;
+  const entry = entrySnapshot
+    ?? (obs?.catalogId != null
+      ? catalog.find((e) => e.catalogId != null && String(e.catalogId) === String(obs.catalogId))
+      : catalog.find((e) => e.key === patch.id)
+        ?? catalog.find((e) => e.concept && e.concept === concept)
+        ?? catalog.find((e) => e.conflictGroup && e.conflictGroup === conflictGroup));
+  const savedLevel = saved?.values.level || "";
+  const side = obs?.laterality || patch.ownership.laterality || "";
 
   return {
     region: obs?.region || region,
     catalogKey: entry?.key ?? "",
-    level: obs?.level || patch.ownership.level || "",
-    severity: obs?.severity || "",
-    laterality: obs?.laterality || patch.ownership.laterality || "",
+    level: savedLevel && normalizeLevel(savedLevel) === obs?.level
+      ? savedLevel : obs?.level || savedLevel || patch.ownership.level || "",
+    severity: obs?.severity || saved?.values.severity || saved?.values.grade || "",
+    laterality: side
+      ? lateralityOptionsForEntry(entry).find((option) => normalizeLaterality(option) === side) ?? side
+      : saved?.values.laterality || saved?.values.side || "",
+    answers: { ...saved?.values },
+    entrySnapshot,
     editingId: patch.id,
     includeInImpression: observationIncludesInImpression(patch),
     findingsOverride: undefined,
@@ -586,7 +629,21 @@ export function pendingFromComposerDraft(
     supportsLaterality: entry.supportsLaterality,
     findingsText: phrase.findings,
     severity: draft.severity || undefined,
-    sectionsOwned: draft.includeInImpression ? ["findings", "impression"] : ["findings"],
+    structuredInput: {
+      catalogKey: entry.key,
+      label: entry.label,
+      questions: entry.questions,
+      values: phrase.values,
+      templates: {
+        anatomicalSection: entry.anatomicalSection,
+        findingText: entry.findingText,
+        impressionText: entry.impressionText,
+        techniqueText: entry.techniqueText,
+        recommendationText: entry.recommendationText,
+      },
+      levelFromRegion: entry.levelFromRegion,
+    },
+    sectionsOwned: (["findings", "impression", "technique", "recommendation"] as const).filter((field) => incoming[field]?.trim()),
     role: "finding",
   };
 }

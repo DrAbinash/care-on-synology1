@@ -5,6 +5,7 @@
 
 import { api } from "@/lib/fetchApi";
 import {
+  defaultsForKey,
   listedChocolateBoxSets,
   loadChocolateTiles,
   saveChocolateTiles,
@@ -55,13 +56,33 @@ function sectionsOwnedList(raw: string | undefined): ChocolateTile["sectionsOwne
   return parts.filter((p): p is NonNullable<ChocolateTile["sectionsOwned"]>[number] => allowed.has(p));
 }
 
+/** Only shipped bundle definitions can be reconstructed on another device.
+ * The endpoint has no observations field; custom bundles/copies must not be flattened.
+ */
+export function chocolateTileReuseRestriction(setKey: string, tile: ChocolateTile): string | null {
+  if (!tile.observations?.length) return null;
+  const builtin = defaultsForKey(setKey).find((candidate) => candidate.id === tile.id);
+  if (builtin?.observations?.length
+    && JSON.stringify(builtin.observations) === JSON.stringify(tile.observations)
+    && builtin.text === tile.text && builtin.impressionText === tile.impressionText) return null;
+  return "The server cannot store linked observations. Bundle copies and custom bundle saves are unavailable; use report/observation editing for report-specific changes.";
+}
+
 function serverRowToTile(row: ServerChocolateFinding): ChocolateTile {
+  const builtin = defaultsForKey(row.groupName).find((tile) => tile.id === row.clientKey);
   return {
+    // Reattach shipped components even when this device has no previous cache.
+    ...(builtin?.observations?.length ? {
+      observations: builtin.observations,
+      concept: builtin.concept,
+    } : {}),
     id: row.clientKey || `srv_${row.id}`,
     label: row.shortName,
     text: row.findingText,
     impressionText: row.impressionText ?? undefined,
     serverId: row.id,
+    isCritical: row.isCritical,
+    sortOrder: row.sortOrder,
     anatomicalSection: row.anatomicalSection || undefined,
     conflictGroup: row.conflictGroup || undefined,
     baselineReplaces: row.baselineReplaces || undefined,
@@ -86,8 +107,21 @@ function tileToServerPayload(setKey: string, tile: ChocolateTile) {
     baselineReplaces: tile.baselineReplaces ?? "",
     supportsLaterality: Boolean(tile.supportsLaterality),
     sectionsOwned: (tile.sectionsOwned ?? ["findings"]).join(","),
-    isCritical: false,
-    sortOrder: 0,
+    // Do not reset server metadata when an older cache does not carry it.
+    ...(tile.isCritical !== undefined ? { isCritical: tile.isCritical } : {}),
+    ...(tile.sortOrder !== undefined ? { sortOrder: tile.sortOrder } : {}),
+  };
+}
+
+function mergeServerTile(tile: ChocolateTile, row: ServerChocolateFinding): ChocolateTile {
+  const synced = serverRowToTile(row);
+  return {
+    ...tile,
+    ...synced,
+    id: tile.id,
+    concept: tile.concept ?? synced.concept,
+    observations: tile.observations ?? synced.observations,
+    legacyAppend: tile.legacyAppend ?? synced.legacyAppend,
   };
 }
 
@@ -105,7 +139,7 @@ export function mergeChocolateTilesWithServer(
     const row = byKey.get(t.id);
     if (!row) return { ...t };
     used.add(t.id);
-    return { ...t, ...serverRowToTile(row), id: t.id };
+    return mergeServerTile(t, row);
   });
   for (const row of forSet) {
     const key = row.clientKey || `srv_${row.id}`;
@@ -133,13 +167,15 @@ export async function upsertChocolateTileOnServer(
   setKey: string,
   tile: ChocolateTile,
 ): Promise<ChocolateTile> {
+  const restriction = chocolateTileReuseRestriction(setKey, tile);
+  if (restriction) throw new Error(restriction);
   const payload = tileToServerPayload(setKey, tile);
   if (tile.serverId) {
     const row = await api.patch<ServerChocolateFinding>(
       `/api/radiology/chocolate-findings/${tile.serverId}`,
       payload,
     );
-    return { ...tile, ...serverRowToTile(row), id: tile.id };
+    return mergeServerTile(tile, row);
   }
   // Dedupe by clientKey among existing
   const existing = await fetchChocolateFindingsFromServer({
@@ -152,11 +188,11 @@ export async function upsertChocolateTileOnServer(
       `/api/radiology/chocolate-findings/${match.id}`,
       payload,
     );
-    return { ...tile, ...serverRowToTile(row), id: tile.id };
+    return mergeServerTile(tile, row);
   }
   const row = await api.post<ServerChocolateFinding>("/api/radiology/chocolate-findings", payload);
   markChocolateServerAuthoritative();
-  return { ...tile, ...serverRowToTile(row), id: tile.id };
+  return mergeServerTile(tile, row);
 }
 
 /**

@@ -1521,6 +1521,10 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
   const [composerBanner, setComposerBanner] = useState<string | null>(null);
   const [composerQuickFindings, setComposerQuickFindings] = useState<QuickFinding[]>([]);
 
+  useEffect(() => {
+    setComposerQuickFindings(studySetup.quickSelectData?.findings ?? EMPTY_QUICK_FINDINGS);
+  }, [studySetup.quickSelectData?.findings]);
+
   const openComposerForObservation = useCallback((observationId: string) => {
     const patch = useWorkspace.getState().appliedPathologyPatches.find((p) => p.id === observationId);
     if (!patch) return;
@@ -1531,8 +1535,10 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     setComposerDraft(draftFromObservation(patch, catalog, composerRegion));
     setComposerBanner(null);
     useWorkspace.getState().setSelectedObservationId(observationId);
-    activateReportSection("findings");
-  }, [composerQuickFindings, composerRegion, activateReportSection]);
+    setActiveReportSection("findings");
+    setLastClinicalTarget("findings");
+    openReportingToolsRef.current("quick-insert", "composer");
+  }, [composerQuickFindings, composerRegion, setActiveReportSection, setLastClinicalTarget]);
 
   // Whole-report format apply bridge: region sync + autosave generation bump.
   // Format apply never mutates DICOM/ERP identity — only CARE reporting region.
@@ -2766,7 +2772,14 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
         return "refused";
       }
       const patchId = patch.id!;
-      const outcome = state.applyPathologyOverlay(patch);
+      const editing = finding.structuredInput && state.appliedPathologyPatches.some((p) => p.id === patchId);
+      const result = editing
+        ? state.applyComposerFinding({ ...patch, editingId: patchId })
+        : state.applyPathologyOverlay(patch);
+      const outcome = result === "blocked" ? "refused" : result;
+      if (result === "blocked") {
+        toast({ title: "Finding not updated", description: "Its generated text has changed. Edit the report directly to preserve those changes.", variant: "destructive" });
+      }
       const applied = useWorkspace.getState().appliedPathologyPatches.find((p) => p.id === patchId);
       if (applied) lastQuickRenderedRef.current.set(finding.id, applied.lastRendered);
       const ids = selectedQuickFindingIds(useWorkspace.getState().appliedPathologyPatches.map((p) => p.id));

@@ -85,8 +85,9 @@ describe("the strip routes a parameterised box to the structured dialog", () => 
     const start = r.indexOf("const handleFindingClick = useCallback(");
     expect(start).toBeGreaterThan(-1);
     const body = r.slice(start, r.indexOf("\n  },", start));
-    expect(body).toMatch(/findingQuestions\(f\)\.length === 0/);
-    expect(body).toMatch(/setStructuredDialog\(\{ finding: f/);
+    expect(body).toMatch(/findingQuestions\(finding\)\.length === 0/);
+    expect(body).toMatch(/setStructuredDialog\(\{ finding, editing \}/);
+    expect(body).toContain("questionsJson: JSON.stringify(saved.questions)");
   });
 });
 
@@ -181,13 +182,15 @@ describe("the answers typed into the details form own the ledger row", () => {
     expect(apply, "the answers must be read from this box's own questions")
       .toMatch(/answeredQuickSelectParams\(findingQuestions\(f\), values\)/);
     expect(apply, "the write carries them").toMatch(/onToggle\(patched, true, params\)/);
-    expect(apply, "and so does the replace-the-previous-click").toMatch(/onToggle\(f, false, params\)/);
+    expect(apply, "editing must not remove the observation before updating it").not.toMatch(/onToggle\(f, false, params\)/);
+    const clinicalUi = codeOnly(read("../hooks/radiology-workspace/useWorkspaceClinicalUi.tsx"));
+    expect(clinicalUi).toContain("state.applyComposerFinding({ ...patch, editingId: patchId })");
   });
 
   it("answers a removal from the values that made the row", () => {
     const remove = fnBody(router(), "removeStructuredFinding");
     expect(remove, "a deselect must resolve the side the box was applied at")
-      .toMatch(/answeredQuickSelectParams\(\s*findingQuestions\(f\), structuredValuesRef\.current\.get\(f\.id\),?\s*\)/);
+      .toMatch(/answeredQuickSelectParams\(\s*findingQuestions\(f\), f\.structuredInput\?\.values \?\? structuredValuesRef\.current\.get\(f\.id\),?\s*\)/);
     expect(remove).toMatch(/onToggle\(f, false, params\)/);
   });
 

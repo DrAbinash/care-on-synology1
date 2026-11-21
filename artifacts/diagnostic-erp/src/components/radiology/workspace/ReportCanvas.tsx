@@ -1115,10 +1115,17 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                     <ReportAccordionSection {...accordionProps("technique")}>
                     <TechniqueChoiceStrip
                       protocols={studySetup.quickSelectData?.protocols ?? []}
-                      studyTabs={clinicalHistoryStudyTabs}
                       selectedStudyTabId={studySetup.selectedStudyTabId}
                       selectedStudyTabName={studySetup.matchedStudyRegion}
                       activeProtocolId={studySetup.activeProtocol?.id ?? null}
+                      activeStudyId={activeStudyId}
+                      currentTechniqueText={techniqueText}
+                      readCurrentTechniqueText={() => useWorkspace.getState().techniqueText}
+                      onApplyTechnique={(text) => {
+                        const store = useWorkspace.getState();
+                        if (contentLocked || store.isFinalized || store.activeStudyId !== activeStudyId) return;
+                        store.setField("technique", text);
+                      }}
                       onSelectProtocol={(p) => studySetup.requestProtocolChange(p)}
                       techniqueMismatch={studySetup.techniqueMismatch}
                       onLoadCurrentDefault={studySetup.loadCurrentRegionDefaultTechnique}
@@ -1496,6 +1503,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                     <ObservationLedgerPanel
                       patches={appliedPathologyPatches}
                       findingsText={findingsText}
+                      impressionText={impressionText}
                       selectedId={selectedObservationId}
                       keyImageCounts={keyImageCounts}
                       measurementChips={measurementChips}

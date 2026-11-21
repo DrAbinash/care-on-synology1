@@ -6,6 +6,7 @@ import {
   resetAllChocolateBoxes,
   resetChocolateTiles,
   resolvedChocolateBoxSet,
+  saveChocolateTiles,
   upsertChocolateTile,
 } from "./findingsMacros";
 import { buildReportingStudyContext } from "./reportingStudyContext";
@@ -77,6 +78,17 @@ describe("chocolate box add / edit from the workstation", () => {
     const tile = loadChocolateTiles("brain").find((t) => t.id === "brain-infarct");
     expect(tile?.label).toBe("Acute infarct");
     expect(tile?.text).toContain("Restricted diffusion");
+  });
+
+  it("retains omitted canonical concept, ownership and bundle metadata on a label edit", () => {
+    const original = {
+      id: "custom-bundle", serverId: 19, label: "Bundle", text: "Summary", concept: "disc_height",
+      conflictGroup: "disc_height", observations: [{ findingsText: "Reduced disc height.", level: "L4-L5" }],
+    };
+    saveChocolateTiles("lumbar", [original]);
+    const saved = upsertChocolateTile("lumbar", { id: original.id, label: "Renamed", text: original.text });
+    expect(saved).toEqual({ ...original, label: "Renamed", impressionText: undefined });
+    expect(loadChocolateTiles("lumbar")[0]).toMatchObject({ ...original, label: "Renamed" });
   });
 
   it("deletes a box and can restore defaults", () => {

@@ -8,11 +8,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { QuickFinding } from "@/components/radiology/QuickFindingsPanel";
 import {
+  additionalComposerQuestions,
   buildComposerCatalog,
   emptyComposerDraft,
   findCatalogEntry,
   lateralityOptionsForEntry,
   levelOptionsForEntry,
+  missingComposerAnswers,
   pendingFromComposerDraft,
   renderComposerPhrase,
   severityOptionsForEntry,
@@ -41,10 +43,13 @@ export default function FindingComposer({
   banner = null,
   onApplied,
 }: FindingComposerProps) {
-  const catalog = useMemo(
-    () => buildComposerCatalog(quickFindings, region || draft.region),
-    [quickFindings, region, draft.region],
-  );
+  const catalog = useMemo(() => {
+    const current = buildComposerCatalog(quickFindings, region || draft.region);
+    return draft.entrySnapshot
+      ? [draft.entrySnapshot, ...current.filter((e) => e.key !== draft.entrySnapshot!.key)]
+      : current;
+  }, [quickFindings, region, draft.region, draft.entrySnapshot]);
+  const previous = useWorkspace((s) => s.appliedPathologyPatches.find((p) => p.id === draft.editingId));
   const entry = findCatalogEntry(catalog, draft.catalogKey);
   const controls = visibleComposerControls(entry, region || draft.region);
   const levels = levelOptionsForEntry(entry, region || draft.region);
@@ -87,8 +92,11 @@ export default function FindingComposer({
       catalogKey: key,
       level: keepLevel ? draft.level : "",
       severity: keepSeverity ? draft.severity : "",
-      laterality: vis.laterality ? (draft.laterality || "") : "",
+      laterality: vis.laterality && lateralityOptionsForEntry(next).includes(draft.laterality) ? draft.laterality : "",
       includeInImpression: draft.includeInImpression,
+      answers: {},
+      findingsOverride: undefined,
+      impressionOverride: undefined,
     });
   };
 
@@ -103,6 +111,11 @@ export default function FindingComposer({
     missingPicks.push(controls.grade ? "grade" : "severity");
   }
   if (controls.laterality && !draft.laterality) missingPicks.push("laterality");
+  if (entry) {
+    for (const label of missingComposerAnswers(draft, entry)) {
+      if (!missingPicks.some((pick) => pick.toLowerCase() === label.toLowerCase())) missingPicks.push(label);
+    }
+  }
 
   const submit = () => {
     if (disabled || !entry || !phrase?.findings.trim() || missingPicks.length > 0) return;
@@ -121,6 +134,7 @@ export default function FindingComposer({
   };
 
   const editing = Boolean(draft.editingId);
+  const editedTextProtected = Boolean(previous?.protected || previous?.stale || previous?.narrativeOrphan);
   const canSubmit =
     Boolean(entry && phrase?.findings.trim()) && !disabled && missingPicks.length === 0;
 
@@ -222,6 +236,42 @@ export default function FindingComposer({
         ) : null}
       </div>
 
+      {entry && additionalComposerQuestions(entry).length > 0 ? (
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2" data-testid="composer-questions">
+          {additionalComposerQuestions(entry).map((q) => (
+            <label key={q.key} className="flex min-w-0 flex-col gap-0.5 text-[10px] font-semibold text-slate-600">
+              {q.label}{q.required ? " *" : ""}
+              {q.type === "select" ? (
+                <select
+                  className="h-8 min-w-0 rounded border border-slate-200 bg-white px-1 text-[11px]"
+                  data-testid={`composer-answer-${q.key}`}
+                  disabled={disabled}
+                  value={draft.answers?.[q.key] ?? ""}
+                  onChange={(e) => set({ answers: { ...draft.answers, [q.key]: e.target.value } })}
+                >
+                  <option value="">Select…</option>
+                  {q.options.map((option) => <option key={option} value={option}>{option}</option>)}
+                </select>
+              ) : (
+                <input
+                  className="h-8 min-w-0 rounded border border-slate-200 bg-white px-1 text-[11px]"
+                  data-testid={`composer-answer-${q.key}`}
+                  disabled={disabled}
+                  value={draft.answers?.[q.key] ?? ""}
+                  onChange={(e) => set({ answers: { ...draft.answers, [q.key]: e.target.value } })}
+                />
+              )}
+            </label>
+          ))}
+        </div>
+      ) : null}
+
+      {editing && !draft.entrySnapshot ? (
+        <p className="text-[10px] text-amber-900" data-testid="composer-legacy-edit-warning">
+          This observation has no saved form. Review all answers and proposed text before updating.
+        </p>
+      ) : null}
+
       <label className="flex items-center gap-1.5 text-[10px] text-slate-700">
         <input
           type="checkbox"
@@ -233,10 +283,24 @@ export default function FindingComposer({
         Include in Impression
       </label>
 
-      {phrase?.findings ? (
-        <p className="rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-800" data-testid="composer-preview">
-          {phrase.findings}
-        </p>
+      {phrase ? (
+        <div className="space-y-1 rounded border border-slate-200 bg-white px-1.5 py-1 text-[10px] text-slate-800">
+          <p className="font-semibold">Proposed report text — apply after review</p>
+          {(["findings", "impression", "technique", "recommendation"] as const).map((field) => {
+            const before = previous?.lastRendered[field]?.trim() ?? "";
+            const after = phrase[field].trim();
+            if (!before && !after) return null;
+            return (
+              <div key={field} data-testid={`composer-proposed-${field}`}>
+                <span className="font-semibold capitalize">{field}</span>
+                {before && before !== after ? <p className="text-slate-500">Previously generated: {before}</p> : null}
+                <p data-testid={field === "findings" ? "composer-preview" : `composer-preview-${field}`}>
+                  {after || "No contribution; manually edited text is kept."}
+                </p>
+              </div>
+            );
+          })}
+        </div>
       ) : null}
 
       {entry && missingPicks.length > 0 ? (
@@ -244,8 +308,13 @@ export default function FindingComposer({
           className="rounded border border-amber-200 bg-amber-50 px-1.5 py-1 text-[10px] text-amber-900"
           data-testid="composer-missing-picks"
         >
-          Choose {missingPicks.join(", ")} — severity, level and laterality are
-          clinical claims and are never assumed.
+          Complete {missingPicks.join(", ")} — clinical answers and measurements are never assumed.
+        </p>
+      ) : null}
+
+      {editedTextProtected ? (
+        <p className="text-[10px] text-amber-900" data-testid="composer-protected-edit">
+          This observation no longer matches its generated text. Edit the report text directly; updating the form would risk overwriting your changes.
         </p>
       ) : null}
 
@@ -254,7 +323,7 @@ export default function FindingComposer({
           size="sm"
           className="h-7 text-[10px]"
           data-testid="composer-submit"
-          disabled={!canSubmit}
+          disabled={!canSubmit || editedTextProtected}
           onClick={submit}
         >
           {editing ? "Update Finding" : "Add Finding"}

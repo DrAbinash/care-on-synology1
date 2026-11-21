@@ -98,6 +98,11 @@ export const CLINICAL_RESET_FIELDS = [
   "activeMacroPrompt",
   "selectedFormatIds",
   "reportFormatPickerOpen",
+  // The editor may contain this patient's current clinical snapshot. It and
+  // the report-only confirmation must disappear on every study-reset path.
+  "saveAsFormatDialogOpen",
+  "formatEditorSession",
+  "pendingPreparedFormat",
   "confirmOverwriteOpen",
   "pendingFormatIds",
   "pendingFormatOverwrite",
@@ -216,6 +221,9 @@ export function emptyClinicalState(): ClinicalResetState {
     activeMacroPrompt: null,
     selectedFormatIds: [],
     reportFormatPickerOpen: false,
+    saveAsFormatDialogOpen: false,
+    formatEditorSession: null,
+    pendingPreparedFormat: null,
     confirmOverwriteOpen: false,
     pendingFormatIds: [],
     pendingFormatOverwrite: null,

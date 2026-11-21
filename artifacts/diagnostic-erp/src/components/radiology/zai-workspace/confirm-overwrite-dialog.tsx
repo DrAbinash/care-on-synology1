@@ -45,7 +45,8 @@ export function ConfirmOverwriteDialog() {
   const answerReplace = () => (replacement ? confirmReplacement() : confirm());
   const answerKeep = () => (replacement ? dismissReplacement() : cancel());
   const allF = useWorkspaceSelector((s) => s.reportFormats);
-  const formats = useMemo(() => allF.filter((f) => pendingIds.includes(f.id)), [allF, pendingIds]);
+  const prepared = useWorkspaceSelector((s) => s.pendingPreparedFormat);
+  const formats = useMemo(() => prepared ? [prepared.format] : allF.filter((f) => pendingIds.includes(f.id)), [allF, pendingIds, prepared]);
   const formatName = formats.length === 1 ? formats[0]!.name : null;
   const confirming = analysis?.confirmingSections ?? [];
 

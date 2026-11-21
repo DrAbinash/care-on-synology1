@@ -23,6 +23,7 @@ import {
   type InsertSource,
 } from "./reportFieldMerge";
 import type { PathologyIncoming, PathologyOwnership } from "./pathologyPatch";
+import type { StructuredFindingInput } from "./structuredFindings";
 import { fieldContainsContribution } from "./observationMatch";
 import type { ObservationAnchor } from "./observationAnchor";
 import { coerceObservationAnchor } from "./observationAnchor";
@@ -90,6 +91,7 @@ export type ObservationSlotInput = {
   state?: string | null;
   severity?: string | null;
   measurement?: string | null;
+  structuredInput?: StructuredFindingInput;
   /** Creation-time image provenance (optional; old drafts omit). */
   anchor?: ObservationAnchor | null;
   createdAt?: string | null;
@@ -110,6 +112,7 @@ export type CanonicalObservation = {
   state: string;
   severity: string;
   measurement: string;
+  structuredInput?: StructuredFindingInput;
   slotKey: string;
   source: InsertSource;
   baselineReplaces: string;
@@ -377,6 +380,7 @@ export function buildCanonicalObservation(input: ObservationSlotInput): Canonica
     state: (input.state ?? "").trim(),
     severity: (input.severity ?? "").trim(),
     measurement: (input.measurement ?? "").trim(),
+    ...(input.structuredInput ? { structuredInput: structuredClone(input.structuredInput) } : {}),
     slotKey,
     source: input.source ?? "quick-findings",
     baselineReplaces: (input.baselineReplaces ?? "").trim(),

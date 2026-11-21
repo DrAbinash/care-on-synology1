@@ -242,6 +242,10 @@ describe("the frame carries what the doors write", () => {
       "confirmOverwriteOpen", "pendingPathologyPatch", "pendingNormalReplacement",
       "pendingFormatIds", "pendingFormatOverwrite", "pendingFormatRegion",
       "pendingFormatNormalPlan", "reportFormats", "reportFormatPickerOpen",
+      // The prepared format is the same kind of slot as the four around it: the
+      // wording the dialog is about to apply, re-armed by every door that asks
+      // and nulled by every answer, so a step back has nothing to restore.
+      "pendingPreparedFormat",
       "lastMergeResult", "lastMergeFormats", "mergePreviewOpen",
       "abnormalPatternConfirm", "activeMacroPrompt",
       // Re-derived from the restored pair by undo and redo alike.

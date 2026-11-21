@@ -3,8 +3,8 @@
  * One dropdown + Edit/+ Add; fills the single Technique report field.
  */
 
-import { useMemo, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, Save, X } from "lucide-react";
 import { api, isHttpError } from "@/lib/fetchApi";
 import { useToast } from "@/hooks/use-toast";
@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import type { QuickProtocol, QuickStudyTab } from "@/components/radiology/QuickFindingsPanel";
+import type { QuickProtocol } from "@/components/radiology/QuickFindingsPanel";
 import { protocolsForStudyTabDetailed } from "@/lib/pickQuickProtocol";
 import type { TechniqueRegionMismatch } from "@/hooks/useReportingStudySetup";
 
@@ -24,23 +24,18 @@ type DuplicateProtocolError = {
   studyType?: string;
 };
 
-type TechniqueDraft = {
-  id?: number;
-  name: string;
-  studyTabId: number;
-  studyType: string;
-  techniqueText: string;
-  isDefault: boolean;
-  isActive: boolean;
-  sortOrder: number;
-};
+type TechniqueDraft = Omit<QuickProtocol, "id"> & { id?: number };
+type SaveMode = "update" | "copy";
 
 export default function TechniqueChoiceStrip({
   protocols,
-  studyTabs,
   selectedStudyTabId,
   selectedStudyTabName,
   activeProtocolId,
+  activeStudyId,
+  currentTechniqueText,
+  readCurrentTechniqueText,
+  onApplyTechnique,
   onSelectProtocol,
   techniqueMismatch,
   onLoadCurrentDefault,
@@ -49,10 +44,17 @@ export default function TechniqueChoiceStrip({
   disabled,
 }: {
   protocols: QuickProtocol[];
-  studyTabs: Pick<QuickStudyTab, "id" | "name">[];
   selectedStudyTabId: number | null;
   selectedStudyTabName: string | null;
   activeProtocolId: number | null;
+  activeStudyId: string | null;
+  currentTechniqueText: string;
+  /** Live report Technique at click time. The prop above is a debounced shell
+   * mirror; a catalogue write taken from it can be up to one debounce behind
+   * what the radiologist just typed. */
+  readCurrentTechniqueText?: () => string;
+  /** Report-only edit: the caller writes just the canonical Technique field. */
+  onApplyTechnique: (text: string) => void;
   onSelectProtocol: (protocol: QuickProtocol | null) => void;
   techniqueMismatch?: TechniqueRegionMismatch | null;
   onLoadCurrentDefault?: () => void;
@@ -67,6 +69,32 @@ export default function TechniqueChoiceStrip({
   const qc = useQueryClient();
   const [editing, setEditing] = useState<TechniqueDraft | null>(null);
   const [duplicateError, setDuplicateError] = useState<DuplicateProtocolError | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [isPending, setIsPending] = useState(false);
+  const pendingRef = useRef(false);
+  const mounted = useRef(true);
+  // New identity even for A -> B -> A. Retained handlers/completions must not
+  // reach a different study/region, or an editor reopened after signing.
+  const scopeKey = JSON.stringify([activeStudyId, selectedStudyTabId, selectedStudyTabName, !!disabled]);
+  const scopeRef = useRef({ key: scopeKey });
+  if (scopeRef.current.key !== scopeKey) scopeRef.current = { key: scopeKey };
+  const scope = scopeRef.current;
+  const latest = useRef({ disabled, isOwner });
+  latest.current = { disabled, isOwner };
+  const editorScope = useRef(scope);
+  const editingCurrent = editing && editorScope.current === scope && !disabled;
+  const canAct = () => mounted.current && !pendingRef.current
+    && !latest.current.disabled && activeStudyId != null && scopeRef.current === scope;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    setEditing(null);
+    setDuplicateError(null);
+    setSaveError(null);
+  }, [scope]);
 
   const { matched: choices, unresolvedLegacy } = useMemo(
     () =>
@@ -79,63 +107,103 @@ export default function TechniqueChoiceStrip({
     [choices],
   );
 
-  const saveMut = useMutation({
-    mutationFn: (draft: TechniqueDraft) => {
-      const body = {
-        name: draft.name.trim(),
-        studyTabId: draft.studyTabId,
-        studyType: draft.studyType,
-        techniqueText: draft.techniqueText,
-        isDefault: draft.isDefault,
-        isActive: draft.isActive,
-        sortOrder: draft.sortOrder,
-        checklistJson: "[]",
-      };
-      return draft.id
-        ? api.patch(`/api/radiology/quick-select/protocols/${draft.id}`, body)
-        : api.post("/api/radiology/quick-select/protocols", body);
-    },
-    onSuccess: (row: QuickProtocol) => {
-      void qc.invalidateQueries({ queryKey: ["radiology-quick-select"] });
+  const saveForReuse = async (mode: SaveMode) => {
+    if (!canAct() || !latest.current.isOwner || !editingCurrent || !editing.name.trim()) return;
+    if (mode === "update" && !editing.id) return;
+    // Snapshot every writable protocol field, never a server identity. A copy
+    // preserves the clinical metadata but cannot replace the region's default.
+    const body = {
+      name: editing.name.trim(),
+      studyTabId: editing.studyTabId,
+      studyType: editing.studyType,
+      modality: editing.modality,
+      checklistJson: editing.checklistJson,
+      techniqueText: editing.techniqueText,
+      normalText: editing.normalText,
+      recommendationText: editing.recommendationText,
+      requiredMeasurements: editing.requiredMeasurements,
+      isGoldStandard: editing.isGoldStandard,
+      isDefault: mode === "update" ? editing.isDefault : false,
+      isActive: editing.isActive,
+      sortOrder: editing.sortOrder,
+    };
+    pendingRef.current = true;
+    setIsPending(true);
+    setDuplicateError(null);
+    setSaveError(null);
+    try {
+      if (mode === "update") {
+        await api.patch<QuickProtocol>(`/api/radiology/quick-select/protocols/${editing.id}`, body);
+      } else {
+        await api.post<QuickProtocol>("/api/radiology/quick-select/protocols", body);
+      }
+      // A catalogue refresh failure is not a failed write: never invite a
+      // second create after the server has already accepted the first one.
+      let refreshFailed = false;
+      try {
+        await qc.invalidateQueries({ queryKey: ["radiology-quick-select"] });
+      } catch {
+        refreshFailed = true;
+      }
+      if (!mounted.current || scopeRef.current !== scope) return;
       setEditing(null);
-      setDuplicateError(null);
-      toast({ title: "Technique saved" });
-      if (row?.id) onSelectProtocol(row);
-    },
-    onError: (err: unknown) => {
+      toast({
+        title: "Technique saved for reuse",
+        description: refreshFailed
+          ? "This report was not changed. Reload the catalogue to see the saved technique."
+          : "This report was not changed.",
+      });
+    } catch (err: unknown) {
+      if (!mounted.current || scopeRef.current !== scope) return;
       if (isHttpError(err) && err.status === 409) {
-        const body = err.details as DuplicateProtocolError | undefined;
-        if (body?.code === "DUPLICATE_PROTOCOL_NAME") {
-          setDuplicateError(body);
+        const details = err.details as DuplicateProtocolError | undefined;
+        if (details?.code === "DUPLICATE_PROTOCOL_NAME") {
+          setDuplicateError(details);
           return;
         }
       }
-      toast({
-        title: "Could not save Technique",
-        description: err instanceof Error ? err.message : "Admin permission may be required.",
-        variant: "destructive",
-      });
-    },
-  });
+      setSaveError(err instanceof Error ? err.message : "Could not save Technique. Admin permission may be required.");
+    } finally {
+      pendingRef.current = false;
+      if (mounted.current) setIsPending(false);
+    }
+  };
+
+  const beginEditing = (draft: TechniqueDraft) => {
+    if (!canAct()) return;
+    editorScope.current = scope;
+    setEditing(draft);
+    setDuplicateError(null);
+    setSaveError(null);
+  };
 
   const openNew = () => {
+    if (!canAct()) return;
     if (selectedStudyTabId == null || !selectedStudyTabName) {
       toast({ title: "Select a Study / Region first", variant: "destructive" });
       return;
     }
-    setEditing({
+    beginEditing({
       name: "",
       studyTabId: selectedStudyTabId,
       studyType: selectedStudyTabName,
       techniqueText: "",
+      modality: "",
+      checklistJson: "[]",
+      normalText: "",
+      recommendationText: "",
+      requiredMeasurements: "",
+      isGoldStandard: false,
+      // The region's first technique is its default, exactly as before this
+      // editor grew a second save button. A copy never claims the slot.
       isDefault: sortedChoices.length === 0,
       isActive: true,
       sortOrder: 0,
     });
-    setDuplicateError(null);
   };
 
   const openEdit = (protocol?: QuickProtocol) => {
+    if (!canAct()) return;
     const current = protocol
       ?? sortedChoices.find((p) => p.id === activeProtocolId)
       ?? sortedChoices.find((p) => p.isDefault)
@@ -144,46 +212,53 @@ export default function TechniqueChoiceStrip({
       openNew();
       return;
     }
-    setEditing({
-      id: current.id,
-      name: current.name,
-      studyTabId: current.studyTabId ?? selectedStudyTabId ?? 0,
-      studyType: current.studyType,
-      techniqueText: current.techniqueText,
-      isDefault: current.isDefault,
-      isActive: current.isActive,
-      sortOrder: current.sortOrder,
-    });
-    setDuplicateError(null);
+    // Start with the catalogue original. Using report text is an explicit action.
+    beginEditing({ ...current });
   };
 
   const openDuplicateExisting = () => {
-    if (!duplicateError?.existingId) return;
+    if (!canAct() || !latest.current.isOwner || !duplicateError?.existingId) return;
     const existing = sortedChoices.find((p) => p.id === duplicateError.existingId)
       ?? protocols.find((p) => p.id === duplicateError.existingId);
     if (existing) openEdit(existing);
   };
 
   const saveAsVariant = () => {
-    if (!editing) return;
+    if (!canAct() || !latest.current.isOwner || !editingCurrent) return;
     setEditing({
       ...editing,
       id: undefined,
+      isDefault: false,
       name: `${editing.name.trim()} (variant)`,
     });
     setDuplicateError(null);
+    setSaveError(null);
+  };
+
+  const closeEditor = () => {
+    if (!canAct()) return;
+    setEditing(null);
+    setDuplicateError(null);
+    setSaveError(null);
+  };
+
+  const applyToReport = () => {
+    if (!canAct() || !editingCurrent) return;
+    onApplyTechnique(editing.techniqueText);
+    closeEditor();
   };
 
   return (
     <div className="space-y-1.5" data-testid="technique-choice-strip">
       <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-        <label className="inline-flex items-center gap-1 text-muted-foreground">
+        <label className="inline-flex min-w-0 max-w-full items-center gap-1 text-muted-foreground">
           <span className="font-semibold uppercase tracking-wider">Technique</span>
           <select
-            className="h-7 min-w-[12rem] max-w-[22rem] rounded border bg-background px-1.5 text-[11px] font-medium text-foreground"
+            className="h-7 min-w-0 w-full max-w-[22rem] rounded border bg-background px-1.5 text-[11px] font-medium text-foreground"
             value={activeProtocolId ?? ""}
-            disabled={disabled || sortedChoices.length === 0}
+            disabled={disabled || isPending || sortedChoices.length === 0}
             onChange={(e) => {
+              if (!canAct()) return;
               const id = Number(e.target.value);
               const p = sortedChoices.find((x) => x.id === id) ?? null;
               onSelectProtocol(p);
@@ -210,26 +285,30 @@ export default function TechniqueChoiceStrip({
             {unresolvedLegacy.length} legacy
           </span>
         ) : null}
-        {isOwner && !disabled ? (
+        {!disabled && activeStudyId != null ? (
           <>
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-0.5 rounded border border-dashed px-1.5 text-[10px] text-muted-foreground hover:border-teal-400 hover:text-teal-800"
+              className="inline-flex h-7 items-center gap-0.5 rounded border border-dashed px-1.5 text-[10px] text-muted-foreground hover:border-teal-400 hover:text-teal-800 disabled:opacity-50"
               data-testid="technique-edit"
+              disabled={isPending}
               onClick={() => openEdit()}
-              title="Edit selected Technique"
+              title="Edit Technique for this report or save for reuse"
             >
               <Pencil size={10} /> Edit
             </button>
-            <button
-              type="button"
-              className="inline-flex h-7 items-center gap-0.5 rounded border border-dashed border-teal-300/80 px-1.5 text-[10px] font-semibold text-teal-800 hover:bg-teal-50"
-              data-testid="technique-add"
-              onClick={openNew}
-              title="Add Technique for this Study Tab"
-            >
-              <Plus size={10} /> Add
-            </button>
+            {isOwner ? (
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-0.5 rounded border border-dashed border-teal-300/80 px-1.5 text-[10px] font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-50"
+                data-testid="technique-add"
+                disabled={isPending}
+                onClick={openNew}
+                title="Add Technique for this Study Tab"
+              >
+                <Plus size={10} /> Add
+              </button>
+            ) : null}
           </>
         ) : null}
       </div>
@@ -247,7 +326,8 @@ export default function TechniqueChoiceStrip({
               type="button"
               className="rounded border border-amber-400 bg-white px-1.5 py-0.5 font-semibold hover:bg-amber-100"
               data-testid="technique-load-current-default"
-              onClick={onLoadCurrentDefault}
+              disabled={isPending}
+              onClick={() => { if (canAct()) onLoadCurrentDefault(); }}
             >
               Load {techniqueMismatch.currentStudyTabName} default
             </button>
@@ -277,90 +357,134 @@ export default function TechniqueChoiceStrip({
           <button
             type="button"
             className="rounded border border-teal-500 bg-white px-1.5 py-0.5 font-semibold hover:bg-teal-100"
-            onClick={onLoadCurrentDefault}
+            disabled={isPending}
+            onClick={() => { if (canAct()) onLoadCurrentDefault(); }}
           >
             Load {selectedStudyTabName} default
           </button>
         </div>
       ) : null}
 
-      {duplicateError && editing ? (
-        <div className="rounded border border-destructive/40 bg-destructive/5 px-2 py-1.5 text-[10px] text-destructive" data-testid="technique-duplicate-error">
-          <p>{duplicateError.error ?? "A Technique with that name already exists for this Study Tab."}</p>
-          <div className="mt-1 flex flex-wrap gap-2">
-            {duplicateError.existingId ? (
-              <button type="button" className="underline font-semibold" data-testid="technique-duplicate-edit" onClick={openDuplicateExisting}>
-                Edit existing
-              </button>
-            ) : null}
-            <button type="button" className="underline font-semibold" data-testid="technique-duplicate-variant" onClick={saveAsVariant}>
-              Save as variant
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {editing && (
-        <div className="rounded-md border bg-card p-2 space-y-2 shadow-sm" data-testid="technique-editor">
-          <div className="flex items-center justify-between">
+      {editingCurrent && (
+        <div className="w-full min-w-0 max-w-3xl max-h-[65vh] overflow-y-auto rounded-md border bg-card p-2 space-y-2 shadow-sm" data-testid="technique-editor" aria-busy={isPending}>
+          <div className="flex items-center justify-between gap-2">
             <p className="text-[10px] text-muted-foreground">
-              Technique for Study Tab <strong className="text-foreground">{editing.studyType}</strong> (id {editing.studyTabId})
+              Technique for Study Tab <strong className="text-foreground">{editing.studyType}</strong>
             </p>
-            <button type="button" className="p-1 text-muted-foreground" onClick={() => setEditing(null)} aria-label="Close">
+            <button type="button" className="p-1 text-muted-foreground disabled:opacity-50" disabled={isPending} onClick={closeEditor} aria-label="Close Technique editor">
               <X size={12} />
             </button>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {isOwner ? (
             <div>
-              <Label className="text-[10px]">Name</Label>
+              <Label htmlFor="technique-library-name" className="text-[10px]">Name for reuse</Label>
               <Input
+                id="technique-library-name"
                 className="h-7 text-xs mt-0.5"
                 value={editing.name}
+                disabled={isPending}
                 onChange={(e) => {
+                  if (!canAct()) return;
                   setEditing({ ...editing, name: e.target.value });
                   setDuplicateError(null);
+                  setSaveError(null);
                 }}
                 placeholder="Standard MRI Cervical Spine"
                 data-testid="technique-editor-name"
-                autoFocus
               />
             </div>
-            <div className="flex items-end gap-3 pb-0.5">
-              <label className="inline-flex items-center gap-1.5 text-[10px]">
-                <input
-                  type="checkbox"
-                  checked={editing.isDefault}
-                  onChange={(e) => setEditing({ ...editing, isDefault: e.target.checked })}
-                />
-                Default for this Study Tab
-              </label>
-            </div>
-          </div>
+          ) : null}
           <div>
-            <Label className="text-[10px]">Technique text</Label>
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <Label htmlFor="technique-draft-text" className="text-[10px]">Technique text</Label>
+              <button
+                type="button"
+                className="text-[10px] underline disabled:opacity-50"
+                data-testid="technique-use-report-text"
+                disabled={isPending}
+                onClick={() => {
+                  if (!canAct()) return;
+                  setEditing({ ...editing, techniqueText: readCurrentTechniqueText?.() ?? currentTechniqueText });
+                  setSaveError(null);
+                }}
+              >
+                Use current report technique
+              </button>
+            </div>
             <Textarea
-              className="min-h-[64px] text-xs mt-0.5"
+              id="technique-draft-text"
+              className="min-h-[80px] max-h-[30vh] resize-y text-xs mt-0.5"
               value={editing.techniqueText}
-              onChange={(e) => setEditing({ ...editing, techniqueText: e.target.value })}
+              disabled={isPending}
+              onChange={(e) => {
+                if (!canAct()) return;
+                setEditing({ ...editing, techniqueText: e.target.value });
+                setSaveError(null);
+              }}
               placeholder="MRI examination of the cervical spine was performed…"
               data-testid="technique-editor-text"
             />
           </div>
-          <div className="flex justify-end gap-1">
-            <Button type="button" size="sm" variant="ghost" className="h-7 text-[10px]" onClick={() => setEditing(null)}>
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              className="h-7 text-[10px]"
-              disabled={!editing.name.trim() || saveMut.isPending}
-              data-testid="technique-editor-save"
-              onClick={() => saveMut.mutate(editing)}
-            >
-              <Save size={12} className="mr-1" /> Save
-            </Button>
+          {saveError ? (
+            <p role="alert" className="text-xs text-destructive" data-testid="technique-save-error">{saveError} Your edits are retained.</p>
+          ) : null}
+          {duplicateError ? (
+            <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-2 py-1.5 text-[10px] text-destructive" data-testid="technique-duplicate-error">
+              <p>{duplicateError.error ?? "A Technique with that name already exists for this Study Tab."}</p>
+              <div className="mt-1 flex flex-wrap gap-2">
+                {duplicateError.existingId ? (
+                  <button type="button" className="underline font-semibold" disabled={isPending} data-testid="technique-duplicate-edit" onClick={openDuplicateExisting}>
+                    Edit existing
+                  </button>
+                ) : null}
+                <button type="button" className="underline font-semibold" disabled={isPending} data-testid="technique-duplicate-variant" onClick={saveAsVariant}>
+                  Save as variant
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+            <div className="flex flex-wrap gap-1">
+              <Button type="button" size="sm" variant="ghost" className="h-7 text-[10px]" disabled={isPending} onClick={closeEditor}>
+                Cancel
+              </Button>
+              <Button type="button" size="sm" className="h-7 text-[10px]" disabled={isPending} data-testid="technique-editor-apply" onClick={applyToReport}>
+                Apply to this report
+              </Button>
+            </div>
+            {isOwner ? (
+              <div className="space-y-1">
+                <p className="text-[10px] font-semibold">Save for reuse <span className="font-normal text-muted-foreground">— does not change this report</span></p>
+                {editing.id ? (
+                  <label className="flex items-center gap-1.5 text-[10px]">
+                    <input
+                      type="checkbox"
+                      checked={editing.isDefault}
+                      disabled={isPending}
+                      data-testid="technique-editor-default"
+                      onChange={(e) => {
+                        if (!canAct() || !latest.current.isOwner) return;
+                        setEditing({ ...editing, isDefault: e.target.checked });
+                      }}
+                    />
+                    Default for this Study Tab (Update existing only)
+                  </label>
+                ) : null}
+                <div className="flex flex-wrap gap-1">
+                  {editing.id ? (
+                    <Button type="button" size="sm" variant="outline" className="h-7 text-[10px]" disabled={isPending || !editing.name.trim()} data-testid="technique-editor-save" onClick={() => void saveForReuse("update")}>
+                      <Save size={12} className="mr-1" /> Update existing
+                    </Button>
+                  ) : null}
+                  <Button type="button" size="sm" variant="outline" className="h-7 text-[10px]" disabled={isPending || !editing.name.trim()} data-testid="technique-editor-save-new" onClick={() => void saveForReuse("copy")}>
+                    <Plus size={12} className="mr-1" /> Save as new
+                  </Button>
+                </div>
+                <p className="text-[10px] text-muted-foreground">Use a unique name for a new copy. New copies are not defaults.</p>
+              </div>
+            ) : <p className="text-[10px] text-muted-foreground">Saving for reuse requires an administrator.</p>}
           </div>
+          {isPending ? <p role="status" className="text-xs text-muted-foreground">Saving Technique…</p> : null}
         </div>
       )}
     </div>
