@@ -15,8 +15,14 @@ import { describe, expect, it } from "vitest";
  * This pins the wiring, not the builder: buildLetterpadDemographyHtml already
  * has its own unit tests in reportDemography.test.ts.
  */
-// The panel is mounted by the live preview column since 2026-11-01 (the owner's
-// three-column decision); it was in the report accordion when this contract was written.
+// The panel is mounted by `ReportPreviewSurface` since 2026-11-20 — the same surface the
+// live preview column (2026-11-01, the owner's three-column decision) and the report
+// accordion section both mount, so the two previews are fed identically. Before that it
+// was mounted in `ReportCanvas`, and the wiring this contract guards was the column's.
+const surfaceSrc = readFileSync(
+  resolve(__dirname, "../components/radiology/workspace/ReportPreviewSurface.tsx"),
+  "utf8",
+);
 const columnSrc = readFileSync(
   resolve(__dirname, "../components/radiology/workspace/ReportLivePreviewColumn.tsx"),
   "utf8",
@@ -27,11 +33,13 @@ const panelSrc = readFileSync(
 );
 
 describe("export panel demography — identifiers reach the letterpad patch", () => {
-  it("the live preview column passes uhid, patientId and accessionNumber to the panel", () => {
+  it("the live preview surface passes uhid, patientId and accessionNumber to the panel", () => {
     // The panel's demography prop, with every identifier the patch prints.
-    expect(columnSrc).toMatch(
+    expect(surfaceSrc).toMatch(
       /demography=\{\{[\s\S]*?patientName: canonicalDemography\.patientName,[\s\S]*?uhid: canonicalDemography\.uhid,[\s\S]*?patientId: canonicalDemography\.patientId,[\s\S]*?accessionNumber: canonicalDemography\.accessionNumber,[\s\S]*?\}\}/,
     );
+    // …and the column still mounts that surface, so this wiring is what he sees.
+    expect(columnSrc).toContain("<ReportPreviewSurface vm={vm}");
   });
 
   it("the panel's preview query re-runs when an identifier changes", () => {

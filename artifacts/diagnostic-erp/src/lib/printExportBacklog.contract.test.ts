@@ -33,9 +33,10 @@ const exportShare = read("../hooks/radiology-workspace/useWorkspaceExportShare.t
 const clinicalUi = read("../hooks/radiology-workspace/useWorkspaceClinicalUi.tsx");
 const panel = read("../components/radiology/ReportExportPanel.tsx");
 const canvas = read("../components/radiology/workspace/ReportCanvas.tsx");
-// The rendered report left the accordion on 2026-11-01: it is a column beside the
-// editors now, so this is the file that mounts the panel and hands it its frozen rows.
-const previewColumn = read("../components/radiology/workspace/ReportLivePreviewColumn.tsx");
+// `ReportPreviewSurface` is the file that mounts the panel and hands it its frozen
+// rows: the column beside the editors and the report accordion section both mount it
+// (2026-11-20), so what the preview is fed is decided once, not twice.
+const previewSurface = read("../components/radiology/workspace/ReportPreviewSurface.tsx");
 const debouncedHook = read("../hooks/useDebouncedValue.ts");
 const liveMerge = read("./radiologyReportPrintLiveMerge.ts");
 
@@ -123,7 +124,7 @@ describe("cross-store ordering and dedupe — one rule, every door", () => {
   it("the preview panel derives printable identities from its frozen rows", () => {
     expect(panel).toContain("frozenKeyImageIdentities: frozenKeyImages");
     expect(panel).toContain(".filter((img) => img.includeInReport)");
-    expect(previewColumn).toContain("frozenKeyImages={frozenKeyImages}");
+    expect(previewSurface).toContain("frozenKeyImages={frozenKeyImages}");
   });
 });
 

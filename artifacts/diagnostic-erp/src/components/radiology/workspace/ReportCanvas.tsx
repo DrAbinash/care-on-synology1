@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/resizable";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import ReportExportPanel from "@/components/radiology/ReportExportPanel";
+import { ReportPreviewSurface } from "./ReportPreviewSurface";
 import { ElectronicFilmPanel } from "@/components/radiology/ElectronicFilmPanel";
 import { validateReport, computeQualityScore } from "@/lib/reportValidator";
 import FieldCareMic from "@/components/radiology/FieldCareMic";
@@ -688,6 +688,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                         ? "flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto overflow-x-hidden p-2"
                         : "flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto overflow-x-hidden p-3"
                     }
+                    style={{ containerType: "size" }}
                     data-testid="reporting-canvas-r2"
                     data-report-accordion={exclusiveReportSections ? "exclusive" : "cockpit"}
                     data-pane-focus="reporting"
@@ -714,7 +715,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                       data-testid="full-normal-starting-canvas"
                       data-expanded={startingCanvasExpanded ? "true" : "false"}
                     >
-                      <div className="flex items-center gap-1.5 px-2 py-1">
+                      <div className="flex flex-wrap items-center gap-1.5 px-2 py-1">
                         <button
                           type="button"
                           data-testid="starting-canvas-toggle"
@@ -1979,9 +1980,9 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                       onBodyActivate={() => focusClinicalEditor("impression")}
                     >
                       {impressionWarningStrip}
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-h-fit flex-1 items-stretch gap-2">
+                      <div className="flex min-h-fit min-w-0 flex-1 flex-col gap-1.5">
+                        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                           <span className="text-[10px] font-semibold uppercase text-muted-foreground">Impression</span>
                           {!contentLocked && (
                             <div className="flex items-center gap-2">
@@ -2072,10 +2073,12 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                             })}
                           </div>
                         )}
-                        <FindingsEditor field="impression" label="" minHeight="min(40vh, calc(50dvh - 260px))" fillHeight placeholder="Impression. Ctrl+I for AI impression." showGhost
-                        enableDictationBreaks
-                        onClinicalFocus={(f) => { if (f === "findings" || f === "impression") focusClinicalEditor(f); }}
-                      />
+                        <div className="flex min-h-[16rem] flex-1 flex-col">
+                          <FindingsEditor field="impression" label="" fillHeight placeholder="Impression. Ctrl+I for AI impression." showGhost
+                            enableDictationBreaks
+                            onClinicalFocus={(f) => { if (f === "findings" || f === "impression") focusClinicalEditor(f); }}
+                          />
+                        </div>
                       </div>
                       {!contentLocked && (
                         <FieldCareMic voice={voiceSession} target="impression" />
@@ -2159,7 +2162,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                             )}
                           </div>
                         )}
-                        <FindingsEditor field="recommendation" label="Recommendation" minHeight="60px" placeholder="Follow-up, referral..." showGhost />
+                        <FindingsEditor field="recommendation" label="Recommendation" minHeight="160px" placeholder="Follow-up, referral..." showGhost />
                       </div>
                       {!contentLocked && (
                         <FieldCareMic voice={voiceSession} target="recommendation" />
@@ -2266,15 +2269,33 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                         />
                       )}
                     {studyId ? <div className="mb-2"><ElectronicFilmPanel studyId={studyId} /></div> : null}
-                    {/* The rendered report and the controls that produce it left this
-                        section on 2026-11-01: they are a column of their own now
-                        (`ReportLivePreviewColumn`), beside the editors rather than
-                        underneath them. Mounted here they were only ever visible while
-                        this accordion section was open, and the two editor bodies above
-                        already floor at min(42vh, 50dvh − 200px) inside a column that
-                        does not scroll — measured at 1536x800, the Impression editor sat
-                        at y=824 of an 800px viewport with the preview pane mounted under
-                        it, entirely below the fold. */}
+                    {/* The rendered report and its controls left this section on
+                        2026-11-01 for a column of their own (`ReportLivePreviewColumn`),
+                        and the section was left holding the film strip: measured on
+                        2026-11-20 at 1366x768 it is 507px tall with exactly one child and
+                        458px of body. OWNER DECISION the same evening: keep the column —
+                        the three-column layout was his and still stands — and put the
+                        preview back here as well, because on a laptop the column is folded
+                        away by the squeeze rule and scrolling to the bottom of the report
+                        is how he reads what he is about to print.
+
+                        What makes this safe where the 2026-11-01 removal was not: this is
+                        the same `ReportPreviewSurface` the column mounts, so the two
+                        previews cannot show different paper, and it is mounted ONLY while
+                        this section is the active one. The section that holds it is
+                        `min-h-[66vh] flex-1 basis-0` and its body scrolls on its own axis,
+                        so the rendered report gets a bounded window instead of the 1,112px
+                        of content that used to push Impression below a clip with no
+                        scrollable ancestor. Measured: 2 pages and 8 pages produce the same
+                        394px panel inside a 458px body at 1366x768 — the pane's own maximum
+                        scroll stays 103px with the preview open or closed — and at
+                        1553x1600 the panel is 1,022px inside a pane that still does not
+                        scroll at all (1278/1278). */}
+                    {activeReportSection === "report" ? (
+                      <div className="flex min-h-0 flex-1 flex-col" data-report-preview-surface="section">
+                        <ReportPreviewSurface vm={vm} />
+                      </div>
+                    ) : null}
                     </ReportAccordionSection>
                   </div>
                   <ReportingStickyActionBar

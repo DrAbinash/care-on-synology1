@@ -4,6 +4,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // @ts-nocheck — Phase 4 vm bag; domain types live in clinical UI hook.
 import type { RadiologyWorkspaceVm } from "./types";
+import { REPORTING_TOOLS_MAX_PCT } from "@/lib/reportPreviewPrefs";
 import {
   ResizableHandle, ResizablePanel,
 } from "@/components/ui/resizable";
@@ -131,7 +132,11 @@ function SnippetMacroChips() {
 }
 
 
-export function ReportingToolsRail({ vm }: { vm: RadiologyWorkspaceVm }) {
+export function ReportingToolsRail({ vm, stacked = false, onResize }: {
+  vm: RadiologyWorkspaceVm;
+  stacked?: boolean;
+  onResize?: (size: number) => void;
+}) {
   const {
     _commandDispatcher,
     _handleFrictionlessSaveAndNext,
@@ -563,11 +568,12 @@ export function ReportingToolsRail({ vm }: { vm: RadiologyWorkspaceVm }) {
               {/* ONE progressive-disclosure Reporting Tools surface. */}
               <ResizablePanel
                 defaultSize={3}
-                minSize={22}
-                maxSize={48}
+                minSize={stacked ? 36 : 22}
+                maxSize={REPORTING_TOOLS_MAX_PCT}
                 collapsible
                 collapsedSize={3}
                 ref={rightPanelRef}
+                onResize={onResize}
                 onCollapse={() => setRightCollapsed(true)}
                 onExpand={() => setRightCollapsed(false)}
               >
@@ -575,13 +581,13 @@ export function ReportingToolsRail({ vm }: { vm: RadiologyWorkspaceVm }) {
                   {rightCollapsed ? (
                     <button
                       type="button"
-                      className="flex h-full w-full flex-col items-center gap-2 py-3 text-emerald-600 hover:bg-emerald-50 transition-colors"
+                      className={`flex h-full w-full items-center justify-center gap-2 text-emerald-600 hover:bg-emerald-50 transition-colors ${stacked ? "px-3" : "flex-col py-3"}`}
                       onClick={() => openReportingTools(reportingToolsTab)}
                       title="Open Reporting Tools"
                       data-testid="right-panel-expand"
                     >
                       <PanelRightOpen className="h-4 w-4" />
-                      <span className="text-[9px] font-semibold tracking-wider uppercase text-emerald-700" style={{ writingMode: "vertical-rl" }}>
+                      <span className="text-[9px] font-semibold tracking-wider uppercase text-emerald-700" style={{ writingMode: stacked ? "horizontal-tb" : "vertical-rl" }}>
                         Tools
                       </span>
                     </button>

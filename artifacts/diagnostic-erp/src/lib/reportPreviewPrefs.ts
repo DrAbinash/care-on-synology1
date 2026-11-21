@@ -48,6 +48,25 @@ export const EDITOR_MIN_PX = 560;
  *  whose defaults do not sum to 100 is re-normalised at mount — which silently reprices
  *  the width he persisted. */
 export const PREVIEW_STRIP_PCT = 3;
+export const REPORTING_TOOLS_MAX_PCT = 48;
+
+/** Stack before even the widest allowed Tools rail could squeeze the editor. */
+export function shouldStackReportingTools(groupWidthPx: number): boolean {
+  return !editorHasRoomForPreview(groupWidthPx * (100 - REPORTING_TOOLS_MAX_PCT) / 100);
+}
+
+/** Predict the resulting layout, not just a scaled copy of today's editor width. */
+export function projectedEditorWidthForPreview(
+  groupWidthPx: number,
+  currentPreviewPct: number,
+  wantedPreviewPct: number,
+  horizontalToolsPct: number,
+): number {
+  const expandedGroupWidth = groupWidthPx * (100 - wantedPreviewPct) / (100 - currentPreviewPct);
+  return shouldStackReportingTools(expandedGroupWidth)
+    ? expandedGroupWidth
+    : expandedGroupWidth * (100 - horizontalToolsPct) / 100;
+}
 
 export function clampPreviewPaneWidthPct(pct: number): number {
   if (!Number.isFinite(pct)) return DEFAULT_PREVIEW_PANE_PCT;

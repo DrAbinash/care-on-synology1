@@ -15,8 +15,6 @@ import {
   resolveViewerReportPcts, clampLeftPct, clampReportPct, clampViewerPct,
   defaultModeState,
   LEFT_COLLAPSED_PCT,
-  RIGHT_COLLAPSED_PCT,
-  VIEWER_MIN_PCT,
   LAYOUT_RATIO_TARGETS,
   withLayoutRatioPreset,
   type LayoutRatioPreset,
@@ -26,12 +24,8 @@ import {
 import { PREVIEW_OPEN_KEY, PREVIEW_WIDTH_KEY } from "@/lib/reportPreviewPrefs";
 import { AI_ASSISTANT_MINIMIZED_KEY } from "@/lib/aiAssistantPrefs";
 import {
-  isNarrowReportingViewport,
-  outerPanelPercents,
   isEmbeddedViewerFrame,
-  isPhoneReportingViewport,
   isTypingEpisodeActive,
-  shouldApplyAutomaticPaneFocus,
   shouldHandBackUnpromptedViewerFocus,
   shouldUseCompactAccordion,
   shouldUseExclusiveReportSections,
@@ -40,7 +34,6 @@ import {
   VIEWER_FOCUS_HANDBACKS_PER_EPISODE,
   viewerFocusHandbacksAfterKeystroke,
   type PaneManualOverrideState,
-  type ReportingPaneBias,
 } from "@/lib/reportingPaneFocus";
 
 export type UseWorkspaceLayoutOptions = {
@@ -67,7 +60,7 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
   const reportPanelRef = useRef<ImperativePanelHandle>(null);
   const paneManualOverrideRef = useRef<PaneManualOverrideState>({});
   const paneFocusApplyingRef = useRef(false);
-  const suppressNextModeSizeApplyRef = useRef(false);
+  const appliedToolsModeRef = useRef<WorkspaceLayoutMode | null>(null);
 
   const [viewerColumnExpanded, setViewerColumnExpanded] = useState(false);
   const [reportImagesOpen, setReportImagesOpen] = useState(false);
@@ -118,24 +111,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     if (mode === "reportFocus") setViewerColumnExpanded(false);
   }, [myUserId, modality]);
 
-  /**
-   * One-click viewer/report ratio — Balanced / Image Focus / Report Focus.
-   *
-   * The click writes a mode's remembered sizes. `applySavedModePanelSizes`,
-   * which re-runs whenever `byMode` changes, performs the resize, so there is no
-   * second resize path to keep in step, no reload, and nothing that touches the
-   * draft, the study or the autosave timers.
-   *
-   * The manual-override flag is what makes the width STAY. Focusing the clinical
-   * editor runs the automatic pane-focus, and on a constrained viewport that
-   * resizes the pair to its reporting bias; `shouldApplyAutomaticPaneFocus`
-   * returns false once the mode is marked, which is the same protection a
-   * splitter drag gets. Without it a ratio click was worth about one keystroke:
-   * measured 2026-11-17 on the pre-ruling Image Focus, which rode the
-   * `viewerFocus` MODE, that mode's 728/393 became 693/576 the moment typing
-   * started. Any later mode pick from the overflow menu passes `reenableAutoFocus`,
-   * which clears the flag and hands control back to the automatic rule.
-   */
   const applyLayoutRatioPreset = useCallback((preset: LayoutRatioPreset) => {
     const target = LAYOUT_RATIO_TARGETS[preset];
     paneManualOverrideRef.current = markPaneManualOverride(
@@ -199,44 +174,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     }
   }, []);
 
-  const applyPaneFocusSplit = useCallback((bias: ReportingPaneBias) => {
-    if (!showEmbeddedViewer) return;
-    if (paneFocusApplyingRef.current) return;
-    const pct = outerPanelPercents({
-      bias,
-      queueCollapsed: true,
-      narrow: isNarrowReportingViewport(viewportWidthPx),
-      phone: isPhoneReportingViewport(viewportWidthPx),
-    });
-    paneFocusApplyingRef.current = true;
-    leftPanelRef.current?.collapse();
-    // §4 — the Reporting Tools rail is NOT collapsed here. This path used to shut
-    // it on every focus of the clinical editor, which measured (1500x950, MRI LS
-    // Spine) as 64 visible Quick Select tiles → 0, so each box the radiologist
-    // wanted cost a second click on `right-panel-expand`. The rail is his to
-    // close; the queue and the template drawer are chrome this mode exists to
-    // clear away.
-    templatePanelRef.current?.collapse();
-    suppressNextModeSizeApplyRef.current = true;
-    // …and the width it used to hand back to the editor is taken from the viewer
-    // instead, so keeping the rail open does not narrow what he is typing into.
-    // Measured at 1500x950: rail open + no compensation = 530px Findings editor,
-    // the collapsed-rail figure was 822px. `getSize()` is the rail's live share of
-    // its own group, so a dragged-wide rail is compensated by what it actually
-    // costs, and a collapsed rail (3%) asks for nothing.
-    const railShare = rightCollapsed ? 0 : Math.max(0, Math.round(rightPanelRef.current?.getSize() ?? 0) - RIGHT_COLLAPSED_PCT);
-    requestAnimationFrame(() => {
-      try {
-        // The pair still sums to the group: what the report gains, the viewer
-        // gives, and never below the viewer's own minimum.
-        viewerPanelRef.current?.resize(Math.max(VIEWER_MIN_PCT, pct.viewer - railShare));
-        reportPanelRef.current?.resize(Math.min(100 - VIEWER_MIN_PCT, pct.report + railShare));
-      } finally {
-        paneFocusApplyingRef.current = false;
-      }
-    });
-  }, [showEmbeddedViewer, viewportWidthPx, rightCollapsed]);
-
   const applySavedModePanelSizes = useCallback((mode: WorkspaceLayoutMode) => {
     if (paneFocusApplyingRef.current) return;
     const state = layoutPrefs.byMode[mode] ?? layoutPrefs.byMode.split;
@@ -246,10 +183,14 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
       leftPanelRef.current?.expand();
       leftPanelRef.current?.resize(clampLeftPct(state.left));
     }
-    if (state.rightCollapsed) rightPanelRef.current?.collapse();
-    else {
-      rightPanelRef.current?.expand();
-      rightPanelRef.current?.resize(state.right);
+    // Outer drags and collapse persistence must not overwrite the live Tools split.
+    if (appliedToolsModeRef.current !== mode) {
+      appliedToolsModeRef.current = mode;
+      if (state.rightCollapsed) rightPanelRef.current?.collapse();
+      else {
+        rightPanelRef.current?.expand();
+        rightPanelRef.current?.resize(state.right);
+      }
     }
     requestAnimationFrame(() => {
       try {
@@ -266,122 +207,26 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     });
   }, [layoutPrefs.byMode]);
 
-  /**
-   * §4 — keeping the rail open must not cost the editor its width.
-   *
-   * Measured at 1500x950 on MRI LS Spine: with the rail open, the reading queue
-   * collapsing for reporting focus moved the Findings box 539 → 602 px, while the
-   * old behaviour (rail collapsed by the same click) gave 822 px. So the rail's
-   * share is taken back out of the viewer, which is the panel reporting focus
-   * exists to make room past — and only when the automatic pane split, which
-   * already trades viewer for report, is not going to run.
-   *
-   * Nothing is stored: `autoFocusPersistsByModeSizes` says an automatic focus must
-   * not write remembered sizes, and `paneFocusApplyingRef` keeps this resize from
-   * being read back as a manual drag.
-   */
-  const giveReportTheRailWidth = useCallback(() => {
-    if (rightCollapsed || !showEmbeddedViewer) return;
-    const railShare = Math.max(
-      0,
-      Math.round(rightPanelRef.current?.getSize() ?? 0) - RIGHT_COLLAPSED_PCT,
-    );
-    if (railShare <= 0) return;
-    const viewerSize = Math.round(viewerPanelRef.current?.getSize() ?? 0);
-    const reportSize = Math.round(reportPanelRef.current?.getSize() ?? 0);
-    if (viewerSize <= 0 || reportSize <= 0) return;
-    // The viewer keeps its own minimum; whatever is left of the rail's share
-    // simply is not taken.
-    const taken = Math.min(railShare, Math.max(0, viewerSize - VIEWER_MIN_PCT));
-    if (taken <= 0) return;
-    paneFocusApplyingRef.current = true;
-    requestAnimationFrame(() => {
-      try {
-        viewerPanelRef.current?.resize(viewerSize - taken);
-        reportPanelRef.current?.resize(reportSize + taken);
-      } finally {
-        paneFocusApplyingRef.current = false;
-      }
-    });
-  }, [rightCollapsed, showEmbeddedViewer]);
-
+  // Caret movement must not resize panes or overwrite a chosen layout.
   const enterReportingFocusMode = useCallback(() => {
-    leftPanelRef.current?.collapse();
-    // §4 — the rail is not collapsed here either. Reporting focus means "get the
-    // queue and the template drawer out of the way of the report", not "take the
-    // Quick Select boxes away from the person writing it". The rail keeps
-    // whatever state the radiologist left it in.
-    templatePanelRef.current?.collapse();
     setViewerFocus(true);
-    if (!shouldShowEmbeddedViewer(layoutMode)) setLayoutMode("split");
-    else if (layoutMode === "viewerFocus") setLayoutMode("split");
-    if (
-      showEmbeddedViewer &&
-      shouldApplyAutomaticPaneFocus({
-        constrained: exclusiveReportSections,
-        mode: "split",
-        manualOverride: paneManualOverrideRef.current,
-      })
-    ) {
-      applyPaneFocusSplit("reporting");
-    } else {
-      giveReportTheRailWidth();
-    }
     try { window.dispatchEvent(new CustomEvent("care:workspace-focus", { detail: true })); } catch { /* noop */ }
-  }, [
-    layoutMode, setLayoutMode, setViewerFocus, showEmbeddedViewer,
-    exclusiveReportSections, applyPaneFocusSplit, giveReportTheRailWidth,
-  ]);
+  }, [setViewerFocus]);
   enterReportingFocusModeRef.current = enterReportingFocusMode;
   exclusiveReportSectionsRef.current = exclusiveReportSections;
 
   const enterClinicalEditorFocus = useCallback(() => {
     enterReportingFocusMode();
-    if (!showEmbeddedViewer) return;
-    if (
-      !shouldApplyAutomaticPaneFocus({
-        constrained: true,
-        mode: layoutMode === "viewerFocus" ? "viewerFocus" : "split",
-        manualOverride: paneManualOverrideRef.current,
-      })
-    ) {
-      return;
-    }
-    if (layoutMode === "viewerFocus") setLayoutMode("split");
-    applyPaneFocusSplit("reporting");
-  }, [
-    enterReportingFocusMode, showEmbeddedViewer, layoutMode,
-    setLayoutMode, applyPaneFocusSplit,
-  ]);
+  }, [enterReportingFocusMode]);
   enterClinicalEditorFocusRef.current = enterClinicalEditorFocus;
 
   const enterViewerPaneFocus = useCallback(() => {
     if (!showEmbeddedViewer) return;
-    if (layoutMode !== "viewerFocus") setLayoutMode("viewerFocus");
     setViewerFocus(true);
-    leftPanelRef.current?.collapse();
-    if (
-      shouldApplyAutomaticPaneFocus({
-        constrained: exclusiveReportSections,
-        mode: "viewerFocus",
-        manualOverride: paneManualOverrideRef.current,
-      })
-    ) {
-      applyPaneFocusSplit("viewer");
-    } else {
-      applySavedModePanelSizes("viewerFocus");
-    }
     try { window.dispatchEvent(new CustomEvent("care:workspace-focus", { detail: true })); } catch { /* noop */ }
-  }, [
-    showEmbeddedViewer, layoutMode, setLayoutMode, setViewerFocus,
-    exclusiveReportSections, applyPaneFocusSplit, applySavedModePanelSizes,
-  ]);
+  }, [showEmbeddedViewer, setViewerFocus]);
 
   useEffect(() => {
-    if (suppressNextModeSizeApplyRef.current) {
-      suppressNextModeSizeApplyRef.current = false;
-      return;
-    }
     if (paneFocusApplyingRef.current) return;
     applySavedModePanelSizes(layoutMode);
   }, [layoutMode, applySavedModePanelSizes]);
@@ -657,7 +502,6 @@ export function useWorkspaceLayout(opts: UseWorkspaceLayoutOptions) {
     setKeyImageFilterObsId,
     viewerFocusMode,
     setViewerFocus,
-    applyPaneFocusSplit,
     applySavedModePanelSizes,
     enterReportingFocusMode,
     enterClinicalEditorFocus,

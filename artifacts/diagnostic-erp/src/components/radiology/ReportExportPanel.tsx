@@ -522,17 +522,22 @@ export default function ReportExportPanel({
               it are used at different moments. He watches the first while typing and
               touches the second once per report. */}
           {/* One control, not a private flag: the column it lives in decides whether the
-              rendered report is on screen, and the strip that reopens it is the column's. */}
-          <button
-            type="button"
-            className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground inline-flex items-center gap-1"
-            onClick={onCollapseColumn}
-            title="Hide the live rendered report column"
-            data-testid="live-preview-collapse"
-          >
-            <Eye className="h-3 w-3" />
-            Live preview ▾
-          </button>
+              rendered report is on screen, and the strip that reopens it is the column's.
+              The section copy inside the accordion passes no handler — and then renders
+              no button, because a "Live preview" toggle that folds a column somewhere off
+              this pane is a control with nothing behind it. */}
+          {onCollapseColumn ? (
+            <button
+              type="button"
+              className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground inline-flex items-center gap-1"
+              onClick={onCollapseColumn}
+              title="Hide the live rendered report column"
+              data-testid="live-preview-collapse"
+            >
+              <Eye className="h-3 w-3" />
+              Live preview ▾
+            </button>
+          ) : null}
         </div>
         <div className="flex items-center gap-1 flex-wrap">
           {/* E-13 — the last-used export format is the primary button (and stays

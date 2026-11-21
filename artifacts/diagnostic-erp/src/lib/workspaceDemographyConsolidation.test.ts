@@ -24,12 +24,20 @@ const overlays = readFileSync(
 );
 // The live preview column is part of the reporting surface since 2026-11-01: it is what
 // mounts the rendered report and its export controls, which used to sit in the canvas.
+// Since 2026-11-20 the section copy mounts the same surface, so the props — canonical
+// demography included — moved there; this blob must read the surface too, or the column
+// alone stops mentioning canonicalDemography and this contract goes red on a refactor
+// that changed nothing about what the preview prints.
 const previewColumn = readFileSync(
   resolve(ERP_SRC, "components/radiology/workspace/ReportLivePreviewColumn.tsx"),
   "utf8",
 );
+const previewSurface = readFileSync(
+  resolve(ERP_SRC, "components/radiology/workspace/ReportPreviewSurface.tsx"),
+  "utf8",
+);
 
-const workspace = `${workspacePage}\n${clinicalUi}\n${reportCanvas}\n${topBar}\n${overlays}\n${previewColumn}`;
+const workspace = `${workspacePage}\n${clinicalUi}\n${reportCanvas}\n${topBar}\n${overlays}\n${previewColumn}\n${previewSurface}`;
 /** Phase 2: combination/protocol mergeField lives in useVoiceReporting. */
 const voiceReporting = readFileSync(
   resolve(ERP_SRC, "hooks/radiology-workspace/useVoiceReporting.ts"),
