@@ -428,6 +428,8 @@ export type PendingPathologyPatch = {
   severity?: string;
   state?: string;
   measurement?: string;
+  structuredInput?: CanonicalObservation["structuredInput"];
+  replacesObservationId?: string;
   /**
    * Same-slot / composer slot-change: observation being vacated so force-confirm
    * or cancel can remap evidence (measurements / key images) onto the survivor.
@@ -935,6 +937,7 @@ function observationFromPending(
     severity: opts.severity,
     state: opts.state,
     measurement: opts.measurement,
+    structuredInput: opts.structuredInput,
     impressionText: templates.impression,
     recommendationText: templates.recommendation,
     anchor: stampAnchor,
@@ -3610,6 +3613,12 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       get().activeAnchor,
       get().studyComposition,
     );
+    const editedObservation = opts.replacesObservationId
+      ? get().appliedPathologyPatches.find((p) => p.id === opts.replacesObservationId)?.observation
+      : undefined;
+    if (editedObservation) {
+      observation = { ...mergeObservationInPlace(editedObservation, observation), anchor: editedObservation.anchor };
+    }
     // The values the substitution path below can actually resolve. `side` was
     // already gated on the observation declaring laterality; `severity` is new
     // and gated further to the Quick Select sources, so the structured-format and
@@ -3984,9 +3993,25 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       baseNarrative: ReportNarrative,
       liveRows: AppliedPathologyPatch[] = patches,
     ) => {
+      const edited = opts.replacesObservationId
+        ? get().appliedPathologyPatches.find((p) => p.id === opts.replacesObservationId)
+        : undefined;
+      const existing = { ...overlayExisting };
+      const moved = edited?.observation && observationSlotKey(edited.observation) !== observationSlotKey(observation);
+      if (edited) {
+        const held = liveContributionKeys(liveRows.filter((p) => p.id !== edited.id));
+        const fields = moved
+          ? ["findings", "impression", "technique", "recommendation"] as const
+          : ["technique", "recommendation"] as const;
+        for (const field of fields) {
+          if (edited.lastRendered[field] === overlayIncoming[field]) continue;
+          existing[field] = stripContribution(existing[field], edited.lastRendered[field], overlayProvenance[field], held).text;
+        }
+      }
       const overlayResult = overlayPathology({
-        existing: overlayExisting,
+        existing,
         incoming: overlayIncoming,
+        replacingContribution: moved ? undefined : edited?.lastRendered,
         ownership,
         provenance: overlayProvenance,
         source: opts.source,
@@ -5476,6 +5501,9 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     const existing = editingId
       ? get().appliedPathologyPatches.find((p) => p.id === editingId)
       : undefined;
+    if (existing?.protected || existing?.stale || existing?.narrativeOrphan) return "blocked";
+    if (existing && (["findings", "impression", "technique", "recommendation"] as const).some((field) =>
+      contributionProtected(existing.lastRendered[field], get().fieldProvenance[field]))) return "blocked";
 
     // Build incoming observation to compare slot keys.
     const draftId = editingId || opts.id || `composer_${Date.now().toString(36)}`;
@@ -5514,41 +5542,12 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
         // pending: vacatedObservationId rides on pendingPathologyPatch for confirmOverwriteAndApply
         return status;
       }
-      // Empty target slot: move in place (preserve id + evidence), but strip
-      // the previous generated Findings sentence first so old-level prose does
-      // not linger under the new ownership.
-      const oldFindings = (existing.lastRendered.findings ?? "").trim();
-      if (oldFindings) {
-        const stripped = stripContribution(
-          get().findingsText,
-          oldFindings,
-          get().fieldProvenance.findings,
-        );
-        if (stripped.outcome === "removed") {
-          set({ findingsText: stripped.text });
-        } else if (contributionPresent(get().findingsText, oldFindings)) {
-          // Manual / unproven — do not silently leave contradictory levels.
-          return "blocked";
-        }
-      }
-      const oldImp = (existing.lastRendered.impression ?? "").trim();
-      if (oldImp && !contributionProtected(oldImp, get().fieldProvenance.impression)) {
-        const strippedImp = stripContribution(
-          get().impressionText,
-          oldImp,
-          get().fieldProvenance.impression,
-        );
-        if (strippedImp.outcome === "removed") {
-          set({ impressionText: strippedImp.text });
-        }
-      } else if (oldImp && contributionProtected(oldImp, get().fieldProvenance.impression)) {
-        return "blocked";
-      }
     }
 
     return get().applyPathologyOverlay({
       ...opts,
       id: editingId || draftId,
+      replacesObservationId: existing?.id,
       force: opts.force,
     });
   },

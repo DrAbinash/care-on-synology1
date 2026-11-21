@@ -26,6 +26,10 @@ import {
 } from "./useReportingStudySetup";
 import { useWorkspace } from "@/lib/zai-workspace/store";
 import { emptyClinicalState } from "@/lib/zai-workspace/clinicalStateReset";
+import type { QuickFinding } from "@/components/radiology/QuickFindingsPanel";
+import { parseQuestions } from "@/lib/structuredFindings";
+import { quickFindingPatch } from "@/lib/zai-workspace/quickSelectTilePayload";
+import type { QuickSelectParameterValues } from "@/lib/zai-workspace/quickSelectParameterContract";
 
 vi.mock("@tanstack/react-query", () => {
   const tabs = [
@@ -145,6 +149,83 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useWorkspace.setState(initialStore, true);
+});
+
+describe("structured Quick Select observation metadata", () => {
+  it("saves original dialog inputs and hydrates them after remount even if the catalog changed", () => {
+    const finding: QuickFinding = {
+      id: 336, studyType: "Brain", label: "Midline shift", concept: "midline",
+      anatomicalSection: "Midline", conflictGroup: "midline shift", baselineReplaces: "",
+      findingText: "Midline shift of {measurement} mm to the {side}[ with {mass_effect}].",
+      impressionText: "Midline shift of {measurement} mm to the {side}.",
+      techniqueText: "", recommendationText: "Clinical correlation.",
+      icdCode: null, tags: "", suggests: "", properties: "", category: null,
+      sortOrder: 0, isActive: true,
+      questionsJson: JSON.stringify([
+        { key: "measurement", label: "Shift (mm)", type: "text", required: true },
+        { key: "side", label: "Direction", options: ["left", "right"], required: true },
+        { key: "mass_effect", label: "Mass effect", options: ["None", "subfalcine herniation"] },
+      ]),
+    };
+    const values = { measurement: "6", side: "left", mass_effect: "None" };
+    const toggle = vi.fn((box: QuickFinding, selected: boolean, params?: QuickSelectParameterValues) => {
+      expect(selected).toBe(true);
+      const patch = quickFindingPatch(box, { region: "Brain" }, params);
+      expect(useWorkspace.getState().applyComposerFinding({ ...patch, editingId: patch.id })).toBe("applied");
+    });
+    act(() => current.handleFindingClick(finding, new Set(), toggle));
+    act(() => current.applyStructuredDialog(values, new Set(), toggle));
+    expect(toggle).toHaveBeenCalledTimes(1);
+    const patched = toggle.mock.calls[0][0];
+    expect(patched.findingText).toBe("Midline shift of 6 mm to the left.");
+    expect(patched.structuredInput).toMatchObject({
+      catalogKey: "qf-336", label: finding.label,
+      questions: parseQuestions(finding.questionsJson), values,
+      templates: {
+        anatomicalSection: finding.anatomicalSection,
+        findingText: finding.findingText,
+        impressionText: finding.impressionText,
+        techniqueText: finding.techniqueText,
+        recommendationText: finding.recommendationText,
+      },
+    });
+    expect(patched.structuredInput?.values).not.toBe(values);
+    const saved = JSON.parse(JSON.stringify(useWorkspace.getState().serializeObservationLedger()));
+
+    // Discard all hook refs; the saved observation is the only answer source on reopen.
+    act(() => root.render(null));
+    useWorkspace.setState({ appliedPathologyPatches: [] });
+    expect(useWorkspace.getState().hydrateObservationLedger(saved).ok).toBe(true);
+    render(STUDY_A);
+    act(() => current.handleFindingClick({
+      ...finding, label: "Changed catalog label", findingText: "Changed catalog wording.", questionsJson: "[]",
+    }, new Set([finding.id]), toggle));
+    const reopened = current.structuredDialog!;
+    expect(reopened.editing).toBe(true);
+    expect(reopened.finding.findingText).toBe(finding.findingText);
+    expect(reopened.finding.label).toBe(finding.label);
+    expect(parseQuestions(reopened.finding.questionsJson)).toEqual(parseQuestions(finding.questionsJson));
+    expect(current.structuredDialogInitial(reopened)).toEqual(values);
+    expect(toggle, "opening the saved dialog must not remove/reapply its observation").toHaveBeenCalledTimes(1);
+    const before = useWorkspace.getState().appliedPathologyPatches[0]!;
+    act(() => current.applyStructuredDialog({ ...values, measurement: "8" }, new Set([finding.id]), toggle));
+    expect(toggle).toHaveBeenCalledTimes(2);
+    expect(toggle.mock.calls.every(([, selected]) => selected)).toBe(true);
+    const after = useWorkspace.getState().appliedPathologyPatches[0]!;
+    expect(after.id).toBe(before.id);
+    expect(after.observation?.createdAt).toBe(before.observation?.createdAt);
+    expect(after.observation?.structuredInput?.values.measurement).toBe("8");
+    expect(useWorkspace.getState().findingsText).toContain("8 mm");
+    expect(useWorkspace.getState().findingsText).not.toContain("6 mm");
+    act(() => useWorkspace.getState().undoLastPatch());
+    expect(useWorkspace.getState().appliedPathologyPatches[0]?.observation?.structuredInput?.values.measurement).toBe("6");
+    act(() => current.handleFindingClick(finding, new Set([finding.id]), toggle));
+    const refused = vi.fn(() => "refused" as const);
+    act(() => current.applyStructuredDialog({ ...values, measurement: "9" }, new Set([finding.id]), refused));
+    expect(current.structuredDialog).not.toBeNull();
+    expect(current.structuredDialogInitial(current.structuredDialog!)).toEqual(values);
+    expect(useWorkspace.getState().findingsText).toContain("6 mm");
+  });
 });
 
 describe("a combined examination the bill does not name is asked about", () => {

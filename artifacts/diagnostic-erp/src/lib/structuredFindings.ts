@@ -29,6 +29,39 @@ export type StructuredQuestion = {
   sortOrder: number;
 };
 
+export type StructuredFindingInput = {
+  catalogKey: string;
+  label: string;
+  questions: StructuredQuestion[];
+  values: Record<string, string>;
+  templates: {
+    anatomicalSection: string;
+    findingText: string;
+    impressionText: string;
+    techniqueText: string;
+    recommendationText: string;
+  };
+  levelFromRegion?: boolean;
+};
+
+export function coerceStructuredFindingInput(raw: unknown): StructuredFindingInput | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const input = raw as StructuredFindingInput;
+  if (typeof input.catalogKey !== "string" || typeof input.label !== "string"
+    || !Array.isArray(input.questions) || !input.values || typeof input.values !== "object"
+    || !input.templates || typeof input.templates !== "object") return undefined;
+  const keys = ["anatomicalSection", "findingText", "impressionText", "techniqueText", "recommendationText"] as const;
+  if (keys.some((key) => typeof input.templates[key] !== "string")) return undefined;
+  return {
+    catalogKey: input.catalogKey,
+    label: input.label,
+    questions: parseQuestions(JSON.stringify(input.questions)),
+    values: Object.fromEntries(Object.entries(input.values).filter(([, value]) => typeof value === "string")),
+    templates: Object.fromEntries(keys.map((key) => [key, input.templates[key]])) as StructuredFindingInput["templates"],
+    levelFromRegion: input.levelFromRegion === true,
+  };
+}
+
 /** Values treated as "absent" — they drop their optional clause and render as
  *  empty in a bare {key}. Case-insensitive. */
 const NULLISH = new Set(["", "normal", "none", "nil", "no", "n/a", "na", "-", "absent", "not seen", "unremarkable"]);

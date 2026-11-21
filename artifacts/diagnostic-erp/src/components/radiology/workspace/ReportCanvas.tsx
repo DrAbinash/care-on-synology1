@@ -1496,6 +1496,7 @@ export function ReportCanvas({ vm, editorColumnRef }: { vm: RadiologyWorkspaceVm
                     <ObservationLedgerPanel
                       patches={appliedPathologyPatches}
                       findingsText={findingsText}
+                      impressionText={impressionText}
                       selectedId={selectedObservationId}
                       keyImageCounts={keyImageCounts}
                       measurementChips={measurementChips}

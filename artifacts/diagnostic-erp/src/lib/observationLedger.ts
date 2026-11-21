@@ -26,6 +26,7 @@ import {
   type ObservationSlotInput,
 } from "./observationSlot";
 import { coerceObservationAnchor } from "./observationAnchor";
+import { coerceStructuredFindingInput } from "./structuredFindings";
 import {
   filterRestorableBaselines,
   insertAtCanonicalPosition,
@@ -515,6 +516,7 @@ function coerceLedgerPatch(raw: unknown): LedgerPatch | null {
   const obs = row.observation;
   const observation: CanonicalObservation = {
     ...obs,
+    structuredInput: coerceStructuredFindingInput(obs.structuredInput),
     role: coerceObservationRole((obs as { role?: unknown }).role),
     specificity: coerceObservationSpecificity((obs as { specificity?: unknown }).specificity),
     ...(coerceObservationAnchor((obs as { anchor?: unknown }).anchor)

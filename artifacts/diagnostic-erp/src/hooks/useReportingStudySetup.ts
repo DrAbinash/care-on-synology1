@@ -41,6 +41,7 @@ import { documentedCoverageCeiling, planRegionTransition, regionTransitionActor,
 import type { StudyScopeProposal } from "@/lib/studyRegion";
 import { resolvedChocolateBoxSet, type ChocolateBoxSet } from "@/lib/findingsMacros";
 import { useWorkspace } from "@/lib/zai-workspace/store";
+import type { QuickToggleOutcome } from "@/lib/zai-workspace/quickSelectTilePayload";
 import type { InsertSource } from "@/lib/reportFieldMerge";
 import { resolveChocolateOwnership } from "@/lib/chocolateMacroOwnership";
 import type { ChocolateTile } from "@/lib/findingsMacros";
@@ -698,16 +699,27 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
     onToggle: (finding: QuickFinding, nowSelected: boolean) => void,
   ) => {
     if (disabled) return;
-    if (findingQuestions(f).length === 0) {
-      onToggle(f, !selectedIds.has(f.id));
+    const editing = selectedIds.has(f.id);
+    const saved = editing ? useWorkspace.getState().appliedPathologyPatches
+      .find((p) => p.id === `qf-${f.id}`)?.observation?.structuredInput : undefined;
+    // The observation owns the answered form, including its original template snapshot.
+    const finding: QuickFinding = saved ? {
+      ...f,
+      ...saved.templates,
+      label: saved.label,
+      questionsJson: JSON.stringify(saved.questions),
+      structuredInput: saved,
+    } : f;
+    if (findingQuestions(finding).length === 0) {
+      onToggle(finding, !editing);
       return;
     }
-    setStructuredDialog({ finding: f, editing: selectedIds.has(f.id) });
+    setStructuredDialog({ finding, editing });
   }, [disabled, findingQuestions]);
 
   const structuredDialogInitial = useCallback((dlg: { finding: QuickFinding; editing: boolean }) => {
     const questions = findingQuestions(dlg.finding);
-    const existing = structuredValuesRef.current.get(dlg.finding.id);
+    const existing = dlg.finding.structuredInput?.values ?? structuredValuesRef.current.get(dlg.finding.id);
     const memory = dlg.editing && existing ? existing : sessionMemoryRef.current;
     return structuredInitialValues(questions, memory);
   }, [findingQuestions]);
@@ -751,10 +763,10 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
       finding: QuickFinding,
       nowSelected: boolean,
       params?: QuickSelectParameterValues,
-    ) => void,
+    ) => QuickToggleOutcome | void,
   ) => {
     const dlg = structuredDialog;
-    if (!dlg) return;
+    if (!dlg || (dlg.editing && !selectedIds.has(dlg.finding.id))) return;
     const f = dlg.finding;
     // A sentence that puts a unit directly after a slot is asking for a number,
     // whether or not the authoring form ticked `required`. Refuse before anything
@@ -769,10 +781,6 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
       announceQuickSelectMeasurementRefusal(missingMeasurement, f.label);
       return;
     }
-    sessionMemoryRef.current = { ...sessionMemoryRef.current, ...values };
-    structuredValuesRef.current.set(f.id, values);
-    setStructuredDialog(null);
-
     const generated = generateStructuredFinding(f, values);
     const patched: QuickFinding = {
       ...f,
@@ -780,11 +788,30 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
       impressionText: generated.impression ?? "",
       techniqueText: generated.technique ?? "",
       recommendationText: generated.recommendation ?? "",
+      structuredInput: {
+        catalogKey: f.structuredInput?.catalogKey ?? `qf-${f.id}`,
+        label: f.label,
+        questions: findingQuestions(f),
+        values: { ...values },
+        templates: {
+          anatomicalSection: f.anatomicalSection,
+          findingText: f.findingText,
+          impressionText: f.impressionText,
+          techniqueText: f.techniqueText,
+          recommendationText: f.recommendationText,
+        },
+        levelFromRegion: f.structuredInput?.levelFromRegion,
+      },
     };
     const params = answeredQuickSelectParams(findingQuestions(f), values);
-    if (selectedIds.has(f.id)) onToggle(f, false, params);
-    onToggle(patched, true, params);
-  }, [structuredDialog, setters, answeredQuickSelectParams, findingQuestions]);
+    const outcome = onToggle(patched, true, params);
+    if (outcome === "refused") return;
+    if (outcome !== "pending") {
+      sessionMemoryRef.current = { ...sessionMemoryRef.current, ...values };
+      structuredValuesRef.current.set(f.id, values);
+    }
+    setStructuredDialog(null);
+  }, [structuredDialog, answeredQuickSelectParams, findingQuestions]);
 
   const removeStructuredFinding = useCallback((
     f: QuickFinding,
@@ -797,7 +824,7 @@ export function useReportingStudySetup(args: UseReportingStudySetupArgs) {
   ) => {
     setStructuredDialog(null);
     const params = answeredQuickSelectParams(
-      findingQuestions(f), structuredValuesRef.current.get(f.id),
+      findingQuestions(f), f.structuredInput?.values ?? structuredValuesRef.current.get(f.id),
     );
     if (selectedIds.has(f.id)) onToggle(f, false, params);
     else structuredValuesRef.current.delete(f.id);

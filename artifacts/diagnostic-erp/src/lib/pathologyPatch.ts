@@ -530,6 +530,7 @@ function placeAfterRenderedContribution(
 export function applyPathologyPatch(opts: {
   existing: ReportNarrative;
   incoming: PathologyIncoming;
+  replacingContribution?: PathologyIncoming;
   ownership: PathologyOwnership;
   provenance?: NarrativeProvenance;
   source?: InsertSource;
@@ -640,6 +641,9 @@ export function applyPathologyPatch(opts: {
     const incomingKeys = new Set(
       splitToSentences(incoming ?? "").map((s) => normalizeForDedupe(s)).filter(Boolean),
     );
+    const replacingKeys = new Set(
+      splitToSentences(opts.replacingContribution?.[field] ?? "").map(normalizeForDedupe).filter(Boolean),
+    );
     const incomingOrgans = new Set<string>();
     if (!structured) {
       for (const a of ANATOMY_ALIASES) {
@@ -655,6 +659,8 @@ export function applyPathologyPatch(opts: {
       // because the ledger still says the finding was reported.
       if (protectedKeys?.has(normalizeForDedupe(unit))
         || protectedKeys?.has(normalizeForDedupe(probe))) return false;
+      if (replacingKeys.has(normalizeForDedupe(unit))
+        || replacingKeys.has(normalizeForDedupe(probe))) return true;
       // A withheld sentence is not this claim's to take: the incoming no longer
       // carries it, so owning a page copy here would delete it with no replacement.
       if (withheldKeys?.has(normalizeForDedupe(unit))
@@ -707,6 +713,8 @@ export function applyPathologyPatch(opts: {
         // `L4-L5: …no herniation…` is reachable by the L4-L5 tile even when the
         // clause itself does not repeat the level.
         const probe = prefix ? `${prefix} ${u}` : u;
+        const replacingOwn = replacingKeys.has(normalizeForDedupe(u))
+          || replacingKeys.has(normalizeForDedupe(probe));
         // A section heading is the same kind of fact for a document written as a
         // document: "Maintained." under "Grey-White Differentiation:" IS that
         // section's claim, and a box whose sentence reports a loss of grey-white
@@ -750,7 +758,7 @@ export function applyPathologyPatch(opts: {
         // their contradicted normal would print a denial above the finding it denies —
         // the worse failure of the two directions.
         const boxSection = (opts.ownership.anatomicalSection ?? "").trim();
-        if (boxSection && headingAnatomy.length > 0
+        if (!replacingOwn && boxSection && headingAnatomy.length > 0
           && !headingAnatomy.some((a) => keys.includes(a))
           && !declaresThisBaseline(baseline, ownProbe)) {
           keep.push(u);
@@ -790,7 +798,7 @@ export function applyPathologyPatch(opts: {
           keep.push(u);
           continue;
         }
-        replacedSentences.push(probe);
+        if (!replacingOwn) replacedSentences.push(probe);
         if (replacementSlot < 0) replacementSlot = keptLines.length;
       }
       if (keep.length === 0) continue;

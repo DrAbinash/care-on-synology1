@@ -1,14 +1,32 @@
 import { useState } from "react";
 import type { AppliedPathologyPatch } from "@/lib/zai-workspace/store";
 import { formatAnchorChip } from "@/lib/observationAnchor";
-import { normalizeForDedupe } from "@/lib/reportFieldMerge";
 import { observationIncludesInImpression } from "@/lib/findingComposerModel";
 
 export type CanvasViewMode = "narrative" | "split" | "ledger";
 
+export function hasFullObservationContribution(reportText: string, contribution: string | undefined): boolean {
+  const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
+  const expected = normalize(contribution ?? "").replace(/[.!?]$/, "").trim();
+  if (!expected) return false;
+  // Allow wrapping within the full contribution, preserving decimals, units and wording.
+  const escaped = expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+");
+  const horizontalSpace = "[^\\S\\r\\n]*";
+  // Only a standalone, unqualified heading supplies a new boundary. A bare newline
+  // (e.g. "No\nleft nodule") or an arbitrary inline colon must not allow a suffix match.
+  const qualifiers = "no|not|without|absent|absence|right|left|bilateral";
+  const heading = `(?:^|[\\r\\n])${horizontalSpace}(?![^:\\r\\n]*\\b(?:${qualifiers})\\b)[a-z][a-z /&()-]*:${horizontalSpace}[\\r\\n]+\\s*`;
+  const start = `(?:^|[.!?]\\s+|${heading})`;
+  const vertebra = "(?:c[1-7]|[td](?:1[0-2]|[1-9])|l[1-5]|s[1-5])";
+  const levelPrefix = `${vertebra}(?:${horizontalSpace}[-–]${horizontalSpace}${vertebra})?${horizontalSpace}:\\s*`;
+  return new RegExp(`${start}(?:${levelPrefix})?${escaped}(?=$|[.!?](?:\\s|$))`)
+    .test(reportText.toLowerCase().trim());
+}
+
 export function ObservationLedgerPanel({
   patches,
   findingsText,
+  impressionText,
   selectedId,
   onSelect,
   keyImageCounts,
@@ -21,6 +39,7 @@ export function ObservationLedgerPanel({
 }: {
   patches: AppliedPathologyPatch[];
   findingsText: string;
+  impressionText: string;
   selectedId?: string | null;
   onSelect: (id: string | null) => void;
   /** Map observationId → attached frozen key image count. */
@@ -47,11 +66,8 @@ export function ObservationLedgerPanel({
           patches.map((p) => {
             const obs = p.observation;
             const active = selectedId === p.id;
-            const inNarrative = Boolean(
-              p.lastRendered.findings
-              && findingsText
-              && findingsText.toLowerCase().includes((p.lastRendered.findings ?? "").slice(0, 40).toLowerCase()),
-            );
+            const findingsLinked = hasFullObservationContribution(findingsText, p.lastRendered.findings);
+            const impressionLinked = hasFullObservationContribution(impressionText, p.lastRendered.impression);
             const imgCount = keyImageCounts?.[p.id] ?? 0;
             const measChip = measurementChips?.[p.id];
             const inImpression = observationIncludesInImpression(p);
@@ -139,7 +155,18 @@ export function ObservationLedgerPanel({
                     <span>src: {p.source}</span>
                     {p.protected ? <span className="text-violet-700">MANUAL</span> : null}
                     {p.stale ? <span className="text-amber-700">STALE</span> : null}
-                    {inNarrative ? <span className="text-emerald-700">WIRED</span> : <span>PARTIAL</span>}
+                    <span
+                      className={findingsLinked ? "text-emerald-700" : "text-amber-700"}
+                      data-testid={`ledger-findings-link-${p.id}`}
+                    >
+                      Findings: {findingsLinked ? "linked" : p.lastRendered.findings?.trim() ? "missing/changed" : "no generated text"}
+                    </span>
+                    <span
+                      className={impressionLinked ? "text-emerald-700" : "text-amber-700"}
+                      data-testid={`ledger-impression-link-${p.id}`}
+                    >
+                      Impression: {impressionLinked ? "linked" : p.lastRendered.impression?.trim() ? "missing/changed" : "no generated text"}
+                    </span>
                     {active ? <span className="text-sky-700">SELECTED</span> : null}
                   </div>
                   {obs?.anchor ? (
@@ -149,9 +176,16 @@ export function ObservationLedgerPanel({
                     <p className="mt-0.5 line-clamp-2 text-[9px] text-slate-700">{p.lastRendered.findings}</p>
                   ) : null}
                 </button>
+                <details className="mt-1 text-[9px] text-slate-700">
+                  <summary className="cursor-pointer">Generated Impression</summary>
+                  <p className="mt-0.5 whitespace-pre-wrap" data-testid={`ledger-generated-impression-${p.id}`}>
+                    {p.lastRendered.impression?.trim() ? p.lastRendered.impression : "No generated Impression text."}
+                  </p>
+                </details>
                 <div className="mt-1 flex flex-wrap items-center gap-2">
                   <label
                     className="inline-flex items-center gap-1 text-[9px] text-slate-700"
+                    title="Controls participation; text link status is shown separately above."
                     onClick={(e) => e.stopPropagation()}
                   >
                     <input
@@ -161,7 +195,7 @@ export function ObservationLedgerPanel({
                       checked={inImpression}
                       onChange={(e) => onToggleImpression?.(p.id, e.target.checked)}
                     />
-                    Impression
+                    Include in Impression
                   </label>
                   {onEdit ? (
                     <button
@@ -225,12 +259,8 @@ export function deriveObservationBadges(p: AppliedPathologyPatch, findingsText: 
   if (p.source === "macro") badges.push("MACRO");
   if (p.source === "companion") badges.push("MEASUREMENT");
   const frag = (p.lastRendered.findings ?? "").trim();
-  if (frag && findingsText.includes(frag.slice(0, Math.min(48, frag.length)))) {
-    badges.push("WIRED");
-  } else if (frag) {
-    const key = normalizeForDedupe(frag).slice(0, 24);
-    if (key && normalizeForDedupe(findingsText).includes(key)) badges.push("WIRED");
-    else badges.push("PARTIAL");
+  if (frag) {
+    badges.push(hasFullObservationContribution(findingsText, frag) ? "WIRED" : "PARTIAL");
   }
   return badges;
 }

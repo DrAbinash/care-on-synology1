@@ -15,7 +15,7 @@ import { Zap, Settings2, Star, Ruler, Lightbulb, Search, SlidersHorizontal, Chec
 import { Link } from "wouter";
 import type { Side } from "@/lib/sideSwap";
 import { EMPTY_INSTANCE, type AbnormalityInstance } from "@/lib/abnormalityEngine";
-import { parseQuestions } from "@/lib/structuredFindings";
+import { parseQuestions, type StructuredFindingInput } from "@/lib/structuredFindings";
 import { computeChecklistStatus, summarizeChecklist, parseChecklist } from "@/lib/checklistEngine";
 import { filterRegionNamesForModality, matchStudyRegion } from "@/lib/studyRegion";
 import { contentStudyTypes } from "@/lib/reportingStudyContext";
@@ -89,6 +89,7 @@ export type QuickFinding = {
   // Phase 6.2 Structured Finding Assistant: JSON question definitions. Non-empty
   // → clicking opens a dialog to collect values before generating the text.
   questionsJson: string;
+  structuredInput?: StructuredFindingInput;
   sortOrder: number;
   isActive: boolean;
   // ── Factory provenance (set by the API's toWireBox on every box) ────────────

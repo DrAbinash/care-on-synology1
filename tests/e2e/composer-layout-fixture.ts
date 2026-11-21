@@ -3,6 +3,19 @@ import type { BrowserContext } from "@playwright/test";
 export const STUDY_ID = 900001;
 export const DRAFT_ID = 900101;
 export type ComposerStudyContext = "chest" | "mri-brain";
+export const syntheticComposerFinding = {
+  id: 900301, studyType: "Brain", studyTabId: 900201,
+  label: "Synthetic focal lesion", findingText: "A focal lesion in the {site} measures {size} mm.[ It shows {enhancement} enhancement.]",
+  impressionText: "{size} mm lesion in the {site}.", techniqueText: "", recommendationText: "",
+  icdCode: null, tags: "", suggests: "", properties: "", category: null,
+  anatomicalSection: "Brain lesion", conflictGroup: "synthetic focal lesion", baselineReplaces: "", concept: "",
+  field: "findings", scopeModality: "MR", mnemonic: "SYN-LESION", sortOrder: 0, isActive: true,
+  questionsJson: JSON.stringify([
+    { key: "site", label: "Site", type: "select", options: ["left frontal lobe", "right parietal lobe"], default: "left frontal lobe", required: true, sortOrder: 0 },
+    { key: "size", label: "Size (mm)", type: "text", options: [], default: "10", required: false, sortOrder: 1 },
+    { key: "enhancement", label: "Enhancement", type: "select", options: ["ring", "homogeneous"], default: "ring", required: false, sortOrder: 2 },
+  ]),
+};
 export const initialTexts = {
   findings:
     "Synthetic layout fixture. The lungs are clear. No pleural effusion or pneumothorax. Cardiomediastinal contours are within normal limits.",
@@ -222,6 +235,10 @@ export async function installComposerLayoutFixture(
           ...(body.findingsSections ?? {}),
           Technique: body.technique,
         }),
+        structuredJson: {
+          ...draft.structuredJson,
+          ...(body.observationLedger ? { careObservationLedger: body.observationLedger } : {}),
+        },
         revision: token(++revision),
         updatedAt: new Date().toISOString(),
       };
@@ -294,7 +311,9 @@ export async function installComposerLayoutFixture(
               ]
             : [],
           protocols: [],
-          findings: [],
+          findings: mri ? [syntheticComposerFinding] : [],
+          measurements: [],
+          clinicalHistory: [],
           impressions: [],
           recommendations: [],
         },
