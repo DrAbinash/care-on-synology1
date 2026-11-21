@@ -707,8 +707,31 @@ function PublishTab({ settings }: { settings: SiteSettings }) {
   const qc = useQueryClient();
   const { toast } = useToast();
   const publish = useMutation({
-    mutationFn: () => api.post("/api/website/publish", {}),
-    onSuccess: (s: SiteSettings) => { qc.setQueryData(["website", "settings"], s); toast({ title: "Site published", description: `Revision ${s.publishedRevision}` }); },
+    mutationFn: () =>
+      api.post<SiteSettings & { publishedPages?: number; warnings?: { code: string; message: string }[] }>(
+        "/api/website/publish",
+        {},
+      ),
+    onSuccess: (s) => {
+      qc.setQueryData(["website", "settings"], s);
+      const warnings = s.warnings ?? [];
+      // Warnings are things only the clinic can answer (its own phone number,
+      // its address), so they are named here rather than blocked on.
+      toast({
+        title: "Site published",
+        description: [
+          `Revision ${s.publishedRevision}`,
+          typeof s.publishedPages === "number" ? `${s.publishedPages} page(s) visible` : "",
+          warnings.length ? `Still worth fixing: ${warnings.map((w) => w.message).join(" ")}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+    },
+    // The server refuses a publish whose claim would be false and says why in
+    // `error`, so the refusal needs a toast — without this the button looked
+    // like it did nothing.
+    onError: (e: Error) => toast({ title: "Can't publish yet", description: e.message, variant: "destructive" }),
   });
   const unpublish = useMutation({
     mutationFn: () => api.post("/api/website/unpublish", {}),
