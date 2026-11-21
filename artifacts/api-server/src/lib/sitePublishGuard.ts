@@ -2,12 +2,13 @@
  * Whether the public site may honestly be marked published.
  *
  * Publishing here is two switches: a site flag (`site_settings.is_published`)
- * and a per-page draft/published column (`site_pages.status`), and the schema
- * reserves the `home` slug for `/`. Flipping the site flag used to succeed no
- * matter what sat behind it, so staff got a green "Site published" toast while
- * visitors saw a site with nothing on it — the author could not tell, because
- * the builder's own preview reads drafts. This module is the single place that
- * decides what "published" is allowed to claim.
+ * and a per-page draft/published column (`site_pages.status`), and `/` is the
+ * `home` slug — falling back to whichever published page sorts first when that
+ * row is missing or drafted. Flipping the site flag used to succeed no matter
+ * what sat behind it, so staff got a green "Site published" toast while visitors
+ * got a Page-not-found screen or somebody else's page as the homepage — the
+ * author could not tell, because the builder's own preview reads drafts. This
+ * module is the single place that decides what "published" is allowed to claim.
  *
  * It imports nothing so a test can run it without a database or a browser, the
  * same reason `defaultHomeSectionsJson` is pure.
@@ -89,16 +90,21 @@ export function evaluatePublish(input: PublishInput): PublishDecision {
     blockers.push({
       code: "no_live_pages",
       message:
-        "No page is published, so visitors would get an empty site. Turn on a page's Published switch in the Pages tab first.",
+        "No page is published, so visitors would get the Page-not-found screen. Turn on a page's Published switch in the Pages tab first.",
     });
   }
 
+  // `/` serves the row whose slug is `home`, and clinic-site/src/App.tsx falls
+  // back to list[0] when no published `home` exists — so a drafted front door is
+  // not a blank site, it is some other page opening as the homepage. Still
+  // refused: the admin's claim is about the page he built, and silently serving
+  // whichever row sorts first is the same surprise in a different clothes.
   if (!input.homepage || input.homepage.status !== "published") {
     blockers.push({
       code: "homepage_not_live",
       message: input.homepage
-        ? "Home is still a draft, so the site's front door would show nothing even with other pages live. Publish the Home page."
-        : "This site has no Home page, so there is nothing to serve at the front door. Create it from the Pages tab.",
+        ? "Home is still a draft, so the site would open on whichever published page sorts first rather than on the homepage. Publish the Home page."
+        : "This site has no Home page, so the site would open on whichever published page sorts first. Create one from the Pages tab.",
     });
   } else if (enabledSectionCount(input.homepage.sections) === 0) {
     blockers.push({

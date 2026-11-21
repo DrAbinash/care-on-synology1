@@ -2,13 +2,14 @@
  * Publish readiness for the clinic's public site.
  *
  * `site_pages.status` and `site_settings.is_published` are two independent
- * switches, and the schema reserves the `home` slug for `/`. Before this guard
- * an admin could flip the site flag over zero published pages, or over a
- * homepage with nothing switched on, and get a green "Site published" toast
- * while visitors saw a front door with nothing on it — his own preview could
- * not show him the difference because it reads drafts. Contact details are
- * warned about rather than blocked, because only the clinic knows its own phone
- * number: a guard that invents one is worse than an empty field.
+ * switches, and `/` is the `home` slug (falling back to whichever published
+ * page sorts first). Before this guard an admin could flip the site flag over
+ * zero published pages, or over a homepage with nothing switched on, and get a
+ * green "Site published" toast while visitors saw a Page-not-found screen or an
+ * empty one — his own preview could not show him the difference because it reads
+ * drafts. Contact details are warned about rather than blocked, because only the
+ * clinic knows its own phone number: a guard that invents one is worse than an
+ * empty field.
  *
  * Runs without a database: the decision is pure, and the rest reads source.
  */
@@ -73,6 +74,18 @@ describe("what publishing is allowed to claim", () => {
     const missing = evaluatePublish(live({ homepage: null }));
     expect(codes(missing.blockers)).toContain("homepage_not_live");
     expect(missing.blockers[0].message).toMatch(/no Home page/i);
+  });
+
+  it("describes the front door the way the router actually behaves", () => {
+    // clinic-site does not show a blank page when `home` is unpublished — it
+    // serves list[0]. A message claiming "nothing" would be a lie staff stop
+    // believing, so the fallback is pinned here rather than assumed.
+    expect(clinic("App.tsx")).toMatch(/return list\[0\] \?\? null;/);
+    for (const homepage of [null, { status: "draft", sections: LIVE_SECTIONS }]) {
+      const [blocker] = evaluatePublish(live({ homepage })).blockers;
+      expect(blocker.message).toMatch(/sorts first/);
+      expect(blocker.message).not.toMatch(/show nothing|nothing to serve/);
+    }
   });
 
   it("refuses a published homepage whose sections are all switched off", () => {
