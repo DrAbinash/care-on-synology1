@@ -11,8 +11,9 @@
  * `@workspace/report-quality`: the vocabulary and negation table from
  * `clinicalTerms`, the six Findings↔Impression contradictions from
  * `findingsImpression`, the advice dependency behind Q005 from
- * `recommendation`, and the un-filled placeholder vocabulary behind Q106 from
- * `placeholders`. Five of those used to be prose regexes of this file's own,
+ * `recommendation`, the un-filled placeholder vocabulary behind Q106 from
+ * `placeholders` and the printed-format reading behind Q125-Q128 from
+ * `houseFormat`. Five of those used to be prose regexes of this file's own,
  * which meant the canonical text tier could not see them at all — the server
  * recorded nothing for a wrong spinal level the badge was printing. The sixth, the
  * laterality check, was the opposite fault: this file and the tier each carried a
@@ -29,6 +30,7 @@ import {
   findingsImpressionContradictions,
   lateralityContradictions,
   withinSectionContradictions,
+  houseFormatWarnings,
   outOfScopeSpineContent,
   reportPlaceholderWarning,
   contrastConflictSentence,
@@ -152,6 +154,14 @@ export function validateReport(report: ReportForValidation): string[] {
 
   warnings.push(...medicalConsistencyWarnings(report));
   warnings.push(...repeatedWordWarnings(findings));
+
+  // 7. The printed page: markup that leaks as characters, a heading belonging to
+  //    another section, a section CARE does not print, and identity detail typed
+  //    into the body. One module, called by both readers — see
+  //    lib/report-quality/src/text/houseFormat.ts for what each renderer was
+  //    measured to understand, and for the zero false-positive floor over the
+  //    shipped content.
+  warnings.push(...houseFormatWarnings(report));
 
   return warnings;
 }

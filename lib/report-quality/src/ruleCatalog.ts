@@ -23,7 +23,7 @@
 import type { QualityCategory, Severity, DataTier } from "./contract";
 
 /** Bumped whenever the rule SET changes; per-rule `version` gives finer grain. */
-export const RULE_CATALOG_VERSION = "1.5.0";
+export const RULE_CATALOG_VERSION = "1.6.0";
 
 /**
  * Rule significance — the classification the sign dialog needs and the severity
@@ -36,7 +36,7 @@ export const RULE_CATALOG_VERSION = "1.5.0";
  * report. This answers "what kind of fact does this rule read", which is a
  * property of the rule and is the same for every report it ever runs on.
  *
- * Every one of the 31 rules below is `defaultSeverity: "warning"` and
+ * Every one of the 35 rules below is `defaultSeverity: "warning"` and
  * `tier: "heuristic"`, and `phase2.test.ts` pins exactly that ("all Phase-2 text
  * rules are advisory heuristic (never blockers)"). That is settled policy, so
  * severity cannot carry the distinction — it is the same value for a repeated
@@ -162,6 +162,18 @@ export const RULE_CATALOG = {
   Q122: { id: "Q122", legacyAlias: "Q122", canonicalId: "care.text.consistency.basal-ganglia", ...CORE, title: "Basal ganglia described as normal and as a haemorrhage", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "high", description: "The same structure is cleared and bled into within one report." },
   Q123: { id: "Q123", legacyAlias: "Q123", canonicalId: "care.text.consistency.diffusion-infarct", ...CORE, title: "Diffusion reported negative alongside an acute infarct", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "high", description: "Restricted diffusion is denied in a report that concludes an acute infarct, the finding that sequence exists to show." },
   Q124: { id: "Q124", legacyAlias: "Q124", canonicalId: "care.text.consistency.within-section", ...CORE, title: "One section denies a finding and reports it", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "high", description: "Inside a single Findings or Impression, the same finding is both denied and described, on the same anatomy, level and side. The pair across the two sections is Q119; this is the pair inside one." },
+  // ── Printed format (Q125-Q128) ──
+  // What the page looks like, read off the finished draft. These four are the
+  // shape of defect an AI draft or a paste from another report brings in and that
+  // no clinical rule can see: the prose is internally consistent and simply
+  // printed wrong. One module, ./text/houseFormat.ts, is called by this tier and
+  // by the workspace validator, so the badge, the persisted findings and the sign
+  // dialog read one definition of CARE's format. Advisory by classification: a
+  // format defect is a fact about the document, not about this patient.
+  Q125: { id: "Q125", legacyAlias: "Q125", canonicalId: "care.text.consistency.unrenderable-markup", ...CORE, title: "Markup the printed report cannot render", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "advisory", description: "A backtick, a [text](link), a '#' heading in a section drawn as prose, or an unclosed ** — characters that reach the paper because neither renderer understands them." },
+  Q126: { id: "Q126", legacyAlias: "Q126", canonicalId: "care.text.consistency.foreign-section-heading", ...CORE, title: "A section heading inside another section", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "advisory", description: "Findings, Impression, Technique, Recommendation or Clinical history is the heading of one section and appears inside the text of another, so the printed report shows it twice." },
+  Q127: { id: "Q127", legacyAlias: "Q127", canonicalId: "care.text.consistency.section-not-in-format", ...CORE, title: "A heading CARE's format does not carry", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "advisory", description: "A Clinical indication, Differential diagnosis, Discussion, Conclusion, Advice or Comment heading in the report body — a section this clinic's printed report has no place for, and whose content belongs in an existing field." },
+  Q128: { id: "Q128", legacyAlias: "Q128", canonicalId: "care.text.consistency.identity-in-report-body", ...CORE, title: "Identity detail typed into the report body", category: "consistency", tier: "heuristic", defaultSeverity: "warning", significance: "advisory", description: "A referrer, a UHID/registration/OP/IP/accession/sheet number or mobile, a doctor's name on its own line, or a stray date inside the clinical text — detail the report header already prints, where a correction reaches one copy and not the other." },
 } as const satisfies Record<string, RuleCatalogEntry>;
 
 export type RuleId = keyof typeof RULE_CATALOG;

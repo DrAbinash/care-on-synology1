@@ -45,8 +45,8 @@ describe("rule catalog", () => {
    * The clinical-significance ratchet. Both directions matter: it catches a new
    * rule shipped unclassified (the field is required, so the compiler catches
    * that too, but this catches a classification nobody intended) and it catches
-   * a quiet reclassification. 18 high / 13 advisory is the census of the whole
-   * catalogue at 1.5.0 — a change to these lists is a clinical policy change and
+   * a quiet reclassification. 18 high / 17 advisory is the census of the whole
+   * catalogue at 1.6.0 — a change to these lists is a clinical policy change and
    * must be a visible diff, not a side effect of editing a rule.
    */
   const HIGH_SIGNIFICANCE = [
@@ -56,6 +56,7 @@ describe("rule catalog", () => {
   const ADVISORY_SIGNIFICANCE = [
     "Q001", "Q002", "Q003", "Q004", "Q005", "Q006", "Q007",
     "Q101", "Q102", "Q105", "Q106", "Q108", "Q115",
+    "Q125", "Q126", "Q127", "Q128",
   ];
 
   it("the high-significance set is exactly these 18 ids", () => {
@@ -66,7 +67,7 @@ describe("rule catalog", () => {
     expect(high).toEqual(HIGH_SIGNIFICANCE);
   });
 
-  it("the advisory set is exactly these 13 ids, and the two sets cover the catalogue", () => {
+  it("the advisory set is exactly these 17 ids, and the two sets cover the catalogue", () => {
     const advisory = Object.values(RULE_CATALOG)
       .filter((e) => e.significance === "advisory")
       .map((e) => e.id)
