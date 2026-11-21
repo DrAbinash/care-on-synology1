@@ -85,9 +85,15 @@ Read the status words as what they are:
   blocks `READY` on purpose: "no restore has ever been proven here" is not the
   same fact as "the restore works", and treating the two alike is how a clinic
   ends up with backups it cannot use.
-* **NOT_APPLICABLE** — deliberately out of scope. `backup.orthanc_images` is the
-  only one: DICOM image backup is excluded from ERP disaster recovery by owner
-  decision, and the line says in as many words that it is not a pass.
+* **NOT_APPLICABLE** — deliberately out of scope, and said in as many words rather
+  than quietly passed. Three rows answer it: `backup.orthanc_images` because DICOM
+  image backup is excluded from ERP disaster recovery by owner decision;
+  `backup.dump_lineages` because the nightly DSM `-Fc` dump directories
+  (`/volume1/docker/backups/postgres/{care,hope}`) do not exist on a laptop or in
+  CI, and a missing directory must not block a deploy — a directory whose newest
+  file is 0 bytes must, and that case is a FAIL, which blocks on its own; and
+  `hope.route`, which is opt-in because a pre-launch peer's network is not this
+  box's problem (§14a).
 
 Some facts are not observable from a repository at all — whether the deployed
 HOPE build refuses an event it cannot interpret, whether anyone has ever restored
@@ -407,7 +413,7 @@ cd /volume1/docker/care-erp-github/care-on-synology1
 
 | # | Step | Command | Stop the deploy if |
 |---|---|---|---|
-| 1 | Pre-deployment checks | `node scripts/ops-preflight.mjs` (all 27 checks; the four below are the ones a deploy most often fails on. One of the 27, `hope.route`, answers NOT_APPLICABLE unless you set `PREFLIGHT_CHECK_HOPE_ROUTE=1` — see §14a for why a pre-launch peer's network is opt-in) · `df -h /volume1` · `docker compose config --quiet` · `node scripts/check-migration-order.cjs` · `node scripts/check-env-secrets.mjs --file .env` · `node scripts/financial-integrity.mjs` | the preflight says `NOT_READY`, disk is under 10 % free, compose cannot interpolate its own variables, the migration order gate reports a violation, a guarded secret is weak, or a money invariant disagrees with its own rows (`financial.money_identity`, `financial.day_close_identity` — see §6b). `INSUFFICIENT_EVIDENCE` is not a green light either — it means a critical check could not be run, most often the restore proof or a money check with no reachable database |
+| 1 | Pre-deployment checks | `node scripts/ops-preflight.mjs` (all 28 checks; the four below are the ones a deploy most often fails on. One of the 28, `hope.route`, answers NOT_APPLICABLE unless you set `PREFLIGHT_CHECK_HOPE_ROUTE=1` — see §14a for why a pre-launch peer's network is opt-in) · `df -h /volume1` · `docker compose config --quiet` · `node scripts/check-migration-order.cjs` · `node scripts/check-env-secrets.mjs --file .env` · `node scripts/financial-integrity.mjs` | the preflight says `NOT_READY`, disk is under 10 % free, compose cannot interpolate its own variables, the migration order gate reports a violation, a guarded secret is weak, or a money invariant disagrees with its own rows (`financial.money_identity`, `financial.day_close_identity` — see §6b). `INSUFFICIENT_EVIDENCE` is not a green light either — it means a critical check could not be run, most often the restore proof or a money check with no reachable database |
 | 2 | Git revision verification | `git fetch origin main` · `git rev-parse origin/main` · `git log --name-only --diff-filter=A $(cat .git-deployed 2>/dev/null \|\| echo HEAD)..origin/main -- migrations/*.sql lib/db/drizzle/` | the SHA you are about to deploy is not the one you reviewed, or a new SQL file appeared that nobody read. Record the SHA: `echo "<sha>" > .git-deployed` after step 9 passes |
 | 3 | Database backup, then prove it restores | `bash scripts/synology-nas-backup.sh` · `bash scripts/verify-backup-restore.sh /volume1/backups/caredeoghar` | either exits non-zero. `verify-backup-restore.sh` restores the real artifact into a **throwaway** container with `ON_ERROR_STOP=1`, refuses a dump that is not schema-complete, and fails if `patients` or `bills` landed empty — that is the only evidence that counts, because `deploy-synology.sh` takes **no** backup itself (§10.3) and the next step resets the working tree and recreates every container. If the artifact is encrypted, pass the passphrase through the environment — never on the command line. Full procedure, including the before/after proof that production was not touched: `docs/CARE_ERP_CLINIC_READINESS_CHECKS.md` §B |
 | 4 | Historical migration-ledger audit | `docker compose run --rm --no-deps schema-verify node scripts/audit-migration-ledger.mjs --json=output/ledger-audit-$(date +%F).json` | it prints any `RECORDED_BUT_ABSENT`, `CRITICAL_TABLE_MISSING` or `CRITICAL_COLUMN_MISSING`. This is the step that finds a migration the ledger recorded as applied but Postgres never finished — the condition #955 prevents but cannot undo. It is read-only by construction (`default_transaction_read_only=on`, `SELECT`/`SHOW` only). See `docs/MIGRATION_LEDGER_AUDIT.md`, and `docs/CARE_ERP_CLINIC_READINESS_CHECKS.md` §A for the target-verification pre-flight and how to read each finding |

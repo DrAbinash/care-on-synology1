@@ -167,6 +167,7 @@ export const REQUIRED_CHECK_IDS = [
   "financial.money_identity",
   "financial.day_close_identity",
   "backup.artifacts_present",
+  "backup.dump_lineages",
   "backup.freshness",
   "backup.metadata",
   "restore.evidence",
@@ -190,10 +191,30 @@ export const DEFAULT_BACKUP_ROOTS = [
   "/volume1/backups/caredeoghar",
 ];
 
+/**
+ * The DSM nightly dump jobs, kept OUT of `DEFAULT_BACKUP_ROOTS` on purpose.
+ *
+ * The roots above answer one question — which artifact would a deploy restore —
+ * and that question needs a sidecar-verified `caredeoghar_*.sql.gz`. These two
+ * directories hold custom-format `-Fc` dumps written by DSM scheduled tasks with no
+ * sidecar at all, so mixing them into the roots above would turn `backup.metadata`
+ * UNKNOWN and block every deploy on a box whose backups are fine. They answer a
+ * different question, and it is the one nobody asked: is each nightly job actually
+ * producing bytes. Measured 2026-11-22: 23 of the 62 files in `care` are empty.
+ */
+export const DEFAULT_DUMP_LINEAGE_ROOTS = [
+  "/volume1/docker/backups/postgres/care",
+  "/volume1/docker/backups/postgres/hope",
+];
+
 export const ARTIFACT_GLOBS = [
   /^caredeoghar_.*\.sql\.gz(\.enc)?$/,
   /^backup_.*\.sql(\.enc)?$/,
   /^care_db_daily_.*\.sql\.gz$/,
+  // `care_erp_2026-11-22_02-15.dump` / `hope_erp_2026-11-22_02-45.dump` — the
+  // custom-format (`-Fc`) artifacts of DSM scheduled tasks 15 and 16. They were
+  // unmatched, which is how their empties stayed invisible to this gate.
+  /^(care|hope)_erp_.*\.(dump|sql\.gz)$/,
 ];
 
 /**
@@ -335,6 +356,14 @@ export function backupRoots(env) {
   return (env.BACKUP_DIR ? [env.BACKUP_DIR] : DEFAULT_BACKUP_ROOTS).filter(Boolean);
 }
 
+/** The nightly DSM dump directories, comma-separated override included. */
+export function dumpLineageRoots(env) {
+  const list = env.PREFLIGHT_DUMP_LINEAGE_DIRS
+    ? String(env.PREFLIGHT_DUMP_LINEAGE_DIRS).split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_DUMP_LINEAGE_ROOTS;
+  return list;
+}
+
 /** Find the newest artifact under the configured destination(s). */
 export function scanBackups(ctx, roots) {
   const found = [];
@@ -347,7 +376,7 @@ export function scanBackups(ctx, roots) {
       if (!isArtifact(name)) continue;
       const st = ctx.stat(path.join(root, name));
       if (!st) continue;
-      found.push({ file: path.join(root, name), name, bytes: st.size, mtimeMs: st.mtimeMs });
+      found.push({ root, file: path.join(root, name), name, bytes: st.size, mtimeMs: st.mtimeMs });
     }
   }
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -620,6 +649,56 @@ export function checkFinancialIntegrity(ctx) {
   });
 }
 
+/**
+ * One verdict per dump directory, never an average of them.
+ *
+ * Measured 2026-11-22 in `/volume1/docker/backups/postgres/care`: 62 files, 23 of
+ * them 0 bytes, and this morning's write was one of the empties. The job that
+ * produces them is an inline `docker exec … pg_dump -Fc > file` in DSM scheduled
+ * task 15, and a redirection creates its output file before Docker is asked
+ * anything, so a dump that never reached the daemon still leaves a today-dated
+ * artifact. Every tool that asks "did the backup run?" and looks at the directory
+ * then answers yes. The directory beside it — `hope`, same job shape — was writing
+ * 691 KB every night, so any rule that reads the two directories as one set calls
+ * the dead one healthy. Hence: group by directory, and judge each one alone.
+ *
+ * A lineage fails on one of two things, both of which are lies its own directory
+ * tells: the newest file it wrote is not restorable, or nothing restorable in it
+ * is recent. An older good file does not excuse either, because the older file is
+ * what yesterday saved, not what today did.
+ */
+export function censusBackupLineages(found, roots, nowMs, maxAgeH) {
+  const lineages = [];
+  for (const root of roots) {
+    const files = found.filter((f) => f.root === root);
+    if (!files.length) continue;
+    // Newest first. When one run leaves both an empty and a real file at the same
+    // mtime, the real one is what the night actually produced, so it has to win the
+    // tie — otherwise a retried job would still read as broken.
+    const ordered = files.slice().sort((a, b) => b.mtimeMs - a.mtimeMs || b.bytes - a.bytes);
+    const newest = ordered[0];
+    const restorable = ordered.filter((f) => f.bytes > 0);
+    const empties = files.length - restorable.length;
+    const ageH = restorable.length ? (nowMs - restorable[0].mtimeMs) / 3.6e6 : null;
+    const problems = [];
+    if (newest.bytes === 0) {
+      problems.push(`newest file ${newest.name} is 0 bytes${empties > 1 ? ` (${empties} of ${files.length} files in this directory are empty)` : ""}`);
+    }
+    if (!restorable.length) problems.push("no restorable artifact in this directory at all");
+    else if (ageH > maxAgeH) problems.push(`newest restorable file is ${ageH.toFixed(1)}h old (limit ${maxAgeH}h)`);
+    lineages.push({
+      root,
+      files: files.length,
+      empties,
+      newest: newest.name,
+      newestBytes: newest.bytes,
+      ageHours: ageH === null ? null : Number(ageH.toFixed(1)),
+      problems,
+    });
+  }
+  return lineages;
+}
+
 /** A9 + A10 + sidecar metadata. */
 function checkBackups(ctx) {
   const roots = backupRoots(ctx.env);
@@ -633,6 +712,35 @@ function checkBackups(ctx) {
   // what freshness is measured against, and the empties are named.
   const empties = scan.found.filter((f) => f.bytes === 0);
   const restorable = scan.found.filter((f) => f.bytes > 0);
+
+  // Every nightly dump directory, judged on its own, before anything else in this
+  // function can average them away.
+  const lineageRoots = dumpLineageRoots(ctx.env);
+  const lineageScan = scanBackups(ctx, lineageRoots);
+  const lineages = censusBackupLineages(lineageScan.found, lineageRoots, ctx.now(), maxAgeH);
+  const badLineages = lineages.filter((l) => l.problems.length);
+  const lineage = {
+    id: "backup.dump_lineages",
+    status: !lineages.length
+      ? lineageScan.anyRootExists ? UNKNOWN : NOT_APPLICABLE
+      : badLineages.length ? FAIL : PASS,
+    // Not in `CRITICAL_CHECKS`, deliberately: critical there means "an UNKNOWN
+    // stops the deploy", and this row answers NOT_APPLICABLE on every box that has
+    // no DSM dump directories — including CI and a developer laptop. A missing
+    // directory must not block a deploy; a directory whose newest file is empty
+    // must, and that case is a FAIL, which blocks on its own.
+    critical: false,
+    detail: !lineages.length
+      ? lineageScan.anyRootExists
+        ? `the dump directories exist and hold no artifact this gate recognises: ${lineageRoots.join(", ")}`
+        : `no DSM dump directory on this box (${lineageRoots.join(", ")}) — the nightly -Fc jobs live elsewhere, or do not run here`
+      : badLineages.length
+        ? badLineages.map((l) => `${path.basename(l.root)}: ${l.problems.join("; ")}`).join(" · ")
+        : lineages.map((l) => `${path.basename(l.root)}: newest ${l.newest} ${(l.newestBytes / 1024 / 1024).toFixed(1)} MB, ${l.ageHours}h ago${l.empties ? ` (${l.empties} older empty file(s) in the directory)` : ""}`).join(" · "),
+    remediation: badLineages.length
+      ? "The job writes with `> file`, so the file exists the moment cron starts it, whether or not the daemon ever answers. Publish atomically instead: dump to `<name>.part`, check pg_dump's exit status and the `PGDMP` magic bytes, then `mv` it into place. scripts/synology-nas-backup.sh already does exactly that (`.partial` then `mv`, with `gzip -t` before publishing), and verify-backup-restore.sh sniffs the magic instead of trusting the extension. An empty file dated today is worse than no file, because it looks like a backup."
+      : "",
+  };
 
   const present = {
     id: "backup.artifacts_present",
@@ -656,13 +764,15 @@ function checkBackups(ctx) {
   if (!scan.found.length) {
     return [present,
       { id: "backup.freshness", status: UNKNOWN, critical: true, detail: "no artifact to date", remediation: "" },
-      { id: "backup.metadata", status: UNKNOWN, critical: true, detail: "no artifact to read a sidecar for", remediation: "" }];
+      { id: "backup.metadata", status: UNKNOWN, critical: true, detail: "no artifact to read a sidecar for", remediation: "" },
+      lineage];
   }
 
   if (!restorable.length) {
     return [present,
       { id: "backup.freshness", status: FAIL, critical: true, detail: `no non-empty artifact to date — ${empties.length} file(s) exist and all are 0 bytes`, remediation: "The last real backup is unknown. Re-run the dump and check pg_dump's exit status, not just the file's existence." },
-      { id: "backup.metadata", status: UNKNOWN, critical: true, detail: "no restorable artifact to read a sidecar for", remediation: "" }];
+      { id: "backup.metadata", status: UNKNOWN, critical: true, detail: "no restorable artifact to read a sidecar for", remediation: "" },
+      lineage];
   }
 
   const newest = restorable[0];
@@ -682,7 +792,7 @@ function checkBackups(ctx) {
   const metaPath = `${newest.file}.meta`;
   const metaText = ctx.readFile(metaPath);
   if (metaText === null) {
-    return [present, fresh, {
+    return [present, fresh, lineage, {
       id: "backup.metadata",
       status: UNKNOWN,
       critical: true,
@@ -705,7 +815,7 @@ function checkBackups(ctx) {
       : `${newest.name}: source_database=${showValue(meta.source_database)} exporter=${showValue(meta.exporter)} create_tables=${showValue(meta.create_tables ?? "?")} encrypted=${showValue(meta.encrypted ?? "?")}`,
     remediation: bad.length ? "Do not rely on this artifact. Re-take the backup from the care-db container." : "",
   };
-  return [present, fresh, metadata];
+  return [present, fresh, lineage, metadata];
 }
 
 /**

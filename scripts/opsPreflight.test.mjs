@@ -1520,3 +1520,119 @@ describe("T-HR — hope.route: does the callback address answer from inside the 
     expect(calls.some((c) => c.includes("hope-route-probe.mjs"))).toBe(false);
   });
 });
+
+describe("L1–L6 — the DSM nightly dump lineages, each directory judged alone", () => {
+  // Why these sit beside, not inside, the backup rows above: `care` and `hope` are written by
+  // two DSM scheduled tasks whose command is an inline `docker exec … pg_dump -Fc > file`.
+  // A redirection creates its output file before Docker is asked anything, so a dump that never
+  // reached the daemon still leaves a today-dated artifact. Measured 2026-11-22 in
+  // /volume1/docker/backups/postgres/care: 62 files, 23 of them 0 bytes, and this morning's
+  // write was one of the empties — while the directory beside it wrote 691 KB every night.
+  // So the claim under test is not "an empty file is noticed" but "the dead directory is named
+  // and the healthy one cannot vouch for it".
+  const HOUR = 3_600_000;
+
+  function lineageDir(name, files) {
+    const dir = path.join(root, "lineages", name);
+    mkdirSync(dir, { recursive: true });
+    for (const [fname, bytes, ageHours] of files) {
+      const p = path.join(dir, fname);
+      writeFileSync(p, Buffer.alloc(bytes));
+      const when = new Date(NOW - ageHours * HOUR);
+      utimesSync(p, when, when);
+    }
+    return dir;
+  }
+
+  function buildLineages(care, hope, knobs = {}) {
+    const careDir = lineageDir("care", care);
+    const hopeDir = lineageDir("hope", hope);
+    // The roots are a ctx.env override, not a .env key: `dumpLineageRoots` reads the
+    // environment the deploy will actually use, the same channel PREFLIGHT_MAX_BACKUP_AGE_HOURS
+    // uses (see the third `build()` argument at T6c), so putting it in the seeded .env
+    // would test a path the gate never takes.
+    return build(
+      knobs,
+      {},
+      { env: { ...(knobs.env ?? {}), PREFLIGHT_DUMP_LINEAGE_DIRS: `${careDir},${hopeDir}` } },
+    );
+  }
+
+  // The age comes from the date in the filename, not from a constant. Every fixture
+  // sharing age 6h puts two nightly files on the same mtime, and the tie-break then
+  // decides which one is "newest" — L1's 0-byte write would sort behind a healthy
+  // older file and the rule would test nothing. Filenames dated 15/14/13 Oct are
+  // 6/30/54 h before the frozen NOW, exactly as the DSM job names them nightly.
+  const ageFromDay = (day) => (NOW - Date.parse(`${day}T02:15:00Z`)) / HOUR;
+  const GOOD = (day) => [`care_erp_${day}_02-15.dump`, 700 * 1024, ageFromDay(day)];
+  const EMPTY = (day) => [`care_erp_${day}_02-15.dump`, 0, ageFromDay(day)];
+
+  test("L1 tonight's write is 0 bytes: FAIL, the file is named, and the deploy stops", () => {
+    const { by, report } = buildLineages(
+      [EMPTY("2026-10-15"), GOOD("2026-10-14"), GOOD("2026-10-13")],
+      [["hope_erp_2026-10-15_02-45.dump", 691 * 1024, 6]],
+    );
+    expect(by["backup.dump_lineages"].status).toBe(FAIL);
+    expect(by["backup.dump_lineages"].detail).toContain("care_erp_2026-10-15_02-15.dump");
+    expect(by["backup.dump_lineages"].detail).toContain("0 bytes");
+    expect(report.verdict).toBe(NOT_READY);
+    // The remediation has to name the mechanism, not just the symptom.
+    expect(by["backup.dump_lineages"].remediation).toMatch(/\.part/);
+    expect(by["backup.dump_lineages"].remediation).toMatch(/PGDMP/);
+  });
+
+  test("L2 the healthy directory cannot vouch for the dead one", () => {
+    const { by } = buildLineages(
+      [GOOD("2026-10-15"), GOOD("2026-10-14")],
+      [["hope_erp_2026-10-15_02-45.dump", 0, 6], ["hope_erp_2026-10-14_02-45.dump", 691 * 1024, 30]],
+    );
+    const row = by["backup.dump_lineages"];
+    expect(row.status).toBe(FAIL);
+    expect(row.detail).toContain("hope:");
+    expect(row.detail).not.toMatch(/care:.*0 bytes/);
+  });
+
+  test("L3 both lineages restorable today: PASS, and older empties are still counted", () => {
+    const { by, report } = buildLineages(
+      [GOOD("2026-10-15"), EMPTY("2026-10-14"), EMPTY("2026-10-13"), GOOD("2026-10-12")],
+      [["hope_erp_2026-10-15_02-45.dump", 691 * 1024, 6]],
+    );
+    expect(by["backup.dump_lineages"].status).toBe(PASS);
+    expect(by["backup.dump_lineages"].detail).toMatch(/2 older empty file\(s\)/);
+    expect(report.verdict).toBe(READY);
+  });
+
+  test("L4 a retry that left both files at the same instant is not read as broken", () => {
+    // The tie-break is what makes this safe on a box where someone re-ran the job by hand: the
+    // real file wins the tie, so the directory reports what the night actually produced.
+    const { by } = buildLineages(
+      [["care_erp_2026-10-15_02-15.dump", 0, 6], ["care_erp_2026-10-15_02-15-manual.dump", 5 * 1024 * 1024, 6]],
+      [["hope_erp_2026-10-15_02-45.dump", 691 * 1024, 6]],
+    );
+    expect(by["backup.dump_lineages"].status).toBe(PASS);
+  });
+
+  test("L5 a directory that stopped producing anything restorable fails on age, not empties", () => {
+    // Both files here are real bytes; the job just stopped. Nothing in the directory is
+    // empty, so the only thing this rule can be reporting is staleness — the branch that
+    // would otherwise never be exercised, and the one a box on holiday depends on.
+    const { by } = buildLineages(
+      [[`care_erp_2026-10-14_02-15.dump`, 700 * 1024, 31]],
+      [["hope_erp_2026-10-15_02-45.dump", 691 * 1024, 6]],
+    );
+    const row = by["backup.dump_lineages"];
+    expect(row.status).toBe(FAIL);
+    expect(row.detail).toMatch(/31\.0h old/);
+    expect(row.detail).not.toContain("0 bytes");
+  });
+
+  test("L6 a box with no DSM dump directories is NOT_APPLICABLE, not a blocked deploy", () => {
+    // The dev/CI case. Treating an absent directory as a failure would stop every deploy on a
+    // laptop and teach the operator to reach for --force, which is how a gate dies.
+    const { by, report } = build();
+    const row = by["backup.dump_lineages"];
+    expect(row.status).toBe(NOT_APPLICABLE);
+    expect(row.detail).toContain("/volume1/docker/backups/postgres/care");
+    expect(report.verdict).toBe(READY);
+  });
+});
