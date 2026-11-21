@@ -1,0 +1,273 @@
+#!/bin/sh
+# =============================================================================
+# recover-stalled-daemon.sh — the missing leg of the dockerd failure family
+#
+# WHY THIS EXISTS
+#   Two production outages on this box had the same shape and neither could
+#   repair itself, because the repair that exists assumes the daemon is alive:
+#
+#   2026-11-18  04:03-04:50 IST  dockerd wedged in D during a build; service DNS
+#                                gone after the daemon came back; ERP 502.
+#   2026-11-22  01:36:42 IST     dockerd restarted itself and NEVER finished
+#                                starting. MainPID present, socket accepting,
+#                                `docker ps` given 150 s and returning zero
+#                                bytes, unit still `activating (start)`. The ERP
+#                                went 502 in 0.06 s (nginx -> embedded DNS ->
+#                                nothing), while care-api itself stayed up and
+#                                kept its Postgres and Redis connections.
+#
+#   recover-after-daemon-restart.sh repairs the SECOND half of that — the lost
+#   DNS — by restarting one service at a time until it is useful. It cannot
+#   repair the FIRST half, because every action it takes goes through the docker
+#   CLI, and the CLI was exactly what was dead. Measured on 2026-11-22: its
+#   scheduled `--fix` run printed "▶ Diagnosing" at 01:40 and then nothing for
+#   25 minutes, holding /tmp/care-recover.lock, so every later tick exited 3
+#   ("another recovery holds the lock") and the clinic stayed down with a
+#   watchdog running every five minutes. A watchdog that cannot act is a log.
+#
+# WHAT THIS ADDS
+#   One decision, with a bound: if the daemon is not answering AND the ERP is
+#   not answering AND this particular MainPID has been failing to finish
+#   starting for longer than the daemon has ever legitimately taken, restart the
+#   daemon unit — the one action that is not routed through the daemon — and
+#   then hand off to recover-after-daemon-restart.sh --fix for the DNS repair.
+#
+#   The bound is not decoration. That script's own header measures a deliberate
+#   `systemctl restart pkg-ContainerManager-dockerd.service` as taking 17 m 54 s
+#   (01:25:28 "start daemon.." → 01:43:44 "daemon is ready") and once 33 m 04 s
+#   (11:32:46 → 12:05:50) before the unit reported active, all of it NORMAL
+#   loading of 36 containers. Restarting during that window is how a second
+#   all-container stop nearly happened on 2026-11-18. So the default bound is
+#   2,400 s — 40 minutes, i.e. the worst measured legitimate start plus a
+#   7-minute margin — and the leg is measured from the MainPID's own start, not
+#   from wall-clock guesses.
+#
+# SAFETY
+#   * Read-only by default. Run it with no arguments and it prints what it found
+#     and what it would do; it changes nothing. `--act` is what mutates.
+#   * In --act mode it refuses outright while a deploy holds /tmp/care-deploy.lock
+#     or a recovery holds /tmp/care-recover.lock, so it can never race the guard
+#     and can never restart a daemon underneath a build. Diagnosing reports the
+#     same two locks and measures anyway, because the locks themselves are part
+#     of what has to be seen.
+#   * Takes /tmp/care-daemon.lock itself, with the pid inside the directory.
+#   * Never `down`, never `-v`, never `rm`, never a volume, never .env. It
+#     restarts one systemd unit and then calls the existing repair script;
+#     containers are expected to survive with their original StartedAt, and the
+#     hand-off script proves that rather than assuming it.
+#   * At most one escalation per DAEMON_ESCALATE_COOLDOWN_S (default 3600),
+#     stamped in the log directory, because a restart loop of a daemon that will
+#     never come up is worse than one restart.
+#   * The whole thing runs as root from DSM Task Scheduler; nothing here needs
+#     credentials and nothing here reads secrets.
+#
+# USAGE
+#   /volume1/docker/care-erp-github/recover-stalled-daemon.sh          # diagnose
+#   /volume1/docker/care-erp-github/recover-stalled-daemon.sh --act    # escalate
+#   Schedule as root, every 5 minutes, ONLY once the operator has agreed that an
+#   unattended daemon restart is acceptable on this box. Until then run --act by
+#   hand, on the phone, which is what this script was written to make unnecessary
+#   at 02:00.
+#
+# EXIT CODES — an interface, because the scheduler reads them
+#   0 nothing to do: the daemon answers (or the ERP is fine)
+#   2 unknown argument
+#   3 refused: a deploy or another recovery holds a lock
+#   4 not this defect: the daemon answers, or is still inside its load bound
+#   5 the ERP is answering, so no escalation regardless of the daemon
+#   6 --act was not given: the defect is present and diagnosis withheld it
+#   7 escalation ran and the daemon answered, but the ERP is still not 200
+#   8 escalation ran and the daemon never answered
+# =============================================================================
+set -eu
+
+D=/usr/local/bin/docker
+UNIT=pkg-ContainerManager-dockerd.service
+WEB_CONTAINER=care-web
+SOCK="${DOCKER_SOCKET:-/var/run/docker.sock}"
+LOG_DIR="${DAEMON_LOG_DIR:-/volume1/docker/care-deploy-logs}"
+RECOVER_SCRIPT="${DAEMON_RECOVER_SCRIPT:-/volume1/docker/care-erp-github/recover-after-daemon-restart.sh}"
+BOUND_S="${DAEMON_STALL_BOUND_S:-2400}"
+CLI_TIMEOUT_S="${DAEMON_CLI_TIMEOUT_S:-25}"
+COOLDOWN_S="${DAEMON_ESCALATE_COOLDOWN_S:-3600}"
+HOST_PORT="${DESK_PORT:-8888}"
+
+MODE=diagnose
+case "${1:-}" in
+  "") MODE=diagnose ;;
+  --act|--escalate) MODE=act ;;
+  -h|--help) sed -n '2,/^# =\{10,\}/p' "$0"; exit 0 ;;
+  *) printf 'Unknown argument: %s (use --act, or nothing to diagnose)\n' "$1" >&2; exit 2 ;;
+esac
+
+BOLD=''; RED=''; GREEN=''; YELLOW=''; NC=''
+if [ -t 1 ]; then BOLD=$(printf '\033[1m'); RED=$(printf '\033[31m')
+  GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m'); NC=$(printf '\033[0m'); fi
+info() { printf '%s>%s %s\n' "$BOLD" "$NC" "$*"; }
+ok()   { printf '%s+%s %s\n' "$GREEN" "$NC" "$*"; }
+warn() { printf '%s!%s %s\n' "$YELLOW" "$NC" "$*"; }
+
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+LOG="$LOG_DIR/stalled-daemon-$RUN_ID.log"
+# Prove the log is writable before anything depends on it. Every `say` below runs
+# through tee, so an unwritable log directory would kill the script on its first
+# line under `set -e` — and a watchdog that dies quietly looks exactly like a
+# box that never needed it.
+if ! ( : >> "$LOG" ) 2>/dev/null; then
+  LOG="/tmp/stalled-daemon-$RUN_ID.log"
+  printf '! %s is not writable by uid %s; logging to %s\n' "$LOG_DIR" "$(id -u)" "$LOG" >&2
+fi
+exec 3>&1
+say() { printf '%s\n' "$*" | tee -a "$LOG" >&3; }
+
+# ── Locks: never beside a deploy, never beside a recovery, never beside itself ─
+# The two foreign locks STOP an escalation and only WARN a diagnosis. That split
+# is deliberate: on 2026-11-22 the scheduled `--fix` run hung inside the dead CLI
+# for the whole outage and left /tmp/care-recover.lock in place, so whoever
+# arrived would have been refused by a lock held by a stuck process — refused
+# without an answer, which is the worst outcome for the one script written to
+# explain this fault.
+for L in /tmp/care-deploy.lock /tmp/care-recover.lock; do
+  if [ -d "$L" ]; then
+    holder=$(cat "$L/pid" 2>/dev/null || echo unknown)
+    if [ "$MODE" = act ]; then
+      say "REFUSED — $L is held (pid $holder). A deploy and the DNS repair both go first, always. Doing nothing."
+      exit 3
+    fi
+    warn "diagnosing anyway: $L is held by pid $holder (an --act run would refuse here)"
+  fi
+done
+if ! mkdir /tmp/care-daemon.lock 2>/dev/null; then
+  say "REFUSED — another escalation holds /tmp/care-daemon.lock (pid $(cat /tmp/care-daemon.lock/pid 2>/dev/null || echo unknown)). Doing nothing."
+  exit 3
+fi
+echo "$$" > /tmp/care-daemon.lock/pid
+trap 'rm -f /tmp/care-daemon.lock/pid; rmdir /tmp/care-daemon.lock 2>/dev/null || true' EXIT
+
+say "==========================================================================="
+say " recover-stalled-daemon  run=$RUN_ID  mode=$MODE  bound=${BOUND_S}s"
+say " $(date)   load: $(cut -d' ' -f1-3 /proc/loadavg)"
+say "==========================================================================="
+
+# ── 1. Is the clinic down through the port the desk uses? ────────────────────
+# This is the question that decides everything, and it is answered WITHOUT
+# asking the daemon anything, so it still works while the daemon is wedged.
+hz=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:${HOST_PORT}/api/healthz" || echo 000)
+say " /api/healthz through 127.0.0.1:${HOST_PORT} -> $hz"
+if [ "$hz" = "200" ]; then
+  ok "The ERP is answering. This script has nothing to do, whatever the daemon is doing."
+  exit 5
+fi
+
+# ── 2. Does the daemon serve? ───────────────────────────────────────────────
+# Asked twice, because the two answers name different faults.
+#
+# The socket leg goes straight to the daemon's HTTP layer with curl, so it needs
+# neither the docker binary nor the CLI's own locks. Measured 2026-11-22 02:14,
+# while the unit was 37 min into a start: the connection was ACCEPTED and zero
+# bytes came back in 8 s (curl rc=28). That is "the socket file and its backlog
+# exist, the API never got to listen", which is a different thing from a missing
+# socket, and it is the same signature the 2026-11-18 incident showed.
+#
+# The CLI leg is what every existing repair script depends on, so it is measured
+# and reported separately. `timeout` is checked for first: BusyBox-derived DSM
+# shells do not always carry it, and running the CLI untimed here would hang the
+# watchdog — while a bare non-zero rc from a MISSING timeout would read as "the
+# daemon does not answer" and escalate a daemon that was fine. Escalation
+# therefore requires BOTH legs to fail; either one answering means no restart.
+sock_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$CLI_TIMEOUT_S" \
+  --unix-socket "$SOCK" http://localhost/version 2>/dev/null || true)
+[ -n "$sock_code" ] || sock_code=000
+say " $SOCK -> http_code=$sock_code (200 = the API serves; 000 = accepted-and-silent or unusable)"
+
+a=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+if command -v timeout >/dev/null 2>&1; then
+  timeout "$CLI_TIMEOUT_S" "$D" version >/dev/null 2>&1 && cli_rc=0 || cli_rc=$?
+else
+  cli_rc=noexec
+  say " docker version: SKIPPED, no timeout(1) on this box — an untimed CLI call here would hang the watchdog"
+fi
+b=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+say " docker version rc=$cli_rc after $((b-a))s (timeout ${CLI_TIMEOUT_S}s)"
+if [ "$sock_code" = 200 ] || [ "$cli_rc" = 0 ]; then
+  say " The daemon answers. The outage is therefore the DNS half, not this half."
+  say " Hand-off: $RECOVER_SCRIPT --fix"
+  if [ "$MODE" = act ]; then
+    "$RECOVER_SCRIPT" --fix 2>&1 | tee -a "$LOG" >&3 || true
+    hz2=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:${HOST_PORT}/api/healthz" || echo 000)
+    say " after hand-off /api/healthz -> $hz2"
+    [ "$hz2" = "200" ] && exit 0 || exit 7
+  fi
+  exit 4
+fi
+
+# ── 3. How long has THIS daemon instance been failing to finish starting? ────
+# From the kernel's own start tick for MainPID, never from the unit's timestamp
+# properties, and never from `ps`, which on DSM omits container processes.
+pid=$(systemctl show "$UNIT" -p MainPID 2>/dev/null | cut -d= -f2)
+age=0
+if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/stat" ]; then
+  age=$(awk -v now="$b" '{print now - int($22/100)}' "/proc/$pid/stat" 2>/dev/null || echo 0)
+fi
+state=$(cut -d' ' -f3 "/proc/$pid/stat" 2>/dev/null || echo none)
+cpu=$(awk '{print int(($14+$15)/100)"s"}' "/proc/$pid/stat" 2>/dev/null || echo '?')
+unit=$(systemctl show "$UNIT" -p ActiveState -p SubState -p Result 2>/dev/null | tr '\n' ' ')
+say " daemon MainPID=$pid state=$state age=${age}s cpuAccumulated=$cpu  [$unit]"
+# cpuAccumulated is printed because it is the only cheap way to tell "loading"
+# from "wedged" after the fact: a daemon working through 36 containers keeps
+# adding system time, a daemon blocked on one syscall does not. On 2026-11-22 it
+# went 20s at 16 min to 37s at 30 min — progressing, so the bound was right to wait.
+if [ "$age" -lt "$BOUND_S" ]; then
+  say " Inside the load bound: ${age}s < ${BOUND_S}s. The measured legitimate range is 18-33 minutes, so this is still a daemon that may finish. Doing nothing."
+  exit 4
+fi
+
+# ── 4. One escalation per cooldown ──────────────────────────────────────────
+STAMP="$LOG_DIR/stalled-daemon-last-escalation"
+if [ -f "$STAMP" ]; then
+  last=$(cat "$STAMP" 2>/dev/null || echo 0)
+  since=$(awk -v n=$(date +%s) -v l="$last" 'BEGIN{print n-l}')
+  if [ "$since" -lt "$COOLDOWN_S" ]; then
+    say " Already escalated ${since}s ago (cooldown ${COOLDOWN_S}s). A restart loop of a daemon that will not come up is worse than one restart. Doing nothing."
+    exit 4
+  fi
+fi
+
+# ── 5. The escalation ───────────────────────────────────────────────────────
+warn "CONFIRMED: the clinic is down through the desk port, the daemon does not answer, and MainPID $pid has been failing to finish starting for ${age}s (> the ${BOUND_S}s bound)."
+say " What it would do:  systemctl restart $UNIT    # expect 18-33 min of silence; that is the load, not a hang"
+say " Then:             $RECOVER_SCRIPT --fix        # the container-DNS repair"
+if [ "$MODE" != act ]; then
+  say " Withheld because this run is diagnose-only. To act:  $0 --act"
+  exit 6
+fi
+
+info "Restarting $UNIT (this is silent for tens of minutes by measurement; do not interrupt it)"
+restart_rc=0
+timeout 3000 systemctl restart "$UNIT" 2>&1 | tee -a "$LOG" >&3 || restart_rc=$?
+date +%s > "$STAMP"
+say " systemctl restart rc=$restart_rc at $(date)"
+
+info "Waiting for the daemon to answer"
+waited=0
+while [ "$waited" -lt 2400 ]; do
+  timeout "$CLI_TIMEOUT_S" "$D" ps -q >/dev/null 2>&1 && break
+  sleep 20; waited=$((waited+20))
+done
+if ! timeout "$CLI_TIMEOUT_S" "$D" ps -q >/dev/null 2>&1; then
+  say " The daemon still does not answer after the restart. Stopping here: nothing else this script can do is safe, and the box now needs a person. Full log: $LOG"
+  exit 8
+fi
+ok "The daemon answers again (waited ${waited}s)."
+
+info "Handing off the DNS repair"
+"$RECOVER_SCRIPT" --fix 2>&1 | tee -a "$LOG" >&3 || warn "hand-off exited $?"
+hz3=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:${HOST_PORT}/api/healthz" || echo 000)
+say " final /api/healthz -> $hz3"
+if [ "$hz3" = "200" ]; then
+  ok "ERP answering on the desk port. Containers were never stopped by this script."
+  exit 0
+fi
+say " The daemon is back but the ERP is still not answering ($hz3). That is a different fault than the one this script escalates for; diagnose with $RECOVER_SCRIPT and read $LOG"
+exit 7
