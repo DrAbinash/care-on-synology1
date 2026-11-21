@@ -29,22 +29,40 @@
 #
 #   Codes that do NOT disarm, because no mutation happened and none is due:
 #     0 healthy (or recovered)      3 a deploy holds the lock
-#     4 a different outage          9 the daemon is still loading / probe cannot run
+#     4 a different outage          9 the DNS probe itself could not run
 #    10 only --check ever returns this
+#    11 the daemon does not serve — see below, this one is the loud one
 #
-#   9 matters most: during the 35-minute reload the docker socket does not answer,
-#   `docker exec` fails, the script reports UNKNOWN and exits 9 without touching
-#   anything. That is the guard spending 35 minutes doing nothing on purpose, then
-#   repairing the aliases on the first tick after the daemon wakes up.
+#   WHAT THIS GUARD ACTUALLY DID ON 2026-11-22, and why rc=11 exists
+#   The paragraph this one replaces claimed that when the docker socket does not
+#   answer the script "reports UNKNOWN and exits 9 without touching anything".
+#   That was a description of the code as written on 2026-11-12, and it was not
+#   what happened at 01:40 on 2026-11-22: the script's Step 2 began with an
+#   UNTIMED `docker inspect`, the daemon accepted the connection and never
+#   replied, and the run therefore printed "▶ Diagnosing" and hung for the whole
+#   outage — 50 minutes, holding /tmp/care-recover.lock, so every following tick
+#   of this guard was refused by a lock whose holder was already a zombie of the
+#   dead CLI. Measured with the same call given a 30 s bound: rc=124, zero bytes.
+#   Nothing was logged here all night, which is how a guard reads when it is not
+#   running. The script now probes the daemon over the socket before it asks the
+#   daemon anything, and exits 11 with the escalation named. rc=9 still means the
+#   DNS probe could not run, which is only reachable while the daemon serves.
+#
+#   rc=11 is deliberately NOT a disarm: restarting the unit is the answer, and it
+#   is the one action in this family that does not go through the daemon. It is
+#   also not something this guard does, because it runs as root's scheduled job
+#   and an unattended daemon restart belongs to the operator, not to a wrapper.
+#   The line it prints is the whole decision, load bound included.
 #
 # WHY A RECURRING rc=3 IS LOUD
 #   rc=3 is correct behaviour — never fight a running deploy. But the lock lives in
 #   /tmp and its holder can die (found live 2026-11-12 22:19: a session took the
 #   lock at 22:18:55, its pid was gone a minute later, and the log stopped growing).
 #   A stale lock would then block recovery forever in complete silence, which is
-#   worse than no guard at all. So the guard counts consecutive rc=3 and, past two
-#   ticks of that (30 min — longer than any real deploy's build+recreate), prints
-#   the exact command to clear it. It never clears a lock it does not own, because
+#   worse than no guard at all. So the guard counts consecutive rc=3 and, past
+#   LOCK_STUCK_AFTER (default 6 ticks = 30 min, longer than any real deploy's
+#   build+recreate) prints the exact command to clear it. It never clears a lock
+#   it does not own, because
 #   guessing wrong would let two mutators run at once.
 #
 # USAGE (as root, in DSM Task Scheduler — every 5 minutes)
@@ -139,7 +157,8 @@ case "$rc" in
     fi
     ;;
   4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it" ;;
-  9) log "rc=9 — daemon still loading or the probe could not run; no action taken" ;;
+  9) log "rc=9 — the DNS probe could not run while the daemon serves; read the recovery log, no action taken" ;;
+  11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  recover-stalled-daemon.sh  (read-only: it prints this MainPID's own age against the measured 18-33 min load bound and what it would do), then  recover-stalled-daemon.sh --act  only past the bound. Recovery log in $GUARD_DIR" ;;
   10) log "rc=10 — unexpected in fix mode" ;;
   5|6|7|8) log "rc=$rc — recovery ran and FAILED. Guard is DISARMED until $ACK exists." ;;
   *) log "rc=$rc — see the recovery log in $GUARD_DIR" ;;

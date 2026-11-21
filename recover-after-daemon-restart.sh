@@ -98,9 +98,11 @@
 #     diff "$L-before.txt" "$L-after.txt" && echo "live-restore held: no container restarted"
 #   Containers surviving with their ORIGINAL StartedAt proves live-restore; the
 #   script going from "aliases missing" to "all endpoints 200" proves the recovery.
-#   If it exits 9 or reports the daemon socket refusing, the daemon is still
-#   loading — that is the wait above, not a second failure. Re-run it in a few
-#   minutes rather than restarting anything.
+#   Exit 11 is a different fault: the daemon does not serve, so nothing here can
+#   run. Inside the 18-33 min load bound that means wait and re-run in a few
+#   minutes; past the bound it means the unit needs restarting, which is
+#   recover-stalled-daemon.sh's job and not this one's. Exit 9 means the DNS probe
+#   itself could not run — read its raw output, do not restart on a guess.
 #
 # EXIT CODES — these are an interface, because an unattended variant would read
 #   them:  0 healthy or recovered · 2 unknown argument · 3 refused, a deploy holds
@@ -108,7 +110,14 @@
 #   did not restart · 6 it restarted but never became useful · 7 care-db changed
 #   identity or volume · 8 the ERP never answered within the bound · 9 the DNS probe
 #   itself could not run, so this script refuses to guess · 10 the defect IS present
-#   and --check withheld the fix (run with --fix, or let the operator decide).
+#   and --check withheld the fix (run with --fix, or let the operator decide) ·
+#   11 the daemon does not serve at all, which is the half of this family this
+#   script cannot repair: it names recover-stalled-daemon.sh and gets out of the
+#   way, releasing the lock instead of sitting on it. Added 2026-11-22, because
+#   every code above 3 describes a script that reached a verdict, and the two
+#   outages in this family (04:03 on 2026-11-18, 01:36 on 2026-11-22) produced no
+#   verdict at all — the script hung inside the dead CLI holding /tmp/
+#   care-recover.lock, and the watchdog ticks behind it each refused to run.
 #
 #   Note the daemon's own readiness: /var/log/packages/ContainerManager.log
 #   documents a known-good start going "start daemon.." 01:25:28 -> "daemon is
@@ -189,6 +198,35 @@ host_port() {
 }
 
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time "${3:-10}" "$1$2" || true; }
+
+# One timed `docker inspect`. There is no such thing as a safe untimed call to
+# this daemon: measured on 2026-11-22 the unit sat in `activating (start)` with
+# the socket file present and its backlog accepting connections, and NOTHING the
+# daemon is asked ever returns — `docker inspect` blocked for the whole 45-minute
+# outage, so this script printed "▶ Diagnosing" at 01:40 and never printed
+# again, while holding /tmp/care-recover.lock and locking every later scheduled
+# tick out of doing anything at all. rc=124 is `timeout` firing, which is an
+# ANSWER; blocking forever is not.
+di() { timeout "${DOCKER_INSPECT_TIMEOUT:-15}" docker inspect "$@" 2>&1; }
+
+# The same call where an empty answer is a legitimate outcome, because these
+# four feed a before/after comparison and a timeout message inside the value
+# would read as "care-db changed identity" — a data-loss alarm raised by the
+# probe, not by the database. Still bounded: `|| true` does not survive a hang.
+di_q() { timeout "${DOCKER_INSPECT_TIMEOUT:-15}" docker inspect "$@" 2>/dev/null || true; }
+
+# Does the daemon's HTTP layer serve? Asked over the socket, not over the CLI,
+# because the CLI is exactly the thing that hangs, and because `curl --max-time`
+# cannot be swallowed by a wedged daemon the way a client that waits on a reply
+# can. rc=0 is the only "yes"; 7 is "no socket to connect to", 28 is "connected,
+# zero bytes back inside the timeout" — the measured signature of this fault.
+daemon_serves() {
+  [ -S "${DOCKER_SOCKET:-/var/run/docker.sock}" ] || return 1
+  command -v curl >/dev/null 2>&1 || return 2
+  curl -s -o /dev/null --max-time "${DAEMON_SERVE_TIMEOUT:-10}" \
+    --unix-socket "${DOCKER_SOCKET:-/var/run/docker.sock}" \
+    http://localhost/version
+}
 
 # The daemon's re-adoption is only observable through the names the app dials.
 # Three answers, not two: a probe that could not run must never be read as
@@ -275,9 +313,39 @@ fi
 
 # ── Step 2: prove WHY before restarting anything ─────────────────────────────
 echo "" | tee -a "$LOG"
+
+# Asked FIRST, and it is the question that decides whether this script can do
+# anything at all: every action below — inspect, exec, logs, compose restart —
+# is a request to the daemon, so a daemon that is not serving makes this script
+# a hang, not a repair. Tonight's fault (2026-11-22, 01:36:42 IST: dockerd
+# restarted itself and never finished starting) is that case, and it is the
+# other half of the family this script only covers half of. The escalation for
+# it lives in recover-stalled-daemon.sh, which is the only script in the family
+# whose one action does NOT go through the daemon.
+daemon_probe_rc=0
+daemon_serves || daemon_probe_rc=$?
+# rc=2 means the PROBE could not run (no curl on this host), and a probe that
+# could not run must never be read as an answer — not in the reassuring
+# direction and not in this one. Only a real "does not serve" (0 expected, got
+# 1 or curl's own 7/28) stops the script here.
+if [ "$daemon_probe_rc" = 2 ]; then
+  warn "No curl on this host: the daemon-serve probe could not run, continuing on the old path."
+elif [ "$daemon_probe_rc" != 0 ]; then
+  warn "The daemon does not serve (socket probe rc=$daemon_probe_rc), so nothing this script can do is safe."
+  printf '  This is the FIRST half of the outage, not the DNS half this script repairs:\n' | tee -a "$LOG"
+  printf '  the containers are still running (live-restore) but service names do not resolve,\n' | tee -a "$LOG"
+  printf '  and the docker CLI will block rather than answer.\n' | tee -a "$LOG"
+  printf '  Do not run this script. Read and run:\n' | tee -a "$LOG"
+  printf '    %s\n' "${STALLED_DAEMON_SCRIPT:-/volume1/docker/care-erp-github/recover-stalled-daemon.sh}" | tee -a "$LOG"
+  printf '  which measures how long THIS MainPID has been failing to finish starting against the\n' | tee -a "$LOG"
+  printf '  measured 18-33 min load bound, and only then restarts the unit — as root.\n' | tee -a "$LOG"
+  printf '  Exiting BEFORE the container loop is the point: the untimed inspect on the next\n' | tee -a "$LOG"
+  printf '  line is what silences a watchdog for the length of an outage.\n' | tee -a "$LOG"
+  exit 11
+fi
 info "Diagnosing — containers first, then the service names the app dials"
 for c in "$WEB_CONTAINER" "$API_CONTAINER" "$DB_CONTAINER" "$REDIS_CONTAINER"; do
-  printf '  %-12s %s\n' "$c" "$(docker inspect --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$c" 2>&1)" | tee -a "$LOG"
+  printf '  %-12s %s\n' "$c" "$(di --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$c")" | tee -a "$LOG"
 done
 
 MISSING=""
@@ -325,8 +393,9 @@ if [ "$MODE" = "check" ]; then
 fi
 
 # ── Step 3: recover, one service at a time, gated on usefulness ──────────────
-DB_ID_BEFORE="$(docker inspect --format '{{.Id}}' "$DB_CONTAINER" 2>/dev/null || true)"
-DB_VOL_BEFORE="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER" 2>/dev/null || true)"
+DB_ID_BEFORE="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
+DB_VOL_BEFORE="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
+[ -n "$DB_ID_BEFORE" ] || warn "care-db identity could not be read BEFORE the repair, so the after-comparison below cannot prove it was not recreated."
 
 restart_one() {
   local svc="$1" container="$2" limit="$3" probe="$4"
@@ -356,8 +425,8 @@ esac
 
 # care-db must be the same container on the same volume: a `restart` never
 # recreates, and if that proof fails something else has already gone wrong.
-DB_ID_AFTER="$(docker inspect --format '{{.Id}}' "$DB_CONTAINER" 2>/dev/null || true)"
-DB_VOL_AFTER="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER" 2>/dev/null || true)"
+DB_ID_AFTER="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
+DB_VOL_AFTER="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
 if [ "$DB_ID_BEFORE" != "$DB_ID_AFTER" ] || [ "$DB_VOL_BEFORE" != "$DB_VOL_AFTER" ]; then
   printf '\n%s✗ STOP%s — care-db changed identity or volume (%s/%s → %s/%s). This script never recreates the database; find out what did before the clinic writes another report.\n' \
     "$BOLD" "$RED" "$DB_ID_BEFORE" "$DB_VOL_BEFORE" "$DB_ID_AFTER" "$DB_VOL_AFTER" | tee -a "$LOG"
