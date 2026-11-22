@@ -193,8 +193,10 @@ async function renderHtml() {
  * sentence, reorders a section, or — the case item 9 had to be proven against —
  * swallows a line break that belongs to the signed text.
  */
-function deliveredBodyCarries(html: string, body: string): void {
-  const m = /<div class="body">([\s\S]*?)<\/div>\s*(?:<div class="closing-statement">|<div class="sigs)/.exec(html);
+function deliveredBodyCarries(html: string | null, body: string): void {
+  // A missing document is the first thing this guard has to report, and the
+  // pattern below cannot say "no .body block" about a render that returned none.
+  const m = /<div class="body">([\s\S]*?)<\/div>\s*(?:<div class="closing-statement">|<div class="sigs)/.exec(html ?? "");
   expect(m, "the delivered document carries a .body block").not.toBeNull();
   expect(m![1].replace(/<\/?strong(?:[^>]*)>/g, "")).toBe(body);
 }

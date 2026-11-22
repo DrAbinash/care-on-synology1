@@ -145,17 +145,37 @@ describe("the structural newline never reaches the printed body", () => {
  */
 type Spacing = { gapMm: number; bodyHeightMm: number; joins: number };
 
+/* Typed by local shapes, not a DOM library — the api-server tsconfig compiles with
+ * `types: ["node"]`, so `document` cannot be referenced as a global here. Same
+ * approach as `reportPresentation.printLayout.test.ts`; both functions below stay
+ * at module scope because Playwright serialises them into the page. */
+type BrowserBox = { top: number; bottom: number; height: number };
+type BrowserNode = {
+  getBoundingClientRect: () => BrowserBox;
+  matches: (sel: string) => boolean;
+  children: BrowserNodeList;
+  insertBefore: (node: BrowserNode, ref: BrowserNode) => void;
+};
+type BrowserNodeList = { length: number; item: (i: number) => BrowserNode | null };
+type BrowserDocument = {
+  querySelector: (sel: string) => BrowserNode | null;
+  createTextNode: (text: string) => BrowserNode;
+};
+
 function measureSpacing(): Spacing {
   const px2mm = (v: number) => v * 25.4 / 96;
-  const body = document.querySelector<HTMLElement>(".body");
+  const doc = (globalThis as unknown as { document: BrowserDocument }).document;
+  const body = doc.querySelector(".body");
   if (!body) return { gapMm: -1, bodyHeightMm: -1, joins: -1 };
-  const kids = Array.from(body.children);
+  const kids = body.children;
   let gapMm = -1;
   // The complaint was the paper above a section heading, so measure exactly that
   // seam: the paragraph that ends one section and the heading that opens the next.
   for (let i = 1; i < kids.length; i++) {
-    if (!kids[i].matches(".section-heading")) continue;
-    gapMm = px2mm(kids[i].getBoundingClientRect().top - kids[i - 1].getBoundingClientRect().bottom);
+    const heading = kids.item(i);
+    const previous = kids.item(i - 1);
+    if (!heading || !previous || !heading.matches(".section-heading")) continue;
+    gapMm = px2mm(heading.getBoundingClientRect().top - previous.getBoundingClientRect().bottom);
     break;
   }
   return {
@@ -167,12 +187,17 @@ function measureSpacing(): Spacing {
 
 /** Re-creates the pre-fix DOM: a newline text node between every pair of blocks. */
 function addStructuralNewlines(): number {
-  const body = document.querySelector<HTMLElement>(".body");
+  const doc = (globalThis as unknown as { document: BrowserDocument }).document;
+  const body = doc.querySelector(".body");
   if (!body) return -1;
-  const kids = Array.from(body.children);
+  const kids = body.children;
   let n = 0;
+  // `children` is live, but it holds ELEMENTS only, so the text nodes inserted
+  // below cannot shift the index of the element still to be read.
   for (let i = 1; i < kids.length; i++) {
-    body.insertBefore(document.createTextNode("\n"), kids[i]);
+    const ref = kids.item(i);
+    if (!ref) continue;
+    body.insertBefore(doc.createTextNode("\n"), ref);
     n++;
   }
   return n;

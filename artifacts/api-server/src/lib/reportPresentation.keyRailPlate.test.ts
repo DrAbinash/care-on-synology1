@@ -56,25 +56,41 @@ type RailPlate = {
   gridBg: string;
 };
 
+/* Typed by local shapes, not a DOM library — the api-server tsconfig compiles with
+ * `types: ["node"]`, so `document` cannot be referenced as a global here. Same
+ * approach as `reportPresentation.printLayout.test.ts`; the function stays at
+ * module scope because Playwright serialises it into the page. */
+type BrowserNode = { getBoundingClientRect: () => Box };
+type BrowserNodeList = { length: number; item: (i: number) => BrowserNode | null };
+type BrowserDocument = {
+  querySelector: (sel: string) => BrowserNode | null;
+  querySelectorAll: (sel: string) => BrowserNodeList;
+};
+type BrowserComputed = { backgroundColor: string };
+
 function measureRailPlate(): RailPlate {
-  const box = (el: Element | null): Box | null => {
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height, right: r.right, bottom: r.bottom };
+  const g = globalThis as unknown as {
+    document: BrowserDocument;
+    getComputedStyle: (el: BrowserNode) => BrowserComputed;
+  };
+  const box = (sel: string): Box | null => {
+    const el = g.document.querySelector(sel);
+    return el ? el.getBoundingClientRect() : null;
   };
   const bg = (sel: string): string => {
-    const el = document.querySelector(sel);
-    return el ? getComputedStyle(el).backgroundColor : "missing";
+    const el = g.document.querySelector(sel);
+    return el ? g.getComputedStyle(el).backgroundColor : "missing";
   };
-  const rail = document.querySelector(".image-panel-side");
-  const cells = Array.from(document.querySelectorAll(".image-panel-side .image-cell")).map((el) => {
-    const r = el.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height, right: r.right, bottom: r.bottom };
-  });
+  const nodes = g.document.querySelectorAll(".image-panel-side .image-cell");
+  const cells: Box[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes.item(i);
+    if (el) cells.push(el.getBoundingClientRect());
+  }
   return {
-    rail: box(rail),
-    heading: box(document.querySelector(".image-panel-side .image-panel-heading")),
-    grid: box(document.querySelector(".image-panel-side .image-grid")),
+    rail: box(".image-panel-side"),
+    heading: box(".image-panel-side .image-panel-heading"),
+    grid: box(".image-panel-side .image-grid"),
     cells,
     railBg: bg(".image-panel-side"),
     headingBg: bg(".image-panel-side .image-panel-heading"),

@@ -181,6 +181,53 @@ function hasChromium(): boolean {
   }
 }
 
+/**
+ * The browser side of this proof is typed by local shapes, not by a DOM library:
+ * the api-server tsconfig compiles with `types: ["node"]` only, so a `document`
+ * reference typed against the global DOM would fail the package typecheck. This
+ * is the same shape `reportPresentation.printLayout.test.ts` uses, and the
+ * function must stay at module scope because Playwright serialises it into the
+ * page.
+ */
+type BrowserNode = { textContent: string | null };
+type BrowserNodeList = { length: number; item: (i: number) => BrowserNode | null };
+type BrowserDocument = {
+  querySelector: (sel: string) => BrowserNode | null;
+  querySelectorAll: (sel: string) => BrowserNodeList;
+};
+type BrowserComputed = { fontWeight: string };
+
+function measuredFontWeights(): {
+  impression: string;
+  findings: string;
+  wrapper: string;
+  bodyDefault: string;
+} {
+  const g = globalThis as unknown as {
+    document: BrowserDocument;
+    getComputedStyle: (el: BrowserNode) => BrowserComputed;
+  };
+  const nodes = g.document.querySelectorAll(".body p");
+  const paragraphs: BrowserNode[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes.item(i);
+    if (el) paragraphs.push(el);
+  }
+  const weightOf = (text: string): string => {
+    const el = paragraphs.find((p) => (p.textContent ?? "").includes(text));
+    return el ? g.getComputedStyle(el).fontWeight : "missing";
+  };
+  const wrapper = g.document.querySelector(".impression-section");
+  const body = g.document.querySelector(".body");
+  return {
+    impression: weightOf("No acute intracranial abnormality."),
+    findings: weightOf("No acute infarct."),
+    wrapper: wrapper ? g.getComputedStyle(wrapper).fontWeight : "missing",
+    // Bolding must not be a side effect of the whole body losing its weight.
+    bodyDefault: body ? g.getComputedStyle(body).fontWeight : "missing",
+  };
+}
+
 describe.skipIf(!hasChromium())("the marked impression computes bold in Chromium (the PDF door)", () => {
   const body = "<div class=\"section-heading\">FINDINGS</div><p>No acute infarct.</p>"
     + "<div class=\"section-heading\">IMPRESSION</div><p>No acute intracranial abnormality.</p>";
@@ -193,23 +240,7 @@ describe.skipIf(!hasChromium())("the marked impression computes bold in Chromium
       await page.emulateMedia({ media: "print" });
       await page.setViewportSize({ width: 794, height: 1123 });
       await page.setContent(html, { waitUntil: "load" });
-      const weights = await page.evaluate(() => {
-        const weightOf = (text: string): string => {
-          const el = Array.from(document.querySelectorAll<HTMLElement>(".body p"))
-            .find((p) => (p.textContent ?? "").includes(text));
-          return el ? getComputedStyle(el).fontWeight : "missing";
-        };
-        return {
-          impression: weightOf("No acute intracranial abnormality."),
-          findings: weightOf("No acute infarct."),
-          wrapper: (() => {
-            const el = document.querySelector<HTMLElement>(".impression-section");
-            return el ? getComputedStyle(el).fontWeight : "missing";
-          })(),
-          // Bolding must not be a side effect of the whole body losing its weight.
-          bodyDefault: getComputedStyle(document.querySelector<HTMLElement>(".body")!).fontWeight,
-        };
-      });
+      const weights = await page.evaluate(measuredFontWeights);
       expect(weights.wrapper).toBe("700");
       expect(weights.impression, "the impression sentence itself").toBe("700");
       expect(weights.findings, "the findings sentence is not swept in").toBe("400");

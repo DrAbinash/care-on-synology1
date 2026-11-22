@@ -58,7 +58,7 @@ function packagedLogoPath(): string {
   const apiStage = stage("api");
   const workdir = apiStage.find((l) => /^WORKDIR\s+\/app\s*$/.test(l));
   expect(workdir, "the api stage's WORKDIR is no longer /app").toBeTruthy();
-  const copy = apiStage.find((l) => l.includes(LOGO_NAME) && /^\s*COPY\b/.test(l));
+  const copy = apiStage.find((l) => l.includes(LOGO_NAME) && /^\s*COPY\b/.test(l)) ?? "";
   expect(copy, "no COPY ships the letter-pad mark into the api runtime layer").toBeTruthy();
   const destination = copy.split(/\s+/).at(-1)!;
   expect(destination).toBe(`./public/${LOGO_NAME}`);
