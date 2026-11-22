@@ -34,6 +34,7 @@ import {
   type PrintFormatAdjustment,
 } from "@/lib/reportPrintFormat";
 import { loadPrintSettings } from "@/lib/reportPdfGenerator";
+import { readWordPaper, writeWordPaper, type WordPaper } from "@/lib/wordPaperPreference";
 
 /**
  * When the real print button appears.
@@ -336,6 +337,10 @@ export default function ReportExportPanel({
       return "word";
     }
   });
+  // Which sheet the Word copy goes on. Read once on mount, from the same
+  // per-browser store as the format above; anything unusable means the pad.
+  // The export door re-reads it at the click, so this copy only has to show it.
+  const [wordPaper, setWordPaper] = useState<WordPaper>(() => readWordPaper());
   const inlineScrollRef = useRef<HTMLDivElement>(null);
   const enlargedScrollRef = useRef<HTMLDivElement>(null);
   const inlineIframeRef = useRef<HTMLIFrameElement>(null);
@@ -553,11 +558,37 @@ export default function ReportExportPanel({
               window.localStorage.setItem(LAST_EXPORT_FORMAT_KEY, "word");
               void onExportWord();
             }}
-            title="Download as Word — same layout as preview"
+            title={wordPaper === "pad"
+              ? "Download as Word for the pre-printed CARE letter-pad — the top space stays empty, because the pad already carries the logo and centre name"
+              : "Download as Word for plain paper — the file prints the CARE letterhead (logo, centre name, address) itself"}
             data-testid="export-word"
           >
             {exportingWord ? <RefreshCw className="h-3 w-3 mr-1 animate-spin" /> : <FileDown className="h-3 w-3 mr-1" />}
             Word
+          </Button>
+          {/* One control for the one thing that actually changes the Word sheet: which
+              paper is in the printer. Kept beside the button it governs rather than
+              buried in the settings drawer, and it governs Word only — the PDF and
+              screen doors keep printing on plain paper with the letterhead, which is
+              what the Header ON/OFF switch below is for. */}
+          <Button
+            size="sm"
+            variant={wordPaper === "blank" ? "default" : "ghost"}
+            className="h-6 text-[10px] px-2"
+            disabled={disabled || exportingWord}
+            onClick={() => {
+              const next: WordPaper = wordPaper === "pad" ? "blank" : "pad";
+              setWordPaper(next);
+              writeWordPaper(next);
+            }}
+            aria-pressed={wordPaper === "blank"}
+            title={wordPaper === "pad"
+              ? "Word prints on the pre-printed pad: the header space is left blank. Click to switch to plain paper, where Word prints the logo, centre name and address itself."
+              : "Word prints on plain paper and carries the CARE letterhead. Click to switch back to the pre-printed pad, whose own header must not be printed over."}
+            data-testid="toggle-word-paper"
+          >
+            <FileDown className="h-3 w-3 mr-1" />
+            {wordPaper === "pad" ? "Word on pad" : "Word on plain paper"}
           </Button>
           <Button
             size="sm"

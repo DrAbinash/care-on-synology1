@@ -489,7 +489,10 @@ export function buildClassicDemographyHeaderHtml(d: {
     .join("\n");
 }
 
-/** Header block shared by Preview / Word / PDF / print (table layout). */
+/** Header block shared by Preview / Word / PDF / print (table layout).
+ *  The `demography-header` class carries no CSS: it is the token
+ *  `radiologyReportWordExport.ts` reads to recognise this grid as page furniture
+ *  rather than report content, so Word does not print the identity twice. */
 export function buildDemographyHeaderHtml(d: ReportDemography): string {
   const esc = escDemographyHtml;
   const name = hasDemographyValue(d.patientName)
@@ -523,7 +526,7 @@ export function buildDemographyHeaderHtml(d: ReportDemography): string {
   const leftSub = refLine ? `<br/>${refLine}` : "";
   const rightSub = metaLine ? `<br/>${metaLine}` : "";
   return `
-<table style="width:100%;border-collapse:collapse;margin:0 0 6px;font-size:14px;">
+<table class="demography-header" style="width:100%;border-collapse:collapse;margin:0 0 6px;font-size:14px;">
   <tr>
     <td style="text-align:left;vertical-align:top;padding:0;"><strong style="font-size:16px;">${name}</strong>${leftSub}</td>
     <td style="text-align:right;vertical-align:top;padding:0;white-space:nowrap;">${ageSexLine}${rightSub}</td>

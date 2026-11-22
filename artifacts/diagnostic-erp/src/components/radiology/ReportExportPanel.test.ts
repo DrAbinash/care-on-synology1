@@ -101,3 +101,60 @@ describe("premium preview image changes", () => {
     expect(options!.queryKey).not.toEqual(originalKey);
   });
 });
+
+describe("the Word paper switch in the export strip", () => {
+  type ElementNode = {
+    type?: unknown;
+    props?: { "data-testid"?: string; title?: string; children?: unknown; onClick?: () => void };
+  };
+  function byTestId(node: unknown, id: string): ElementNode | undefined {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const found = byTestId(child, id);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    if (!node || typeof node !== "object") return undefined;
+    const el = node as ElementNode;
+    if (el.props?.["data-testid"] === id) return el;
+    return byTestId(el.props?.children, id);
+  }
+  function storeWith(initial: Record<string, string> = {}) {
+    const store = new Map(Object.entries(initial));
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+        setItem: (key: string, value: string) => void store.set(key, value),
+      },
+    });
+    return store;
+  }
+
+  it("shows the pad when this browser has not chosen, and says so on the Word button", () => {
+    storeWith();
+    const tree = ReportExportPanel(props());
+    const toggle = byTestId(tree, "toggle-word-paper");
+    expect(toggle, "the export strip carries no Word paper switch").toBeTruthy();
+    expect(toggle!.props!.title).toMatch(/pre-printed pad/);
+    // The label on the button he clicks must name the sheet, or the switch is a
+    // setting he cannot see the effect of.
+    expect(byTestId(tree, "export-word")!.props!.title).toMatch(/letter-pad/);
+  });
+
+  it("shows plain paper when the stored choice says so", () => {
+    storeWith({ "care-report-word-paper": "blank" });
+    const tree = ReportExportPanel(props());
+    expect(byTestId(tree, "toggle-word-paper")!.props!.title).toMatch(/plain paper/);
+    expect(byTestId(tree, "export-word")!.props!.title).toMatch(/plain paper/);
+  });
+
+  it("persists the choice it just showed, so the export door reads the same value", () => {
+    // The door does not take this from React state — it re-reads the store at the
+    // click — so the write is the whole contract between the two.
+    const store = storeWith();
+    const toggle = byTestId(ReportExportPanel(props()), "toggle-word-paper")!;
+    toggle.props!.onClick!();
+    expect(store.get("care-report-word-paper")).toBe("blank");
+  });
+});

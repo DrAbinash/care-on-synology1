@@ -300,8 +300,12 @@ describe("Word export letterpad + body fonts (clinic sample contract)", () => {
     // (`physicalLetterpad: !showLetterpadHeader`), which put a second CARE logo
     // under the one the clinic's letter-pad already has printed — measured in
     // his export as a 1 in top margin plus an embedded word/header1.xml.
-    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*true/);
+    // Plain paper is reachable now, but only through Word's own paper switch,
+    // whose default is the pad — so Word still may never be tied to the
+    // `showLetterpadHeader` boolean the PDF door writes.
+    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*readWordPaper\(\)\s*===\s*"pad"/);
     expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*!showLetterpadHeader/);
+    expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*showLetterpadHeader\b/);
   });
 });
 
@@ -375,9 +379,32 @@ describe("the .docx carries the study identifiers", () => {
     // server's, identifiers included. Word re-renders them in its own header, so a
     // parsed copy must be dropped rather than printed twice on one sheet.
     const html = "<p>UHID: SYNP0014</p><p>ACCESSION: SYNRC6314</p>" + HTML;
-    const out = await exportCapture(html);
-    expect(out.match(/UHID:/g)).toHaveLength(1);
-    expect(out.match(/ACCESSION:/g)).toHaveLength(1);
+    const { all } = await exportCapture(html);
+    expect(all.match(/UHID:/g)).toHaveLength(1);
+    expect(all.match(/ACCESSION:/g)).toHaveLength(1);
+  });
+
+  test("the draft preview's own identity table prints once, on either sheet", async () => {
+    // The Word door for a draft parses `buildPreviewHtml()` — the HTML the screen
+    // shows. Its canonical demography header is a `<table>` carrying the name,
+    // age/sex, referring doctor and the identifiers, and until it was classed as
+    // page furniture the parser read it as report content, so Word printed it next
+    // to the exporter's own identity block: two NAME rows, two AGE/SEX rows, two
+    // REFD. BY rows on one sheet (owner screenshot, 2026-11-22). The header is the
+    // screen's copy of the letterhead, and Word draws its own, so exactly one of
+    // each has to survive — whichever sheet he chose.
+    const html = buildPreviewHtml(BASE_OPTS);
+    for (const physicalLetterpad of [true, false]) {
+      const { all } = await exportCapture(html, physicalLetterpad);
+      // The exporter's own grid, once — and the screen's spelling ("REF. BY:")
+      // nowhere, because that copy is the header the exporter replaced.
+      expect(all.match(/RAMESH KUMAR/g)).toHaveLength(1);
+      expect(all.match(/NAME: RAMESH KUMAR/g)).toHaveLength(1);
+      expect(all.match(/AGE\/SEX:/g)).toHaveLength(1);
+      expect(all.match(/REFD\. BY:/g)).toHaveLength(1);
+      expect(all.match(/DATE:/g)).toHaveLength(1);
+      expect(all).not.toContain("REF. BY:");
+    }
   });
 
   test("Header ON embeds the hospital letterhead in the page header", async () => {
@@ -402,21 +429,29 @@ describe("the .docx carries the study identifiers", () => {
     expect(document).toContain("UHID: SYNP0014");
   });
 
-  async function exportCapture(html: string) {
+  async function exportCapture(html: string, physicalLetterpad = true) {
     vi.stubGlobal("Image", class {
       naturalWidth = 1;
       naturalHeight = 1;
       onload: (() => void) | null = null;
       set src(_value: string) { queueMicrotask(() => this.onload?.()); }
     });
+    vi.mocked(saveAs).mockClear();
     await exportRadiologyReportToWord(html, "duplicate-check", {
-      ...demography, uhid: "SYNP0014", accessionNumber: "SYNRC6314", physicalLetterpad: true,
+      ...demography, uhid: "SYNP0014", accessionNumber: "SYNRC6314", physicalLetterpad,
     });
     const [blob] = vi.mocked(saveAs).mock.calls[0];
     const archive = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
-    const xml = await archive.file("word/document.xml").async("string");
-    return (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join(" ")
-      .replace(/\s+/g, " ").trim();
+    // Word splits a label and its value into separate runs, and the identity can
+    // live in the body (pad) or in the page header (plain paper), so read both
+    // parts and join the runs before counting.
+    const text = (xml: string) =>
+      (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join(" ")
+        .replace(/\s+/g, " ").trim();
+    const document = text(await archive.file("word/document.xml").async("string"));
+    const headerName = Object.keys(archive.files).find((n) => /^word\/header\d*\.xml$/.test(n));
+    const header = headerName ? text(await archive.file(headerName).async("string")) : "";
+    return { document, header, all: `${document} ${header}` };
   }
 });
 
@@ -793,11 +828,13 @@ describe("the selected images fit one Word page, sized by count", () => {
   });
 });
 
-describe("the Word copy always leaves the pre-printed pad's header space blank", () => {
+describe("the Word copy prints on either sheet, and says which one it is for", () => {
   // The owner prints his Word reports on the clinic's letter-pad, which already
   // carries the CARE logo and centre name in the top ~42 mm. Measured on his
   // export of 22 Nov: top margin 1440 twips (1 in) and a `word/header1.xml`
   // holding the logo — the pad's own header printed a second time, below itself.
+  // Plain paper is the other sheet, and it needs that header, so the door now
+  // takes the choice from this browser's paper switch instead of hard-coding it.
   const require = createRequire(import.meta.url);
   const JSZip = createRequire(require.resolve("docx"))("jszip");
   const { convertMillimetersToTwip } = require("docx");
@@ -820,9 +857,10 @@ describe("the Word copy always leaves the pre-printed pad's header space blank",
       { physicalLetterpad, keyImages: [] },
     );
     expect(saveAs).toHaveBeenCalledTimes(1);
-    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const [blob, filename] = vi.mocked(saveAs).mock.calls[0];
     const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
     return {
+      filename: filename as string,
       entries: Object.keys(zip.files),
       xml: await zip.file("word/document.xml").async("string"),
     };
@@ -840,31 +878,43 @@ describe("the Word copy always leaves the pre-printed pad's header space blank",
   });
 
   test("on the pad: no header part, no footer part, and the pad's 42 mm kept empty", async () => {
-    const { entries, xml } = await padArchive(true);
+    const { entries, xml, filename } = await padArchive(true);
     expect(entries.filter((n) => /word\/(header|footer)\d*\.xml/.test(n))).toEqual([]);
     expect(topMarginTwips(xml)).toBe(convertMillimetersToTwip(42));
     // Nothing may be written into that space, so the body starts with the spacer
     // paragraph and no CARE chrome before the demography.
     expect(xml).not.toMatch(/MULTI SLICE|CT SCAN|COLOUR DOPPLER/);
+    // The daily case keeps the plain name — no churn on the file he already knows.
+    expect(filename).toBe("letterpad-pad.docx");
   });
 
   test("the embedded-header door still exists, so blanking the pad is a choice, not a broken header", async () => {
-    const { entries, xml } = await padArchive(false);
+    const { entries, xml, filename } = await padArchive(false);
     expect(entries.filter((n) => /word\/header\d*\.xml/.test(n))).toHaveLength(1);
     expect(entries.filter((n) => /word\/footer\d*\.xml/.test(n))).toHaveLength(1);
     // The digital (plain-paper) door keeps Word's own default top margin.
     expect(topMarginTwips(xml)).toBeLessThan(convertMillimetersToTwip(42));
+    // Marked, because both sheets can be exported for the same study minutes
+    // apart and a twin he cannot tell apart is a report printed on the wrong paper.
+    expect(filename).toBe("letterpad-embedded_blank-paper.docx");
   });
 
-  test("the Word door passes the pad layout unconditionally, not the Header switch", () => {
+  test("the Word door passes this browser's paper switch, defaulting to the pad", () => {
     const src = readFileSync(
       new URL("../hooks/radiology-workspace/useWorkspaceExportShare.ts", import.meta.url),
       "utf8",
     );
-    expect(src).toContain("physicalLetterpad: true,");
+    expect(src).toContain('physicalLetterpad: readWordPaper() === "pad",');
+    // The pad is still the default, which is what ruling 7 asked for: an absent
+    // or unusable stored value has to mean "leave the header space empty".
+    expect(readFileSync(
+      new URL("./wordPaperPreference.ts", import.meta.url), "utf8",
+    )).toMatch(/return window\.localStorage\.getItem\(WORD_PAPER_STORAGE_KEY\) === "blank" \? "blank" : "pad"/);
     // The earlier behaviour wired Word to the same switch the PDF reads; that is
     // what put the logo on top of the pad's logo.
     expect(src).not.toContain("physicalLetterpad: !showLetterpadHeader");
+    expect(src).not.toContain("physicalLetterpad: true");
+    expect(src).not.toContain("physicalLetterpad: false");
   });
 });
 
