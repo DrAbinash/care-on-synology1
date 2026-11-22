@@ -614,7 +614,7 @@ describe("premium two-column print rail (page-1 images beside findings)", () => 
     expect(html).toContain("flex-direction: column");
     expect(html).toContain("aspect-ratio: 1 / 1");
     expect(html).toContain("flex: 0 0 auto");
-    expect(html).toContain("--ki-size: 48mm");
+    expect(html).toContain("--ki-size: 50mm");
     expect(html).not.toContain(".image-viewport {\n      position: relative; width: 100%; flex: 1 1 0;");
   });
 
@@ -653,7 +653,7 @@ describe("premium two-column print rail (page-1 images beside findings)", () => 
     expect(html).toContain("margin-left: auto");
     expect(html).toMatch(/padding:\s*2\.5mm/);
     expect(html).toContain("aspect-ratio: 1 / 1");
-    expect(html).toContain("--ki-size: 26mm");
+    expect(html).toContain("--ki-size: 32mm");
     expect(html).not.toContain("vertical-align: stretch");
   });
 });
