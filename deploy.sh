@@ -325,6 +325,136 @@ daemon_probe() {
     "Only if you have decided the engine is fine:  DEPLOY_SKIP_DAEMON_GATE=1 $0"
 }
 
+# The n-th host address of a CIDR block, as a dotted quad.
+cidr_host() {
+  awk -v cidr="$1" -v off="${2:-10}" 'BEGIN {
+    split(cidr, parts, "/"); prefix = parts[2] + 0;
+    split(parts[1], oct, ".");
+    value = ((oct[1] * 256 + oct[2]) * 256 + oct[3]) * 256 + oct[4];
+    size = 2 ^ (32 - prefix);
+    base = value - (value % size);
+    addr = base + off;
+    printf "%d.%d.%d.%d\n", int(addr / 16777216) % 256, int(addr / 65536) % 256, int(addr / 256) % 256, addr % 256;
+  }'
+}
+
+# The range a CIDR block covers, however the block was named: a network Docker
+# allocated itself is described by its containers' addresses, which name a host
+# inside the range rather than the range itself.
+cidr_range() {
+  awk -v cidr="$1" 'BEGIN {
+    split(cidr, parts, "/"); prefix = parts[2] + 0;
+    split(parts[1], oct, ".");
+    value = ((oct[1] * 256 + oct[2]) * 256 + oct[3]) * 256 + oct[4];
+    size = 2 ^ (32 - prefix);
+    base = value - (value % size);
+    printf "%d.%d.%d.%d/%d\n", int(base / 16777216) % 256, int(base / 65536) % 256, int(base / 256) % 256, base % 256, prefix;
+  }'
+}
+
+# ── Static addressing pre-flight ────────────────────────────────────────────
+# docker-compose.override.yml pins each service's address so that no request
+# the ERP makes has to be answered by Docker's embedded DNS. A pinned address
+# can only be handed out by a network that was CREATED WITH a user-defined
+# subnet. A network Docker allocated itself refuses it:
+#
+#   Error response from daemon: user specified IP address is supported only
+#   when connecting to networks with user configured subnets
+#
+# That refusal does not fail the deploy — it fails the RECREATE. Compose stops
+# and removes the running container before it creates the new one, so the api
+# and the web are gone and never come back, and the clinic is left with no ERP
+# at all. Measured on the NAS 2026-11-22: a scratch network Docker had
+# allocated itself refused a pinned address and took both of its containers down
+# with it, while the ERP's own network took the same address without a word.
+#
+# So this gate asks the engine the only question that matters, BEFORE anything
+# is stopped: will it take the address?
+#
+# It fails closed on that one refusal and on nothing else. Any other reason the
+# probe cannot run — no image, an address already taken, no daemon — is a
+# warning, because a gate that stops deploys it cannot justify is worse than
+# the fault it guards.
+static_addressing_preflight() {
+  local net="${PROJECT_NAME}_default"
+  local image="${PROJECT_NAME}-api:latest"
+  local cfg="" range="" subnet="" ip="" out="" rc=0 off=0 refusal="" pinned=0 f=""
+
+  # Is anything pinned at all? The compose files say so plainly, and the merged
+  # config says so too. Both are asked: the files are the ones that ship, and
+  # the merged config is the authoritative view of what compose will build.
+  # Neither mentioning a pinned address means there is nothing to guard, and the
+  # names resolve through Docker's DNS as they always did.
+  for f in "$DEPLOY_DIR/docker-compose.yml" "$DEPLOY_DIR/docker-compose.override.yml"; do
+    [ -f "$f" ] || continue
+    if grep -q 'ipv4_address' "$f"; then pinned=1; fi
+  done
+  if [ "$pinned" = 0 ]; then
+    cfg="$(dc config --format json 2>/dev/null || true)"
+    case "$cfg" in
+      *ipv4_address*) pinned=1 ;;
+    esac
+  fi
+  [ "$pinned" = 1 ] || return 0
+
+  # Which range to probe in. A network Docker allocated itself has an EMPTY
+  # IPAM config — the range it hands out is declared nowhere — so reading the
+  # subnet from IPAM.Config alone would leave this gate unable to probe the one
+  # case it exists for, and it would fail open on exactly the fault it guards.
+  # The containers attached to such a network carry the range in their own
+  # addresses, so that is what is asked for instead.
+  range="$(docker network inspect "$net" --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)"
+  if [ -z "$range" ]; then
+    range="$(docker network inspect "$net" --format '{{range .Containers}}{{.IPv4Address}} {{end}}' 2>/dev/null | tr ' ' '\n' | grep -m1 '/' || true)"
+  fi
+  if [ -z "$range" ]; then
+    warn "Could not read the address range of ${net}; the static-addressing check did not run."
+    return 0
+  fi
+  subnet="$(cidr_range "$range")"
+
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    warn "No local ${image} to probe with; the static-addressing check did not run."
+    return 0
+  fi
+
+  # base+10 onwards: clear of the gateway at .1 and of the .2-.5 the ERP pins.
+  for off in 10 11 12; do
+    ip="$(cidr_host "$range" "$off")"
+    rc=0
+    out="$(docker run --rm --network "$net" --ip "$ip" --entrypoint /bin/true "$image" 2>&1)" || rc=$?
+    if [ "$rc" = 0 ]; then
+      ok "The engine will hand out a pinned address on ${net} (${subnet}) — probed ${ip}"
+      return 0
+    fi
+    case "$out" in
+      *"user specified IP address"*) refusal="$out"; break ;;
+    esac
+  done
+
+  if [ -n "$refusal" ]; then
+    if [ "$REHEARSE" = 1 ]; then
+      warn "A real run would STOP right here: the Docker engine will not hand out the pinned address this deploy asks for." \
+        "The compose network ${net} (${subnet}) was allocated by Docker itself, and Docker refuses a pinned address on a network it allocated itself:" \
+        "  ${refusal}" \
+        "Compose stops and removes the running ${API_CONTAINER} and ${WEB_CONTAINER} BEFORE it creates the new ones, so this would leave the clinic with no ERP at all — not a failed deploy, a missing one." \
+        "Recreate that network with an explicit subnet — docker-compose.override.yml declares the one to use — and the deploy will go through."
+      return 0
+    fi
+    die "The Docker engine will not hand out the pinned address this deploy asks for." \
+      "The compose network ${net} (${subnet}) was allocated by Docker itself, and Docker refuses a pinned address on a network it allocated itself:" \
+      "  ${refusal}" \
+      "Compose stops and removes the running ${API_CONTAINER} and ${WEB_CONTAINER} BEFORE it creates the new ones, so this would leave the clinic with no ERP at all — not a failed deploy, a missing one." \
+      "Nothing has been deployed: the clinic still runs $(printf '%.12s' "$PRE_SHA")." \
+      "Recreate that network with an explicit subnet — docker-compose.override.yml declares the one to use — and run this script again. Removing a network needs the containers on it stopped first, so plan that for a quiet minute." \
+      "Or take the pinned addresses out of docker-compose.override.yml and let the service names resolve through Docker's DNS again."
+  fi
+
+  warn "Could not confirm that the engine will hand out a pinned address on ${net} (${subnet})."
+  warn "Last answer: ${out:-none}"
+  return 0
+}
+
 # Stamp the commit being deployed into .env, so the build that follows bakes the
 # right value. GIT_COMMIT is a *build* argument (compose `args:` → Dockerfile
 # `ARG GIT_COMMIT`), copied into the image while it is built — after `dc build`
@@ -707,6 +837,16 @@ main() {
       ok "Pending migrations change no schema — no backup required"
     fi
   fi
+
+  # ── 4b/6 Static addressing ─────────────────────────────────────────────────
+  # Before the rehearsal stops, and before anything is built: a pinned address
+  # the engine will not hand out does not fail the deploy, it fails the
+  # recreate, and the recreate is the one step that leaves the clinic with
+  # nothing at all. Cheapest possible moment to learn that is while the
+  # containers are still the ones the clinic is using.
+  echo ""
+  info "4b/6  Static addressing"
+  static_addressing_preflight
 
   # ── 5/6 Rehearsal stops here ───────────────────────────────────────────────
   info "5/6  What a real run would do"
