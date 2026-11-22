@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { chromium } from "playwright";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import {
   exportRadiologyReportToWord,
   parseInlineHtml,
@@ -466,6 +467,164 @@ describe("real Word archive preserves the server's signature and image evidence"
     expect(xml).not.toMatch(/&lt;\/?(?:div|span|strong)\b/);
     expect(xml).not.toContain("Sugandha");
   });
+});
+
+/**
+ * The signature box and column, read out of a produced .docx.
+ *
+ * The owner measured the two doors disagreeing on one signature: Word printed
+ * his ~6 cm mark, the printed page a small one under the name, and the name
+ * itself stood at the left margin while the sign sat at the right. The rule is
+ * the print page's (reportPresentation.ts): `.sigbox .sigimg img` is
+ * `max-width:180px; max-height:50px; object-fit:contain`, and
+ * `.letterpad .sigbox { text-align:right }` over `.sigmeta { margin:0 }`.
+ * A source-text grep cannot show either, so this builds the archive and reads
+ * the extent Word was handed and the alignment of the paragraph that carries
+ * the signer's name.
+ */
+describe("the signature is the print page's size, in the print page's column", () => {
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const EMU_PER_PX = 9525; // docx's own transform: 1 CSS px at 96 dpi
+  // The owner's own capture size, measured from the PDF's XObject.
+  const SIGN_W = 228;
+  const SIGN_H = 206;
+  // The box the print CSS gives the mark.
+  const PRINT_SIGN_BOX = { width: 180, height: 50 };
+
+  let signaturePng = "";
+
+  beforeAll(async () => {
+    // Real PNG bytes at that size, so the image probe answers from the pixels
+    // the archive embeds rather than from a constant asserted here.
+    const { default: sharp } = await import("sharp");
+    const buf = await sharp({
+      create: { width: SIGN_W, height: SIGN_H, channels: 3, background: { r: 200, g: 200, b: 200 } },
+    }).png().toBuffer();
+    signaturePng = `data:image/png;base64,${buf.toString("base64")}`;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  function stubImageProbeFromPng() {
+    vi.stubGlobal("Image", class {
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      set src(value: string) {
+        const bytes = Buffer.from(value.split(",")[1] ?? "", "base64");
+        // PNG IHDR: 8-byte signature, 4-byte length, "IHDR", then width and
+        // height as big-endian uint32.
+        this.naturalWidth = bytes.readUInt32BE(16);
+        this.naturalHeight = bytes.readUInt32BE(20);
+        queueMicrotask(() => this.onload?.());
+      }
+    });
+  }
+
+  async function archive(html: string): Promise<string> {
+    stubImageProbeFromPng();
+    await exportRadiologyReportToWord(html, "signature-box", { physicalLetterpad: true, keyImages: [] });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return await zip.file("word/document.xml").async("string");
+  }
+
+  /** The `<w:p>` that carries a given run of text, and the extent of the one
+   *  picture the archive holds. */
+  function paragraphWith(xml: string, needle: string): string {
+    const p = xml.split(/(?=<w:p\b)/).find((chunk) => chunk.includes(needle));
+    expect(p, `no paragraph carries ${JSON.stringify(needle)}`).toBeTruthy();
+    return p as string;
+  }
+
+  const signedModel = (imageDataUrl: string): ReportDocumentModel => ({
+    reportNumber: "SYNTHETIC-SIGN", studyTitle: "MRI BRAIN", typeLabel: "RADIOLOGY",
+    statusLabel: "SIGNED", clinic: { name: "Synthetic clinic" }, patientRows: [],
+    bodyHtml: "<h3>FINDINGS</h3><p>No acute hemorrhage. Ventricles normal.</p><h3>IMPRESSION</h3><p>No acute intracranial abnormality.</p>",
+    keyImages: [],
+    signatures: [{
+      name: "Dr. O'Neil", qualification: "MD (Radiodiagnosis)", role: "Consultant Radiologist",
+      registrationNo: "REG-SYNTH-1", label: "Signed:", whenLabel: " 21 Oct 2026, 14:35 IST",
+      imageDataUrl,
+    }],
+    stamp: { kind: "verified", label: "SIGNED" }, generatedAtLabel: "",
+  });
+
+  test("the mark is contained in the print page's 180×50 box, not scaled on its longest side", async () => {
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    const scale = Math.min(PRINT_SIGN_BOX.width / SIGN_W, PRINT_SIGN_BOX.height / SIGN_H);
+    const expected = {
+      cx: Math.round(SIGN_W * scale) * EMU_PER_PX,
+      cy: Math.round(SIGN_H * scale) * EMU_PER_PX,
+    };
+    const drawn = /<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml);
+    expect(drawn, "the archive carries no picture at all").toBeTruthy();
+    expect({ cx: Number(drawn![1]), cy: Number(drawn![2]) }).toEqual(expected);
+    // The cap that produced the complaint would have been 220 on the long side.
+    expect(Number(drawn![1])).toBeLessThan(180 * EMU_PER_PX);
+    expect(Number(drawn![2])).toBeLessThanOrEqual(50 * EMU_PER_PX);
+  });
+
+  test("the signer's name and the timestamp stand in the right-hand column, tight", async () => {
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    for (const line of ["Dr. O&apos;Neil", "MD (Radiodiagnosis)", "Reg. No: REG-SYNTH-1", "21 Oct 2026, 14:35 IST"]) {
+      expect(paragraphWith(xml, line), `${line} must sit under the mark`).toMatch(/<w:jc w:val="right"\/>/);
+    }
+    // The clinical body keeps its own placement — this is the signature slot,
+    // not a document-wide alignment change.
+    expect(paragraphWith(xml, "No acute hemorrhage")).not.toMatch(/<w:jc w:val="right"\/>/);
+  });
+
+  test("the slot ends the impression section, so a name is never printed bold", async () => {
+    // IMPRESSION is the last section in that document, and the slot follows it.
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    const impression = paragraphWith(xml, "No acute intracranial abnormality.");
+    expect(impression).toContain("<w:b/>");
+    expect(paragraphWith(xml, "Dr. O&apos;Neil")).not.toContain("<w:b/>");
+  });
+
+  test("an unsigned report's NOT SIGNED mark rides the same column", async () => {
+    const xml = await archive(
+      renderReportDocument({ ...signedModel(signaturePng), signerUnsigned: true }, resolvePresentationTemplate("care-classic")),
+    );
+    expect(xml).toContain("NOT SIGNED");
+    expect(paragraphWith(xml, "NOT SIGNED")).toMatch(/<w:jc w:val="right"\/>/);
+    expect(xml).not.toContain("Dr. O&apos;Neil");
+  });
+
+  /** The two doors on the SAME pixels. Reading the printed page in the browser
+   *  that renders the PDF is the only way to say "Word cannot disagree" — the
+   *  CSS constant alone could be overridden somewhere further down the sheet. */
+  test("the printed page draws that mark the same size the archive was told to draw", async () => {
+    const html = renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic"));
+    const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    let painted;
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      await page.setContent(html, { waitUntil: "load" });
+      painted = await page.evaluate(() => {
+        const img = document.querySelector(".sigbox .sigimg img");
+        if (!img) return null;
+        const r = img.getBoundingClientRect();
+        return { width: r.width, height: r.height };
+      });
+    } finally {
+      await browser.close();
+    }
+    expect(painted, "the print page drew no signature image at all").toBeTruthy();
+    const xml = await archive(html);
+    const drawn = /<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml);
+    expect(drawn).toBeTruthy();
+    // Both are CSS px at 96 dpi, so the numbers are directly comparable; the
+    // tolerance is the rounding the contain fit does on each side.
+    expect(Math.abs(Number(drawn![1]) / EMU_PER_PX - painted!.width)).toBeLessThanOrEqual(2);
+    expect(Math.abs(Number(drawn![2]) / EMU_PER_PX - painted!.height)).toBeLessThanOrEqual(2);
+  }, 30_000);
 });
 
 describe("the owner's fixed closing statement reaches the .docx", () => {

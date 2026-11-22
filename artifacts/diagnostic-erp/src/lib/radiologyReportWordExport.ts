@@ -113,7 +113,12 @@ export type ReportBlock =
   | { type: "heading1"; text: string }
   | { type: "heading2"; text: string }
   | { type: "divider" }
-  | { type: "paragraph"; segments: InlineSegment[] }
+  /** `signatureLine` marks a line of the signature slot — `signame`, `sigmeta`,
+   *  `sigwhen`, `signot` — as the server rendered it. The letter-pad prints that
+   *  slot as one tight right-aligned column under the signer's mark, so the Word
+   *  copy puts it in the same column instead of scattering the name to the left
+   *  margin. */
+  | { type: "paragraph"; segments: InlineSegment[]; signatureLine?: boolean }
   | { type: "list"; ordered: boolean; items: InlineSegment[][] }
   | { type: "callout"; tone: WordCalloutTone; segments: InlineSegment[] }
   | { type: "table"; rows: WordTableRow[] }
@@ -309,7 +314,13 @@ export function parseReportHtmlToBlocks(html: string): ReportBlock[] {
     const [full, titleBar, sectionH, h2, h3, hLevel, hGeneric, ul, ol, p] = m;
     if (m.groups?.signature !== undefined) {
       const text = decodeEntities(stripTags(m.groups.signature.replace(/<br\s*\/?>/gi, "\n"))).trim();
-      if (text) blocks.push({ type: "paragraph", segments: [{ text }] });
+      // Every line of this alternation is the signature SLOT — the name, the
+      // qualification, the registration number, the timestamp, or the absence
+      // of all of them. The letter-pad prints that slot as one tight
+      // right-aligned column under the mark, and Word has to print the same
+      // column or the name lands at the left margin while the sign sits at
+      // the right, which reads as two unrelated things.
+      if (text) blocks.push({ type: "paragraph", segments: [{ text }], signatureLine: true });
       continue;
     }
     // P2-9 — the signer's hand-signature pixels. The server renders them as
@@ -496,6 +507,28 @@ function fitImageBox(naturalWidth: number, naturalHeight: number): { width: numb
   };
 }
 
+/** The signer's mark, in the print page's box: `.sigbox .sigimg img` is
+ *  `max-width: 180px; max-height: 50px; object-fit: contain`
+ *  (reportPresentation.ts). One box for both doors, so a signature cannot be
+ *  5 cm on paper and 1.5 cm in the file emailed to the referrer. */
+const WORD_SIGNATURE_MAX_PX = { width: 180, height: 50 };
+
+/** Contain, with no upscaling: the image keeps its own aspect ratio and never
+ *  exceeds either edge of the box. A size probe that failed (0×0) draws the box
+ *  itself, which is the largest honest guess. */
+function fitIntoBox(
+  naturalWidth: number,
+  naturalHeight: number,
+  box: { width: number; height: number },
+): { width: number; height: number } {
+  if (!naturalWidth || !naturalHeight) return { width: box.width, height: box.height };
+  const scale = Math.min(1, box.width / naturalWidth, box.height / naturalHeight);
+  return {
+    width: Math.max(1, Math.round(naturalWidth * scale)),
+    height: Math.max(1, Math.round(naturalHeight * scale)),
+  };
+}
+
 /** Read a data URL's intrinsic size (browser only) — the aspect ratio must
  *  come from the pixels themselves, not a guessed constant. */
 function probeImageSize(src: string): Promise<{ width: number; height: number }> {
@@ -601,6 +634,12 @@ export async function exportRadiologyReportToWord(
     if (block.type === "heading1" || block.type === "heading2") {
       inImpressionSection = isImpressionSectionHeading(block.text);
     }
+    // The impression is body; the signature slot after it is not. Without this,
+    // a report that closes on IMPRESSION prints the signer's name bold, because
+    // the section rule is still the one the last heading set.
+    if (block.type === "signatureImage" || (block.type === "paragraph" && block.signatureLine)) {
+      inImpressionSection = false;
+    }
     if (block.type === "heading1") {
       children.push(new Paragraph({
         alignment: AlignmentType.CENTER,
@@ -628,26 +667,30 @@ export async function exportRadiologyReportToWord(
         children: [new TextRun({ text: block.text, bold: true, size: 64, color: "6B7280" })],
       }));
     } else if (block.type === "signatureImage") {
-      // P2-9 — the signer's hand-signature, right-aligned above the name lines
-      // the parser already emits (the print page stacks image over sigline over
-      // name). Capped at ~220px so the pixels read as a signature, not a
-      // portrait; a size probe that fails draws the box at the cap.
+      // P2-9 — the signer's hand-signature, in the print page's box and no
+      // bigger. `.sigbox .sigimg img` caps it at 180×50 CSS px with
+      // `object-fit: contain`, so Word has to use that same box: at the old
+      // 220 px max-dimension cap a 228×206 capture printed ≈5.8×5.2 cm here
+      // while the very same report printed ≈1.5×1.3 cm on paper.
       const natural = await probeImageSize(block.src);
-      const scale = Math.min(1, 220 / Math.max(natural.width, natural.height, 1));
+      const box = fitIntoBox(natural.width, natural.height, WORD_SIGNATURE_MAX_PX);
       children.push(new Paragraph({
         alignment: AlignmentType.RIGHT,
-        spacing: { after: 40 },
+        spacing: { after: 20 },
         children: [new ImageRun({
           type: block.mime,
           data: dataUrlToBytes(block.src),
-          transformation: {
-            width: Math.max(1, Math.round((natural.width || 220) * scale)),
-            height: Math.max(1, Math.round((natural.height || 80) * scale)),
-          },
+          transformation: box,
         })],
       }));
     } else if (block.type === "paragraph") {
-      children.push(new Paragraph({ spacing: { after: 120 }, children: runsFor(block.segments, 24, inImpressionSection ? { bold: true } : undefined) }));
+      // The slot's lines stand under the mark in the same right-hand column the
+      // letter-pad uses, and tight against each other (`.sigmeta { margin: 0 }`).
+      children.push(new Paragraph({
+        alignment: block.signatureLine ? AlignmentType.RIGHT : undefined,
+        spacing: { after: block.signatureLine ? 20 : 120 },
+        children: runsFor(block.segments, 24, inImpressionSection ? { bold: true } : undefined),
+      }));
     } else if (block.type === "list") {
       block.items.forEach((item, i) => {
         const runs = block.ordered
