@@ -81,8 +81,23 @@ describe("queue date defaults (few-clicks pass 2)", () => {
     expect(src).toContain("const [dateFrom, setDateFrom] = useState(() => daysAgoISO(1));");
     expect(src).toContain("const [dateTo, setDateTo] = useState(() => todayISO());");
     expect(src).toContain(
-      'import { DATE_PRESETS, daysAgoISO, studyDateInRange, todayISO } from "@/lib/dateRangePresets";',
+      'import { DATE_PRESETS, activeDatePresetLabel, daysAgoISO, quickDatePresets, studyDateInRange, todayISO } from "@/lib/dateRangePresets";',
     );
+  });
+
+  it("Today and Yesterday sit outside the popover, without moving the other presets", () => {
+    const chipsIdx = src.indexOf('data-testid="worklist-quick-date-presets"');
+    expect(chipsIdx).toBeGreaterThan(0);
+    const chips = src.slice(chipsIdx, src.indexOf("</div>", chipsIdx));
+    // The chips come from the shared preset list, not a hardcoded duplicate of it.
+    expect(chips).toContain("quickDatePresets().map((p)");
+    expect(chips).toContain("onClick={() => setDatePreset(p.from(), p.to())}");
+    // Which window the list is showing is visible on the chip itself.
+    expect(chips).toContain("aria-pressed={active}");
+    expect(chips).toContain("activeDatePresetLabel(dateFrom, dateTo) === p.label");
+    // The popover keeps the whole DATE_PRESETS list, so nothing was removed.
+    const popoverPresets = src.indexOf("{DATE_PRESETS.map((p) => (", chipsIdx);
+    expect(popoverPresets).toBeGreaterThan(chipsIdx);
   });
 
   it("Clear remains the explicit all-time override", () => {

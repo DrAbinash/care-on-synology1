@@ -78,7 +78,9 @@ export function studyDateInRange(
   return true;
 }
 
-export const DATE_PRESETS = [
+export type DatePreset = { label: string; from: () => string; to: () => string };
+
+export const DATE_PRESETS: DatePreset[] = [
   { label: "Today", from: () => todayISO(), to: () => todayISO() },
   { label: "Yesterday", from: () => daysAgoISO(1), to: () => daysAgoISO(1) },
   /** Reporting Workspace default — last two IST calendar days. */
@@ -86,3 +88,21 @@ export const DATE_PRESETS = [
   { label: "This Week", from: () => startOfWeekISO(), to: () => todayISO() },
   { label: "This Month", from: () => startOfMonthISO(), to: () => todayISO() },
 ];
+
+/** The two windows an operator changes to on almost every visit. Surfaces keep
+ *  the full DATE_PRESETS list inside their date popover and show these outside
+ *  it, so "yesterday's cases" costs one click instead of a popover plus a pick. */
+export const QUICK_DATE_PRESET_LABELS = ["Today", "Yesterday"] as const;
+
+export function quickDatePresets(): DatePreset[] {
+  return DATE_PRESETS.filter((p) => (QUICK_DATE_PRESET_LABELS as readonly string[]).includes(p.label));
+}
+
+/** Which preset the shown window actually is, or null when it is some other
+ *  window. Compared as calendar days, so a hand-picked pair that happens to be
+ *  today lights the Today chip too: the chip reports what the list is showing,
+ *  not which control produced it. */
+export function activeDatePresetLabel(dateFrom: string, dateTo: string): string | null {
+  if (!dateFrom || !dateTo) return null;
+  return DATE_PRESETS.find((p) => p.from() === dateFrom && p.to() === dateTo)?.label ?? null;
+}

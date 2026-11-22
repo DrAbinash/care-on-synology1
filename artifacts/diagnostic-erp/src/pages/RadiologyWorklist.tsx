@@ -9,7 +9,7 @@ import { launchViewer, recordFailedLaunch, recordSuccessfulLaunch, resolveActive
 import { launchRadiologyStudy } from "@/lib/studyLaunchService";
 import { normalizeModality, isUltrasoundModality } from "@/lib/usgModality";
 import { sanitizeDicomSex } from "@workspace/pathology";
-import { DATE_PRESETS, daysAgoISO, studyDateInRange, todayISO } from "@/lib/dateRangePresets";
+import { DATE_PRESETS, activeDatePresetLabel, daysAgoISO, quickDatePresets, studyDateInRange, todayISO } from "@/lib/dateRangePresets";
 import { buildPacsWorklistUrl, shouldIncludeOrthanc } from "@/lib/pacsWorklistQuery";
 import { shouldOpenWorklistRowFromClick, worklistHasTextSelection } from "@/lib/worklistRowOpen";
 import { Button } from "@/components/ui/button";
@@ -1712,9 +1712,33 @@ export default function RadiologyWorklist() {
                 </Button>
               )}
 
+              {/* The two windows the day actually turns on sit outside the popover,
+                  so they cost one click. Every other preset, and the raw pickers,
+                  stay in the Dates popover below — this is an addition, not a move.
+                  A chip lights up when the list is already showing that window,
+                  including when the same pair was typed by hand. */}
+              <div className="ml-auto flex items-center gap-1 shrink-0" data-testid="worklist-quick-date-presets">
+                {quickDatePresets().map((p) => {
+                  const active = activeDatePresetLabel(dateFrom, dateTo) === p.label;
+                  return (
+                    <Button
+                      key={p.label}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "outline"}
+                      className="h-7 text-[11px] px-2"
+                      aria-pressed={active}
+                      onClick={() => setDatePreset(p.from(), p.to())}
+                    >
+                      {p.label}
+                    </Button>
+                  );
+                })}
+              </div>
+
               <Popover>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" size="sm" className="h-7 px-2 text-[11px] gap-1 ml-auto shrink-0">
+                  <Button variant="outline" size="sm" className="h-7 px-2 text-[11px] gap-1 shrink-0">
                     <CalendarDays className="h-3 w-3" />
                     {dateFrom || dateTo
                       ? `${dateFrom ? dateFrom.slice(5) : "…"}→${dateTo ? dateTo.slice(5) : "…"}`

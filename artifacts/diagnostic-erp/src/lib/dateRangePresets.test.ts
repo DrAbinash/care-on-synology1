@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { daysAgoISO, shiftISODate, todayISO } from "./dateRangePresets";
+import { DATE_PRESETS, activeDatePresetLabel, daysAgoISO, quickDatePresets, shiftISODate, todayISO } from "./dateRangePresets";
 
 // shiftISODate replaces the Appointments.tsx bug: navigateDate() used to do
 // `new Date(selectedDate + "T00:00:00")` (parsed as LOCAL midnight, i.e. IST
@@ -45,5 +45,43 @@ describe("daysAgoISO", () => {
   it("is yesterday of todayISO, not local-midnight shifted into IST", () => {
     expect(daysAgoISO(1)).toBe(shiftISODate(todayISO(), -1));
     expect(daysAgoISO(0)).toBe(todayISO());
+  });
+});
+
+// The Worklist Hub shows two of these presets as chips outside its date
+// popover, so the pairing rule and the "which window is this" rule are both
+// worth pinning here rather than in a source-text grep of the page.
+describe("quickDatePresets", () => {
+  it("is exactly Today and Yesterday, in the popover's order", () => {
+    expect(quickDatePresets().map((p) => p.label)).toEqual(["Today", "Yesterday"]);
+  });
+
+  it("hands back the same windows the popover uses, not a second implementation", () => {
+    for (const chip of quickDatePresets()) {
+      const inPopover = DATE_PRESETS.find((p) => p.label === chip.label)!;
+      expect(chip.from()).toBe(inPopover.from());
+      expect(chip.to()).toBe(inPopover.to());
+    }
+  });
+});
+
+describe("activeDatePresetLabel", () => {
+  it("names the window the list is showing", () => {
+    expect(activeDatePresetLabel(todayISO(), todayISO())).toBe("Today");
+    expect(activeDatePresetLabel(daysAgoISO(1), daysAgoISO(1))).toBe("Yesterday");
+    expect(activeDatePresetLabel(daysAgoISO(1), todayISO())).toBe("Today + Yesterday");
+  });
+
+  it("stays silent for an open-ended window, so no chip lies about it", () => {
+    expect(activeDatePresetLabel("", "")).toBeNull();
+    expect(activeDatePresetLabel(todayISO(), "")).toBeNull();
+    expect(activeDatePresetLabel("", todayISO())).toBeNull();
+  });
+
+  it("matches a hand-picked pair as readily as a preset click", () => {
+    // The chip reports what the list shows, not which control produced it.
+    const from = daysAgoISO(1);
+    expect(activeDatePresetLabel(from, from)).toBe("Yesterday");
+    expect(activeDatePresetLabel("2026-01-05", "2026-01-09")).toBeNull();
   });
 });
