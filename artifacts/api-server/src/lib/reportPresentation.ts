@@ -229,6 +229,51 @@ export interface ReportDocumentModel {
   autoPrint?: boolean;
 }
 
+/**
+ * The authority a report's own record prints, in the three places a document
+ * says it: the status chip, the footer bar and the identity table's Status row.
+ *
+ * Owner ruling 2026-11-22, on a report he had signed that still printed
+ * "PRELIMINARY — pending verification": "make signing itself print as final."
+ * Signing is the act that authorizes a radiology report — verification is an
+ * internal audit step, and it still shows where it always showed (the worklist
+ * and the hub's own pending-verification badges). What must not happen is a
+ * signed patient document calling itself preliminary, because the referrer treats
+ * what he receives as the report, and a caveat that is not ours to hedge turns a
+ * finished opinion into a half one.
+ *
+ * All three lines come from one decision on purpose: the chip saying SIGNED
+ * beside a Status row saying PENDING VERIFICATION is the same defect wearing a
+ * different hat, and only one of the two was ever looked at.
+ *
+ * Lives here rather than at the call site because the rule has to be reachable
+ * without a database: it reads two timestamp columns and a status slug.
+ */
+export function reportAuthority(record: {
+  verifiedAt?: Date | string | null;
+  signedAt?: Date | string | null;
+  status?: string | null;
+}): { stamp: ReportDocumentModel["stamp"]; statusLabel: string } {
+  if (record.verifiedAt) {
+    return {
+      stamp: { kind: "verified", label: `VERIFIED on ${new Date(record.verifiedAt).toLocaleString("en-IN")}` },
+      statusLabel: "VERIFIED",
+    };
+  }
+  if (record.signedAt) {
+    return {
+      stamp: { kind: "verified", label: `SIGNED on ${new Date(record.signedAt).toLocaleString("en-IN")}` },
+      statusLabel: "SIGNED",
+    };
+  }
+  // Nothing has authorized this document, so it prints its own lifecycle status
+  // — which for a draft is DRAFT, and the chip says so in the same breath.
+  return {
+    stamp: { kind: "draft", label: "DRAFT (not signed)" },
+    statusLabel: (record.status ?? "draft").replace(/_/g, " ").toUpperCase(),
+  };
+}
+
 // ── Template model (Phase 8/9 — registry + typography slots) ────────────────
 
 export type PresentationSlot =

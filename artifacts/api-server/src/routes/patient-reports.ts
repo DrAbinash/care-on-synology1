@@ -111,6 +111,7 @@ import {
 import {
   renderReportDocument,
   formatReportDateShort,
+  reportAuthority,
   type ReportDocumentModel, type ReportKeyImageModel, type ReportParameterRow, type ReportPatientRow, type ReportSignatureModel,
 } from "../lib/reportPresentation";
 import {
@@ -4133,11 +4134,8 @@ async function renderReportVersionHtml(reportId: number, autoPrint: boolean, use
     } catch { /* ignore parse errors */ }
   }
 
-  const stamp: ReportDocumentModel["stamp"] = r.verifiedAt
-    ? { kind: "verified", label: `VERIFIED on ${new Date(r.verifiedAt).toLocaleString("en-IN")}` }
-    : r.signedAt
-      ? { kind: "pending", label: "PRELIMINARY — pending verification" }
-      : { kind: "draft", label: "DRAFT (not signed)" };
+  const authority = reportAuthority(r);
+  const stamp: ReportDocumentModel["stamp"] = authority.stamp;
 
   function sigModel(sig: typeof sigPrimary, fallbackName: string | null, label: string, when: Date | null): ReportSignatureModel | null {
     if (!sig && !fallbackName) return null;
@@ -4257,14 +4255,14 @@ async function renderReportVersionHtml(reportId: number, autoPrint: boolean, use
     { key: "testName", label: "Test", value: row.testName ?? "\u2014" },
     { label: "Test Code", value: row.testCode ?? "\u2014" },
     { label: "Type", value: r.type.toUpperCase() },
-    { label: "Status", value: r.status.replace(/_/g, " ").toUpperCase() },
+    { label: "Status", value: authority.statusLabel },
   ];
 
   const model: ReportDocumentModel = {
     reportNumber: r.reportNumber,
     studyTitle: r.title,
     typeLabel: r.type.toUpperCase(),
-    statusLabel: r.status.replace(/_/g, " ").toUpperCase(),
+    statusLabel: authority.statusLabel,
     clinic: {
       name: clinic?.name ?? "Care Diagnostics",
       tagline: clinic?.tagline ?? "",
