@@ -107,8 +107,8 @@ before overriding.
 | `radiology_worklist_accession_uq` reported "missing" by the schema verifier | The schema **deliberately** rejects it: `radiologyWorklist.ts:24` — `accession_number` is "nullable, NOT globally unique". `study_instance_uid` is the real identifier. Creating this index is wrong. |
 | `idx_bills_referred_by_id`, `idx_bills_referred_by_created`, `idx_orders_referred_by` reported "missing" | They reference `bills.referred_by_id`, which is not in the Drizzle schema. `zz_schema_reconcile_20260709.sql` tries and swallows the failure into a `RAISE WARNING`. Verifier expectation drift, not a DB defect. Also commission territory — see below. |
 | 14 `fetal_usg_*` type mismatches (`timestamp` vs `timestamptz`) | Flagged **non-blocking by the verifier itself**. Schema state is `full_pass`. |
-| `proxy_pass http://$api_upstream;` with **no** URI part and **no** `$request_uri` | Measured against real nginx: `$request_uri` silently ignores `rewrite` (a `rewrite ... break` proxied the *pre*-rewrite URI). The bare form is byte-identical to the old literal across a 17-row matrix. Adding a URI part to `location = /health` **drops the query string**. |
-| `docker/nginx.conf` comments never spell out the old literal `http://api:8080` | The operator pre-flight gate is `grep -c 'http://api:8080' docker/nginx.conf` → must be 0. A comment containing it makes the gate unpassable. |
+| `proxy_pass http://api:8080;` with **no** URI part and **no** `$request_uri` | Measured against real nginx: `$request_uri` silently ignores `rewrite` (a `rewrite ... break` proxied the *pre*-rewrite URI). The bare form is byte-identical to the old literal across a 17-row matrix. Adding a URI part to `location = /health` **drops the query string**. |
+| `docker/nginx.conf` names the upstream **literally**, and its comments never spell out that literal | The upstream's address is pinned by `docker-compose.override.yml` and handed to the container in `/etc/hosts`, so nginx resolves it from that file at config load and never asks Docker's embedded DNS — which is served *by* dockerd, and is exactly what died on 2026-11-22. The operator pre-flight gate is `grep -c 'http://api:8080' docker/nginx.conf` → must print **5** (one per proxied location) and no comment may add a sixth. |
 | Commission / super-admin code | **Parked by the owner** — actively being modified elsewhere. Ships as a USB plugin; `routes/commission.ts` is a one-line stub. Do not touch without asking. |
 
 ---
@@ -176,17 +176,23 @@ node scripts/migration-bootstrap-smoke.mjs
 #   diff the URI each one forwards. See PR #259 for the 17-row matrix.
 ```
 
-**Deploy-time pre-flight for the nginx resolver** (the one assumption never
-tested here — no docker daemon in the dev sandbox):
+**Deploy-time pre-flight for the nginx upstream** (the one assumption never
+tested here — no docker daemon in the dev sandbox). The upstream is resolved
+from the container's own `/etc/hosts`, so what matters is that the file carries
+the api's address and that no resolver directive crept back in:
 
 ```bash
-docker compose exec web cat /etc/resolv.conf   # MUST contain 127.0.0.11
-grep -c 'http://api:8080' docker/nginx.conf    # MUST print 0
+docker compose exec web grep ' api:' /etc/hosts   # MUST list the api's pinned address
+grep -cE '^[[:space:]]*(resolver|resolver_timeout)[[:space:]]' docker/nginx.conf   # MUST print 0
+grep -c 'http://api:8080' docker/nginx.conf    # MUST print 5 (one per proxied location)
 ```
 
-If `127.0.0.11` is absent, **do not rebuild web** — every `/api` request would
-stall then 502, while `docker ps` still reports `care-web` healthy (because
-`/nginx-health` is answered by nginx itself and never touches the upstream).
+If `/etc/hosts` has no `api` entry, **do not rebuild web** — nginx resolves the
+upstream at config load, so a web container started without that entry refuses
+to start (`host not found in upstream`), and one started with a stale entry
+proxies to an address nothing is listening on: every `/api` request 502s while
+`docker ps` still reports `care-web` healthy (because `/nginx-health` is
+answered by nginx itself and never touches the upstream).
 
 ---
 

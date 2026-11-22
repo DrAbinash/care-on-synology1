@@ -334,7 +334,15 @@ describe("the /api/ location stays a single proxied block", () => {
     expect(added.length, "a regex location for /reset would own every method").toBe(0);
     const targets = [...directives.matchAll(/^\s*proxy_pass\s+(\S+?);/gm)].map((m) => m[1]);
     expect(targets.length, "still exactly five proxied locations").toBe(5);
-    for (const t of targets) expect(t).toContain("$api_upstream");
+    // All five must name ONE upstream. A second name would be a second
+    // implicit upstream group, resolved from a different entry, so one block
+    // would keep talking to an address the other four do not use. Which
+    // upstream it is, and how that name is resolved, belongs to
+    // nginxUpstreamResolution.test.ts.
+    expect(new Set(targets).size, "the five proxied blocks must name one upstream").toBe(1);
+    expect(targets[0], "the five proxied blocks must name the api upstream").toBe(
+      "http://api:8080",
+    );
     const forwarded = [...directives.matchAll(/proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto;/g)];
     expect(forwarded.length).toBe(5);
   });
