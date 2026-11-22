@@ -95,6 +95,22 @@ type MyDailySummaryData = {
   isFiltered: boolean;
   from: string;
   to: string;
+  /** Emergency bills the desk handed CARE that CARE never turned into a bill. */
+  emergencyImport?: {
+    openCount: number;
+    openAmount: number;
+    items: {
+      emergencyTransactionUuid: string;
+      emergencyBillNumber: string;
+      clinicDay: string;
+      reason: string;
+      netAmount: number;
+      patientLabel: string | null;
+      entryStaffName: string;
+      attempts: number;
+      lastSeenAt: string;
+    }[];
+  };
   staffNames: string[];
   summary: MyDailySummarySummary;
   byMethod: Record<string, number>;
@@ -464,6 +480,64 @@ const DRAWER_STATUS_CONFIG: Record<DrawerStatusKey, {
     icon: AlertTriangle,
   },
 };
+
+// ─── Emergency bills CARE did not import ──────────────────────────────────────
+// Renders only when CARE actually holds an open exception for the range. An
+// empty day shows nothing here — this strip exists to say "money is missing",
+// so it must never appear as a routine panel.
+
+function EmergencyImportAlert({ data }: { data: MyDailySummaryData | undefined }) {
+  const [open, setOpen] = useState(false);
+  const em = data?.emergencyImport;
+  if (!em || em.openCount === 0) return null;
+  const plural = em.openCount === 1 ? "" : "s";
+  return (
+    <div
+      data-testid="emergency-import-alert"
+      className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/25 shadow-sm overflow-hidden"
+    >
+      <button type="button" onClick={() => setOpen((v) => !v)} className="w-full flex items-start gap-2 px-4 py-2.5 text-left">
+        <AlertTriangle size={14} className="text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+        <span className="flex-1">
+          <span className="block text-[13px] font-bold text-rose-700 dark:text-rose-300">
+            {em.openCount} emergency bill{plural} not imported · {fmt(em.openAmount)}
+          </span>
+          <span className="block text-[11px] text-rose-600/90 dark:text-rose-400/90">
+            The emergency desk sent {em.openCount === 1 ? "it" : "these"} to CARE and CARE holds no bill for{" "}
+            {em.openCount === 1 ? "it" : "them"} — this money is not in the ledger. Retry the sync from the
+            emergency desk; the alert clears on its own once CARE has the bill.
+          </span>
+        </span>
+        {open
+          ? <ChevronUp size={13} className="text-rose-500 shrink-0 mt-0.5" />
+          : <ChevronDown size={13} className="text-rose-500 shrink-0 mt-0.5" />}
+      </button>
+
+      {open && (
+        <div className="px-4 pb-3">
+          <div className="space-y-1">
+            {em.items.map((it) => (
+              <div
+                key={it.emergencyTransactionUuid}
+                className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 border-t border-rose-200 dark:border-rose-900 pt-1 text-[11px]"
+              >
+                <span className="font-bold text-rose-700 dark:text-rose-300">{it.emergencyBillNumber}</span>
+                <span className="tabular-nums font-bold text-rose-700 dark:text-rose-300 text-right">{fmt(it.netAmount)}</span>
+                <span className="text-rose-700/90 dark:text-rose-300/90 truncate">
+                  {it.patientLabel || "—"} · {it.entryStaffName} · {it.clinicDay}
+                </span>
+                <span className="text-rose-600/80 dark:text-rose-400/80 text-right">
+                  {it.attempts > 1 ? `${it.attempts} attempts` : "1 attempt"}
+                </span>
+                <span className="col-span-2 text-rose-600/90 dark:text-rose-400/90 break-words">{it.reason}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 // ─── Drawer Status Card ───────────────────────────────────────────────────────
 
@@ -2499,6 +2573,23 @@ export default function MyDailySummary() {
 
     const tables: ExportTable[] = [];
 
+    const emergencyOpen = data.emergencyImport;
+    if (emergencyOpen && emergencyOpen.openCount > 0) {
+      tables.push({
+        title: `Emergency bills not imported (${emergencyOpen.openCount} · ${amt(emergencyOpen.openAmount)})`,
+        headers: ["Emergency bill", "Clinic day", "Patient", "Entered by", "Amount", "Attempts", "Why it failed"],
+        rows: emergencyOpen.items.map((it) => [
+          it.emergencyBillNumber,
+          it.clinicDay,
+          it.patientLabel || "-",
+          it.entryStaffName,
+          amt(it.netAmount),
+          String(it.attempts),
+          it.reason,
+        ]),
+      });
+    }
+
     if (isOwner && data.discountBills.length > 0) {
       tables.push({
         title: "Discounted Bills",
@@ -2592,6 +2683,7 @@ export default function MyDailySummary() {
       />
 
       <div className="px-4 sm:px-6 pb-10 space-y-5">
+      <EmergencyImportAlert data={data} />
       {isOwner && <InfrastructurePulseStrip />}
 
       {/* ── Date Range Picker ── */}

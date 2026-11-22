@@ -10,6 +10,7 @@ import {
   emptyImportResult,
   emergencyMasterSyncIntervalHours,
   formatEmgBillNumber,
+  isImportedOutcome,
   isSafeToAutoImport,
   needsManualPatientResolution,
   PatientResolutionError,
@@ -258,6 +259,39 @@ describe("idempotency accounting", () => {
     expect(r.created).toBe(1);
     expect(r.alreadyReconciled).toBe(2);
     expect(r.failures).toBe(0);
+  });
+
+  // The counters are how many; the desk needs to know which bill it may mark
+  // synced. EMG-20261122-00006 was counted as reconciled and never existed.
+  it("names every bill it accounted for, including the ones that failed", () => {
+    let r = emptyImportResult();
+    r = applyIdempotentOutcome(r, "created", "u-1", undefined, { emergencyBillNumber: "EMG-20261122-00005", careBillId: 14520 });
+    r = applyIdempotentOutcome(r, "failure", "u-2", "duplicate key value violates unique constraint \"idx_payments_bill_reference_uq\"", {
+      emergencyBillNumber: "EMG-20261122-00006",
+    });
+    r = applyIdempotentOutcome(r, "conflict", "u-3", "CONFLICT: two patients match", { emergencyBillNumber: "EMG-20261122-00007" });
+    expect(r.outcomes.map((o) => [o.emergencyBillNumber, o.outcome])).toEqual([
+      ["EMG-20261122-00005", "created"],
+      ["EMG-20261122-00006", "failed"],
+      ["EMG-20261122-00007", "conflict"],
+    ]);
+    expect(r.outcomes[0]!.careBillId).toBe(14520);
+    expect(r.outcomes[1]!.careBillId).toBeNull();
+    expect(r.outcomes[1]!.error).toContain("idx_payments_bill_reference_uq");
+  });
+
+  it("only created and already_reconciled count as imported", () => {
+    const kinds = ["created", "already_reconciled", "failed", "conflict", "review"] as const;
+    const imported = kinds.filter((k) =>
+      isImportedOutcome({
+        emergencyTransactionUuid: "u",
+        emergencyBillNumber: "EMG-20261122-00001",
+        outcome: k,
+        careBillId: k === "created" ? 1 : null,
+        error: null,
+      }),
+    );
+    expect(imported).toEqual(["created", "already_reconciled"]);
   });
 });
 

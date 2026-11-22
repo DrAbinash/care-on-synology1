@@ -2819,6 +2819,34 @@ async function runStartupMigrations(): Promise<void> {
 
       -- USG TV queue: auto-complete token when DICOM lands (see migrations/add_queue_display_settings_auto_complete_on_dicom.sql)
       ALTER TABLE queue_display_settings ADD COLUMN IF NOT EXISTS auto_complete_token_on_dicom BOOLEAN NOT NULL DEFAULT TRUE;
+
+      -- Emergency import exceptions (see migrations/zzzzzzzzzzzzzzzzzzzzz_emergency_import_exceptions.sql).
+      -- Mirrors the tracked migration because a Container Manager or --no-deps recreate never runs
+      -- care-db-patch-v2, and the importer writes this table on the very first push after deploy.
+      CREATE TABLE IF NOT EXISTS emergency_import_exceptions (
+        id SERIAL PRIMARY KEY,
+        emergency_transaction_uuid TEXT NOT NULL,
+        emergency_bill_number TEXT NOT NULL,
+        clinic_day TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        reason TEXT NOT NULL,
+        net_amount NUMERIC(12,2) NOT NULL,
+        patient_label TEXT,
+        entry_staff_name TEXT NOT NULL,
+        source_device TEXT,
+        batch_id INTEGER REFERENCES emergency_reconciliation_batches(id),
+        care_bill_id INTEGER REFERENCES bills(id),
+        resolution TEXT,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        resolved_at TIMESTAMPTZ
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS emergency_import_exceptions_open_uq
+        ON emergency_import_exceptions (emergency_transaction_uuid)
+        WHERE status = 'open';
+      CREATE INDEX IF NOT EXISTS emergency_import_exceptions_day_status_idx
+        ON emergency_import_exceptions (clinic_day, status);
     `);
 
     logger.info("Startup migrations applied");
