@@ -489,22 +489,37 @@ function dataUrlToBytes(dataUrl: string): Uint8Array {
   return out;
 }
 
-/** The largest box a key image may occupy in the Word body, in CSS px
- *  (the docx transformation is in px at 96 dpi — content width is ~6.5 in).
+/** The largest port a single key image may occupy, in CSS px (the docx
+ *  transformation is in px at 96 dpi — content width is ~6.5 in).
  *  P2-9 — 480, not 320: at 320px a 512×512 DICOM capture printed barely half
  *  the size the PDF rail gives it, and the Word copy was the poor cousin of
- *  every other surface. 480px ≈ 5 in, still inside the 6.5 in text column. */
+ *  every other surface. 480px ≈ 5 in, still inside the 6.5 in text column.
+ *  It is a cap only: keyImageGrid() below shrinks it whenever the count needs
+ *  more than one picture across the page. */
 const WORD_IMAGE_MAX_PX = 480;
 
-function fitImageBox(naturalWidth: number, naturalHeight: number): { width: number; height: number } {
-  if (!naturalWidth || !naturalHeight) {
-    return { width: WORD_IMAGE_MAX_PX, height: Math.round(WORD_IMAGE_MAX_PX * 0.75) };
-  }
-  const scale = Math.min(1, WORD_IMAGE_MAX_PX / Math.max(naturalWidth, naturalHeight));
-  return {
-    width: Math.max(1, Math.round(naturalWidth * scale)),
-    height: Math.max(1, Math.round(naturalHeight * scale)),
-  };
+/** The Word sheet the key-image grid is laid out on: A4 with the export's own
+ *  margins leaves a ~6.5 in text column (624 CSS px at 96 dpi) and roughly
+ *  9.1 in of body below a one-line heading (870 px). */
+const WORD_TEXT_COLUMN_PX = 624;
+const WORD_GRID_PAGE_HEIGHT_PX = 870;
+/** One caption line under a picture, and the cell's own left/right margins. */
+const WORD_GRID_CAPTION_PX = 34;
+const WORD_GRID_CELL_GAP_PX = 12;
+
+/** Key-image ports sized by count. The print door does exactly this in its side
+ *  rail (`--ki-size` per `data-image-count`); Word has no rail, so the same rule
+ *  is applied across the full column instead. One picture keeps the old 480 px;
+ *  N share the width and the page, which is the difference between four selected
+ *  images filling one page and spilling across three. */
+function keyImageGrid(count: number): { columns: number; sizePx: number; columnWidthPx: number } {
+  const columns = count <= 1 ? 1 : count <= 4 ? 2 : 3;
+  const rows = Math.ceil(count / columns);
+  const columnWidthPx = Math.floor(WORD_TEXT_COLUMN_PX / columns);
+  const widthBudget = columnWidthPx - 2 * WORD_GRID_CELL_GAP_PX;
+  const heightBudget = Math.floor((WORD_GRID_PAGE_HEIGHT_PX - rows * WORD_GRID_CAPTION_PX) / rows);
+  const sizePx = Math.max(96, Math.min(WORD_IMAGE_MAX_PX, widthBudget, heightBudget));
+  return { columns, sizePx, columnWidthPx };
 }
 
 /** The signer's mark, in the print page's box: `.sigbox .sigimg img` is
@@ -736,48 +751,74 @@ export async function exportRadiologyReportToWord(
     }
   }
 
-  // ── The key-image rail ──
-  // The PDF door draws these from the same merged set; the Word document used
-  // to drop them entirely (the parser has no <figure> vocabulary and the
-  // client fallback prints a text-only stand-in). One heading, then one
-  // centered picture per entry — pixels where they arrived, words where they
-  // did not, and the radiologist's caption under its own picture.
+  // ── The key images ──
+  // The PDF door draws this same merged set in the side rail. Word has no rail,
+  // so the set goes under the report in a borderless grid whose ports are sized
+  // by count, starting on its own page: four selected captures then fill one
+  // page instead of being split two-and-two across sheets, which is what the
+  // owner measured and asked to stop. Pixels where they arrived, words where
+  // they did not, and every caption under its own picture.
   if (keyImageSpecs.length > 0) {
+    const grid = keyImageGrid(keyImageSpecs.length);
     children.push(new Paragraph({
-      spacing: { before: 200, after: 80 },
+      pageBreakBefore: true,
+      spacing: { before: 0, after: 80 },
       children: [new TextRun({ text: "KEY IMAGES", bold: true, size: 26, underline: {} })],
     }));
-    for (const img of keyImageSpecs) {
-      if (img.kind === "image") {
-        const natural = await probeImageSize(img.src);
-        const box = fitImageBox(natural.width, natural.height);
-        children.push(new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 120, after: img.caption ? 20 : 120 },
-          children: [new ImageRun({
-            type: img.mime,
-            data: dataUrlToBytes(img.src),
-            transformation: { width: box.width, height: box.height },
-          })],
-        }));
-      } else {
-        children.push(new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 120, after: img.caption ? 20 : 120 },
-          // E-16 — name WHICH attachment could not be read, the same way the
-          // PDF's integrity line does: a failed cell that names nothing cannot
-          // be found in the PACS or the report's own attachment list.
-          children: [new TextRun({ text: `IMAGE COULD NOT BE READ${img.identity ? ` — ${img.identity}` : ""}`, bold: true, size: 20, color: "B91C1C" })],
-        }));
+    const none = { style: BorderStyle.NONE, size: 0, color: "FFFFFF" };
+    const cellMargins = { top: 40, bottom: 40, left: 60, right: 60 };
+    const gridRows: InstanceType<typeof TableRow>[] = [];
+    for (let start = 0; start < keyImageSpecs.length; start += grid.columns) {
+      const cells: InstanceType<typeof TableCell>[] = [];
+      for (const img of keyImageSpecs.slice(start, start + grid.columns)) {
+        const cellChildren: InstanceType<typeof Paragraph>[] = [];
+        if (img.kind === "image") {
+          const natural = await probeImageSize(img.src);
+          const box = fitIntoBox(natural.width, natural.height, { width: grid.sizePx, height: grid.sizePx });
+          cellChildren.push(new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: img.caption ? 20 : 0 },
+            children: [new ImageRun({
+              type: img.mime,
+              data: dataUrlToBytes(img.src),
+              transformation: box,
+            })],
+          }));
+        } else {
+          cellChildren.push(new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: img.caption ? 20 : 0 },
+            // E-16 — name WHICH attachment could not be read, the same way the
+            // PDF's integrity line does: a failed cell that names nothing cannot
+            // be found in the PACS or the report's own attachment list.
+            children: [new TextRun({ text: `IMAGE COULD NOT BE READ${img.identity ? ` — ${img.identity}` : ""}`, bold: true, size: 20, color: "B91C1C" })],
+          }));
+        }
+        if (img.caption) {
+          cellChildren.push(new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 0 },
+            children: [new TextRun({ text: img.caption, italics: true, size: 18 })],
+          }));
+        }
+        cells.push(new TableCell({ margins: cellMargins, children: cellChildren }));
       }
-      if (img.caption) {
-        children.push(new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { after: 120 },
-          children: [new TextRun({ text: img.caption, italics: true, size: 20 })],
-        }));
+      // The last row is short whenever the count is odd; an empty cell keeps the
+      // pictures above it in their columns instead of re-flowing the row.
+      while (cells.length < grid.columns) {
+        cells.push(new TableCell({ margins: cellMargins, children: [new Paragraph({ children: [] })] }));
       }
+      gridRows.push(new TableRow({ cantSplit: true, children: cells }));
     }
+    children.push(new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      columnWidths: Array.from({ length: grid.columns }, () => grid.columnWidthPx),
+      borders: {
+        top: none, bottom: none, left: none, right: none,
+        insideHorizontal: none, insideVertical: none,
+      },
+      rows: gridRows,
+    }));
   }
 
   const noBorder = {

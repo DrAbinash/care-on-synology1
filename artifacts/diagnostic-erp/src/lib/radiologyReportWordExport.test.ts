@@ -627,6 +627,132 @@ describe("the signature is the print page's size, in the print page's column", (
   }, 30_000);
 });
 
+/**
+ * Four selected captures on ONE Word page.
+ *
+ * The owner's words: "the images 4 of them should fill one page (smaller in
+ * size image)". Measured cause: every picture was capped only by
+ * `WORD_IMAGE_MAX_PX` (480 px ≈ 5 in) and stacked in its own paragraph, so four
+ * 512×512 DICOM captures needed ~1,920 px of a ~870 px sheet — three pages,
+ * two of them one image wide. The fix is the print rail's own rule (ports sized
+ * by count) moved across the full Word column.
+ *
+ * These read the PRODUCED archive: how many pictures, how big each was told to
+ * be, which row of which table cell it sits in, and whether the whole set fits
+ * one sheet. Real Word's page count is read separately over the same bytes.
+ */
+describe("the selected images fit one Word page, sized by count", () => {
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const EMU_PER_PX = 9525;
+  // The sheet the grid is laid out on: ~6.5 in wide, ~9.1 in of body.
+  const COLUMN_PX = 624;
+  const BODY_HEIGHT_PX = 870;
+  const CAPTION_PX = 34;
+
+  let png512 = "";
+  let png1024x768 = "";
+
+  beforeAll(async () => {
+    const { default: sharp } = await import("sharp");
+    png512 = `data:image/png;base64,${(await sharp({ create: { width: 512, height: 512, channels: 3, background: { r: 10, g: 20, b: 30 } } }).png().toBuffer()).toString("base64")}`;
+    png1024x768 = `data:image/png;base64,${(await sharp({ create: { width: 1024, height: 768, channels: 3, background: { r: 40, g: 50, b: 60 } } }).png().toBuffer()).toString("base64")}`;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  /** A probe that answers from the PNG's own IHDR, the way a browser does. */
+  async function archiveWithKeyImages(keyImages: { src: string; caption: string | null }[]): Promise<string> {
+    vi.stubGlobal("Image", class {
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      set src(value: string) {
+        const bytes = Buffer.from(value.split(",")[1] ?? "", "base64");
+        this.naturalWidth = bytes.readUInt32BE(16);
+        this.naturalHeight = bytes.readUInt32BE(20);
+        queueMicrotask(() => this.onload?.());
+      }
+    });
+    const html = renderReportDocument(
+      {
+        reportNumber: "SYNTHETIC-KI", studyTitle: "MRI BRAIN", typeLabel: "RADIOLOGY",
+        statusLabel: "SIGNED", clinic: { name: "Synthetic clinic" }, patientRows: [],
+        bodyHtml: "<h3>FINDINGS</h3><p>No acute hemorrhage. Ventricles normal.</p>",
+        keyImages: keyImages.map((image, i) => ({ ...image, displayOrder: i })),
+        signatures: [], stamp: { kind: "verified", label: "SIGNED" }, generatedAtLabel: "",
+      },
+      resolvePresentationTemplate("care-classic"),
+    );
+    await exportRadiologyReportToWord(html, "key-image-grid", { physicalLetterpad: true, keyImages });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return await zip.file("word/document.xml").async("string");
+  }
+
+  // Built per call: `png512` only exists once beforeAll() has decoded it.
+  const four = () => ["Axial T2", "Sagittal T1", "Axial DWI", "Coronal FLAIR"].map((caption) => ({ src: png512, caption }));
+
+  function extents(xml: string) {
+    return [...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)]
+      .map((m) => ({ w: Math.round(Number(m[1]) / EMU_PER_PX), h: Math.round(Number(m[2]) / EMU_PER_PX) }));
+  }
+
+  test("four captures become a two-row grid, and every one of them is square", async () => {
+    const xml = await archiveWithKeyImages(four());
+    const sizes = extents(xml);
+    expect(sizes).toHaveLength(4);
+    expect(new Set(sizes.map((s) => `${s.w}x${s.h}`)).size).toBe(1);
+    const size = sizes[0].w;
+    // Two across the column, so no picture may be wider than its half-column.
+    expect(size).toBeLessThanOrEqual(Math.floor(COLUMN_PX / 2));
+    // …and the whole set, captions included, has to live inside one sheet.
+    const stackedHeight = 2 * (size + CAPTION_PX);
+    expect(stackedHeight).toBeLessThan(BODY_HEIGHT_PX);
+    // The grid is a table: two rows, four picture-bearing cells, in order.
+    expect((xml.match(/<w:tr\b/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((xml.match(/<w:tc>/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    for (const caption of ["Axial T2", "Sagittal T1", "Axial DWI", "Coronal FLAIR"]) {
+      expect(xml).toContain(caption);
+    }
+  });
+
+  test("the grid starts on its own page, so the set cannot be split across sheets", async () => {
+    const xml = await archiveWithKeyImages(four());
+    const heading = xml.split(/(?=<w:p\b)/).find((p) => p.includes("KEY IMAGES"));
+    expect(heading).toContain('<w:pageBreakBefore/>');
+  });
+
+  test("a lone capture keeps the size it always had", async () => {
+    const xml = await archiveWithKeyImages([{ src: png512, caption: "Axial T2" }]);
+    expect(extents(xml)).toEqual([{ w: 480, h: 480 }]);
+  });
+
+  test("a wide picture is contained, not stretched into a square port", async () => {
+    const xml = await archiveWithKeyImages([
+      { src: png1024x768, caption: "Axial T2" }, { src: png1024x768, caption: "Sagittal T1" },
+    ]);
+    const [a, b] = extents(xml);
+    expect(a.w / a.h).toBeCloseTo(1024 / 768, 2);
+    expect(b).toEqual(a);
+    expect(a.w).toBeLessThanOrEqual(Math.floor(COLUMN_PX / 2));
+  });
+
+  test("an unreadable cell still takes its place in the grid, and names itself", async () => {
+    const xml = await archiveWithKeyImages([
+      { src: png512, caption: "Axial T2" }, { src: "", caption: "Sagittal T1" },
+      { src: png512, caption: "Axial DWI" }, { src: png512, caption: "Coronal FLAIR" },
+    ]);
+    expect(extents(xml)).toHaveLength(3);
+    expect(xml).toContain("IMAGE COULD NOT BE READ");
+    expect(xml).toContain("Sagittal T1");
+  });
+});
+
 describe("the owner's fixed closing statement reaches the .docx", () => {
   // A referrer is sent this file, so the Word copy must agree with the printed one:
   // the mandated sentence present, and present exactly once. This converter is
