@@ -793,7 +793,10 @@ export default function RadiologyWorklist() {
   // filter bucket via the same normalizer the modality Select already uses.
   const [modalityFilter, setModalityFilter] = useState(() => {
     const param = new URLSearchParams(window.location.search).get("modality");
-    if (!param) return "all";
+    // MRI is the queue this page is opened for, so a bare visit lands on it
+    // rather than on a mixed list nobody reads. An explicit ?modality= still
+    // wins, and an unrecognised one still falls back to the full list.
+    if (!param) return "MR";
     const normalized = normalizeModality(param);
     return MODALITY_OPTIONS.includes(normalized) ? normalized : "all";
   });

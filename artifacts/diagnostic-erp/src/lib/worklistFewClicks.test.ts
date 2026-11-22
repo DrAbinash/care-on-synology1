@@ -58,6 +58,24 @@ describe("worklist row opens the study (few-clicks pass 2)", () => {
   });
 });
 
+describe("the queue opens on MRI (owner ruling 2026-11-22)", () => {
+  it("a bare visit defaults to MR, while an explicit ?modality= still wins", () => {
+    const initIdx = src.indexOf("const [modalityFilter, setModalityFilter] = useState(() => {");
+    expect(initIdx).toBeGreaterThan(0);
+    const init = src.slice(initIdx, src.indexOf("});", initIdx));
+    expect(init).toContain('const param = new URLSearchParams(window.location.search).get("modality");');
+    // The no-param branch is the default the page opens with.
+    expect(init.indexOf('if (!param) return "MR";')).toBeGreaterThan(-1);
+    // Anything the operator asked for by URL is normalised and honoured, and a
+    // value this page cannot filter on falls back to the full list, not MRI.
+    expect(init).toContain("const normalized = normalizeModality(param);");
+    expect(init).toContain('return MODALITY_OPTIONS.includes(normalized) ? normalized : "all";');
+    expect(init.indexOf('return MODALITY_OPTIONS.includes(normalized)')).toBeGreaterThan(
+      init.indexOf('if (!param) return "MR";'),
+    );
+  });
+});
+
 describe("queue date defaults (few-clicks pass 2)", () => {
   it("the list opens on the last two IST calendar days by default", () => {
     expect(src).toContain("const [dateFrom, setDateFrom] = useState(() => daysAgoISO(1));");
