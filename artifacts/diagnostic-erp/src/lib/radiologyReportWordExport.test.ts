@@ -379,9 +379,32 @@ describe("the .docx carries the study identifiers", () => {
     // server's, identifiers included. Word re-renders them in its own header, so a
     // parsed copy must be dropped rather than printed twice on one sheet.
     const html = "<p>UHID: SYNP0014</p><p>ACCESSION: SYNRC6314</p>" + HTML;
-    const out = await exportCapture(html);
-    expect(out.match(/UHID:/g)).toHaveLength(1);
-    expect(out.match(/ACCESSION:/g)).toHaveLength(1);
+    const { all } = await exportCapture(html);
+    expect(all.match(/UHID:/g)).toHaveLength(1);
+    expect(all.match(/ACCESSION:/g)).toHaveLength(1);
+  });
+
+  test("the draft preview's own identity table prints once, on either sheet", async () => {
+    // The Word door for a draft parses `buildPreviewHtml()` — the HTML the screen
+    // shows. Its canonical demography header is a `<table>` carrying the name,
+    // age/sex, referring doctor and the identifiers, and until it was classed as
+    // page furniture the parser read it as report content, so Word printed it next
+    // to the exporter's own identity block: two NAME rows, two AGE/SEX rows, two
+    // REFD. BY rows on one sheet (owner screenshot, 2026-11-22). The header is the
+    // screen's copy of the letterhead, and Word draws its own, so exactly one of
+    // each has to survive — whichever sheet he chose.
+    const html = buildPreviewHtml(BASE_OPTS);
+    for (const physicalLetterpad of [true, false]) {
+      const { all } = await exportCapture(html, physicalLetterpad);
+      // The exporter's own grid, once — and the screen's spelling ("REF. BY:")
+      // nowhere, because that copy is the header the exporter replaced.
+      expect(all.match(/RAMESH KUMAR/g)).toHaveLength(1);
+      expect(all.match(/NAME: RAMESH KUMAR/g)).toHaveLength(1);
+      expect(all.match(/AGE\/SEX:/g)).toHaveLength(1);
+      expect(all.match(/REFD\. BY:/g)).toHaveLength(1);
+      expect(all.match(/DATE:/g)).toHaveLength(1);
+      expect(all).not.toContain("REF. BY:");
+    }
   });
 
   test("Header ON embeds the hospital letterhead in the page header", async () => {
@@ -406,21 +429,29 @@ describe("the .docx carries the study identifiers", () => {
     expect(document).toContain("UHID: SYNP0014");
   });
 
-  async function exportCapture(html: string) {
+  async function exportCapture(html: string, physicalLetterpad = true) {
     vi.stubGlobal("Image", class {
       naturalWidth = 1;
       naturalHeight = 1;
       onload: (() => void) | null = null;
       set src(_value: string) { queueMicrotask(() => this.onload?.()); }
     });
+    vi.mocked(saveAs).mockClear();
     await exportRadiologyReportToWord(html, "duplicate-check", {
-      ...demography, uhid: "SYNP0014", accessionNumber: "SYNRC6314", physicalLetterpad: true,
+      ...demography, uhid: "SYNP0014", accessionNumber: "SYNRC6314", physicalLetterpad,
     });
     const [blob] = vi.mocked(saveAs).mock.calls[0];
     const archive = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
-    const xml = await archive.file("word/document.xml").async("string");
-    return (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join(" ")
-      .replace(/\s+/g, " ").trim();
+    // Word splits a label and its value into separate runs, and the identity can
+    // live in the body (pad) or in the page header (plain paper), so read both
+    // parts and join the runs before counting.
+    const text = (xml: string) =>
+      (xml.match(/<w:t[^>]*>([^<]*)<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join(" ")
+        .replace(/\s+/g, " ").trim();
+    const document = text(await archive.file("word/document.xml").async("string"));
+    const headerName = Object.keys(archive.files).find((n) => /^word\/header\d*\.xml$/.test(n));
+    const header = headerName ? text(await archive.file(headerName).async("string")) : "";
+    return { document, header, all: `${document} ${header}` };
   }
 });
 

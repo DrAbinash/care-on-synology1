@@ -228,14 +228,21 @@ const CALLOUT_INK: Record<WordCalloutTone, { bold?: boolean; color: string }> = 
 
 /**
  * `<table>` markup the letter-pad itself draws: the sheet wrapper, the
- * NAME/AGE/SEX identity grid, the patient block. These are page furniture and the
- * Word exporter draws its own header, so parsing one as report content would
- * print the demography twice. Every other table in the document is clinical: the
- * spinal canal AP table (`spinalCanalApTable.ts` — an inline-styled `<table>`
- * with no class at all), the lab `params` table, the client preview's
- * `findings-table`, and the measurement table the report generator draws.
+ * NAME/AGE/SEX identity grid, the patient block, and the client preview's
+ * canonical identity header (`demography-header`, drawn by
+ * `buildDemographyHeaderHtml` for the screen and for a draft's print HTML).
+ * These are page furniture and the Word exporter draws its own header, so parsing
+ * one as report content would print the demography twice. Every other table in the
+ * document is clinical: the spinal canal AP table (`spinalCanalApTable.ts` — an
+ * inline-styled `<table>` with no class at all), the lab `params` table, the client
+ * preview's `findings-table`, and the measurement table the report generator draws.
  */
-const LETTERPAD_TABLE_CLASSES = new Set(["letterpad-sheet", "letterpad-demo", "patient-table"]);
+const LETTERPAD_TABLE_CLASSES = new Set([
+  "letterpad-sheet",
+  "letterpad-demo",
+  "patient-table",
+  "demography-header",
+]);
 
 /** True when the `<table>` open tag's own class list names letter-pad furniture.
  *  Tested token by token against the class attribute, so `class="x-letterpad-sheet"`
