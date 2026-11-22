@@ -179,6 +179,24 @@ export interface ImportBatchResult {
   conflicts: number;
   skippedReview: number;
   failureDetails: Array<{ uuid: string; error: string }>;
+  /**
+   * What happened to each bill the desk supplied, named. The counters above
+   * only say how many; a device cannot prove a specific bill landed from them,
+   * and an unconfirmed bill must not be reported as synced (see EMG-20261122).
+   */
+  outcomes: EmergencyImportOutcome[];
+}
+
+export const IMPORT_OUTCOMES = ["created", "already_reconciled", "conflict", "review", "failed"] as const;
+export type EmergencyImportOutcomeKind = (typeof IMPORT_OUTCOMES)[number];
+
+export interface EmergencyImportOutcome {
+  emergencyTransactionUuid: string;
+  emergencyBillNumber: string;
+  outcome: EmergencyImportOutcomeKind;
+  /** Set only when CARE actually holds a bill for this emergency transaction. */
+  careBillId: number | null;
+  error: string | null;
 }
 
 export interface MasterPushCounts {

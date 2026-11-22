@@ -71,3 +71,25 @@ export function buildEmergencyOrderNotes(t: EmergencyTransaction): string {
     `original_staff=${t.createdByStaffName}`,
   ].join("; ");
 }
+
+/**
+ * One payment reference per split, unique inside the bill.
+ *
+ * `idx_payments_bill_reference_uq` is unique on (bill_id, reference_number) for
+ * non-null references, and every split of an emergency bill used to be stamped
+ * with the same `EMG-<bill>` string — so a cash + UPI bill threw 23505 part-way
+ * through the import transaction, the whole bill rolled back, and the caller
+ * read the violation as "already imported". EMG-20261122-00006 was lost that way.
+ *
+ * The emergency bill number already carries the `EMG-` prefix, so it is used
+ * verbatim here rather than prefixed again.
+ */
+export function emergencyPaymentReferences(
+  emergencyBillNumber: string,
+  splits: Array<{ referenceNumber?: string | null }>,
+): string[] {
+  return splits.map((p, i) => {
+    const base = p.referenceNumber?.trim() || emergencyBillNumber;
+    return splits.length > 1 ? `${base}-${i + 1}` : base;
+  });
+}

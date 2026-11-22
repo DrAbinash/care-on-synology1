@@ -1,4 +1,5 @@
-import { pgTable, text, serial, timestamp, integer, jsonb, uniqueIndex, boolean } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, timestamp, integer, jsonb, numeric, uniqueIndex, index, boolean } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { billsTable } from "./bills";
 import { patientsTable } from "./patients";
 
@@ -87,3 +88,45 @@ export const emergencyPatientResolutionsTable = pgTable("emergency_patient_resol
 }));
 
 export type EmergencyPatientResolution = typeof emergencyPatientResolutionsTable.$inferSelect;
+
+/**
+ * An emergency bill the desk handed CARE that CARE did NOT turn into a bill.
+ *
+ * The desk's own `sync_status` is a claim about a request it made, not about a
+ * row CARE wrote, so it cannot be the source of truth for "is this money in the
+ * ledger?" — on 2026-11-22 three bills were marked synced there and exist
+ * nowhere here. This table is written by the importer itself, in the same pass
+ * that counts the batch, so an open row means CARE definitively has no bill for
+ * that emergency transaction. `My Daily Summary` reads it.
+ *
+ * One open row per transaction (partial unique index); resolved rows stay for
+ * the audit trail, so a bill that failed four times and then imported shows
+ * three resolved rows and no open one.
+ */
+export const emergencyImportExceptionsTable = pgTable("emergency_import_exceptions", {
+  id: serial("id").primaryKey(),
+  emergencyTransactionUuid: text("emergency_transaction_uuid").notNull(),
+  emergencyBillNumber: text("emergency_bill_number").notNull(),
+  /** Asia/Kolkata calendar day the emergency bill was raised on — the day the desk staff is accountable for. */
+  clinicDay: text("clinic_day").notNull(),
+  status: text("status").notNull().default("open"), // open | resolved
+  reason: text("reason").notNull(),
+  netAmount: numeric("net_amount").notNull(),
+  patientLabel: text("patient_label"),
+  entryStaffName: text("entry_staff_name").notNull(),
+  sourceDevice: text("source_device"),
+  batchId: integer("batch_id").references(() => emergencyReconciliationBatchesTable.id),
+  careBillId: integer("care_bill_id").references(() => billsTable.id),
+  resolution: text("resolution"),
+  attempts: integer("attempts").notNull().default(1),
+  firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+}, (t) => ({
+  openUq: uniqueIndex("emergency_import_exceptions_open_uq")
+    .on(t.emergencyTransactionUuid)
+    .where(sql`${t.status} = 'open'`),
+  dayStatusIdx: index("emergency_import_exceptions_day_status_idx").on(t.clinicDay, t.status),
+}));
+
+export type EmergencyImportException = typeof emergencyImportExceptionsTable.$inferSelect;

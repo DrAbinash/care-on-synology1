@@ -48,11 +48,18 @@ import {
   clinicDayBoundsIst,
   emergencyClientRef,
   emergencyOrderClientRef,
+  emergencyPaymentReferences,
   mapEmergencyGender,
   parseEmergencyPhoneMatchScope,
   synthesizeDob,
   type EmergencyPhoneMatchScope,
 } from "./emergencyReconcileHelpers";
+
+import {
+  findImportedCareBillId,
+  recordEmergencyImportException,
+  resolveEmergencyImportException,
+} from "./emergencyImportExceptions";
 
 import {
   enrichCandidates,
@@ -70,17 +77,6 @@ export {
   type EmergencyPhoneMatchScope,
 } from "./emergencyReconcileHelpers";
 
-
-function isUniqueViolation(err: unknown): boolean {
-  let cur: unknown = err;
-  for (let i = 0; i < 6 && cur && typeof cur === "object"; i++) {
-    const e = cur as { code?: string; message?: string; cause?: unknown };
-    if (e.code === "23505") return true;
-    if (/duplicate key value violates unique constraint/i.test(e.message ?? "")) return true;
-    cur = e.cause;
-  }
-  return false;
-}
 
 /**
  * Load CARE patient candidates for emergency match.
@@ -316,12 +312,19 @@ export async function importEmergencyTransactions(opts: {
 
   for (const row of preview) {
     const t = row.transaction;
+    const identity = { emergencyBillNumber: t.emergencyBillNumber };
     if (row.alreadyImported) {
-      result = applyIdempotentOutcome(result, "already_reconciled");
+      result = applyIdempotentOutcome(result, "already_reconciled", t.emergencyTransactionUuid, undefined, {
+        ...identity,
+        careBillId: row.careBillId,
+      });
+      await resolveEmergencyImportException(t.emergencyTransactionUuid, row.careBillId, "already in CARE");
       continue;
     }
     if (row.blocked) {
-      result = applyIdempotentOutcome(result, "review", t.emergencyTransactionUuid, row.blockReason ?? "void");
+      result = applyIdempotentOutcome(result, "review", t.emergencyTransactionUuid, row.blockReason ?? "void", identity);
+      // A bill cancelled on the device is not money anyone is waiting for.
+      await resolveEmergencyImportException(t.emergencyTransactionUuid, null, row.blockReason ?? "voided on the emergency device");
       continue;
     }
     const forcedPatientId = assign[t.emergencyTransactionUuid] ?? row.resolution?.carePatientId ?? null;
@@ -332,6 +335,7 @@ export async function importEmergencyTransactions(opts: {
         row.matchClass === "CONFLICT" ? "conflict" : "review",
         t.emergencyTransactionUuid,
         row.matchReason,
+        identity,
       );
       continue;
     }
@@ -344,13 +348,38 @@ export async function importEmergencyTransactions(opts: {
         importedBy: opts.importedBy,
         batchId: batch.id,
       });
-      result = applyIdempotentOutcome(result, imported === "already" ? "already_reconciled" : "created");
+      result = applyIdempotentOutcome(
+        result,
+        imported.already ? "already_reconciled" : "created",
+        t.emergencyTransactionUuid,
+        undefined,
+        { ...identity, careBillId: imported.billId },
+      );
+      await resolveEmergencyImportException(t.emergencyTransactionUuid, imported.billId, "imported");
     } catch (err) {
-      if (isUniqueViolation(err)) {
-        result = applyIdempotentOutcome(result, "already_reconciled");
+      const msg = err instanceof Error ? err.message : String(err);
+      // Only CARE's own rows can excuse a failed insert. A unique violation
+      // proves nothing until the bill it collided with is found.
+      const settledBillId = await findImportedCareBillId(t.emergencyTransactionUuid);
+      if (settledBillId != null) {
+        result = applyIdempotentOutcome(result, "already_reconciled", t.emergencyTransactionUuid, undefined, {
+          ...identity,
+          careBillId: settledBillId,
+        });
+        await resolveEmergencyImportException(t.emergencyTransactionUuid, settledBillId, "imported by a concurrent attempt");
       } else {
-        const msg = err instanceof Error ? err.message : String(err);
-        result = applyIdempotentOutcome(result, "failure", t.emergencyTransactionUuid, msg);
+        result = applyIdempotentOutcome(result, "failure", t.emergencyTransactionUuid, msg, identity);
+        await recordEmergencyImportException({
+          emergencyTransactionUuid: t.emergencyTransactionUuid,
+          emergencyBillNumber: t.emergencyBillNumber,
+          clinicDay: clinicDayBoundsIst(t.createdAt).dayKey,
+          reason: msg,
+          netAmount: Number.isFinite(Number(t.netAmount)) ? Number(t.netAmount) : 0,
+          patientLabel: `${t.patient.firstName ?? ""} ${t.patient.lastName ?? ""}`.trim() || null,
+          entryStaffName: t.createdByStaffName?.trim() || "emergency desk",
+          sourceDevice: opts.sourceNas ?? null,
+          batchId: batch.id,
+        });
       }
     }
   }
@@ -378,7 +407,7 @@ async function importOneTransaction(opts: {
   importMethod: ImportMethod;
   importedBy: string;
   batchId: number;
-}): Promise<"created" | "already"> {
+}): Promise<{ already: boolean; billId: number | null }> {
   const { t } = opts;
   const clientRef = emergencyClientRef(t.emergencyTransactionUuid);
   const existingBill = await db
@@ -404,7 +433,7 @@ async function importOneTransaction(opts: {
         payloadJson: t as unknown as Record<string, unknown>,
       })
       .onConflictDoNothing({ target: emergencyImportedTransactionsTable.emergencyTransactionUuid });
-    return "already";
+    return { already: true, billId: existingBill[0].id };
   }
 
   if (!t.lines.length) throw new Error("Emergency transaction has no line items");
@@ -532,14 +561,15 @@ async function importOneTransaction(opts: {
       : paid > 0
         ? [{ method: "cash" as const, amount: paid, referenceNumber: null }]
         : [];
-    for (const p of toInsert) {
+    const refs = emergencyPaymentReferences(t.emergencyBillNumber, toInsert);
+    for (const [i, p] of toInsert.entries()) {
       const [pay] = await tx
         .insert(paymentsTable)
         .values({
           billId: bill.id,
           amount: Number(p.amount).toFixed(2),
           method: p.method || "cash",
-          referenceNumber: p.referenceNumber ?? `EMG-${t.emergencyBillNumber}`,
+          referenceNumber: refs[i],
           notes: `source=${SOURCE}; emergency_transaction_uuid=${t.emergencyTransactionUuid}`,
           recordedByName: actor,
         })
@@ -565,7 +595,7 @@ async function importOneTransaction(opts: {
     return { already: false as const, billId: bill.id, patientId, payments, billNumber: bill.billNumber, actor };
   });
 
-  if (created.already) return "already";
+  if (created.already) return { already: true, billId: created.billId ?? null };
 
   const ledgerId = await getWalkInLedgerId();
   const [orderRow] = await db
@@ -606,5 +636,5 @@ async function importOneTransaction(opts: {
     });
   }
 
-  return "created";
+  return { already: false, billId: created.billId ?? null };
 }

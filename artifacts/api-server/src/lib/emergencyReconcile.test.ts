@@ -4,6 +4,7 @@ import {
   clinicDayBoundsIst,
   emergencyClientRef,
   emergencyOrderClientRef,
+  emergencyPaymentReferences,
   mapEmergencyGender,
   parseEmergencyPhoneMatchScope,
   synthesizeDob,
@@ -65,5 +66,32 @@ describe("emergency reconcile helpers", () => {
     expect(notes).toContain(`source=${SOURCE}`);
     expect(notes).toContain("EMG-20260814-00001");
     expect(notes).toContain("11111111-1111-4111-8111-111111111111");
+  });
+
+  // EMG-20261122-00006: a cash + UPI emergency bill died on
+  // idx_payments_bill_reference_uq inside the import transaction, and the
+  // resulting 23505 was reported to the desk as "already reconciled".
+  it("gives every payment split its own reference", () => {
+    expect(emergencyPaymentReferences("EMG-20261122-00006", [{ referenceNumber: null }])).toEqual([
+      "EMG-20261122-00006",
+    ]);
+    const refs = emergencyPaymentReferences("EMG-20261122-00006", [
+      { referenceNumber: null },
+      { referenceNumber: null },
+      { referenceNumber: "UPI-9F31" },
+    ]);
+    expect(refs).toEqual(["EMG-20261122-00006-1", "EMG-20261122-00006-2", "UPI-9F31-3"]);
+    expect(new Set(refs).size).toBe(refs.length);
+  });
+
+  it("does not double the EMG- prefix it is handed", () => {
+    const [only] = emergencyPaymentReferences("EMG-20261122-00006", [{ referenceNumber: undefined }]);
+    expect(only).not.toMatch(/^EMG-EMG-/);
+  });
+
+  it("keeps a reference the desk already captured", () => {
+    expect(
+      emergencyPaymentReferences("EMG-20261122-00007", [{ referenceNumber: "  ARIC2311  " }]),
+    ).toEqual(["ARIC2311"]);
   });
 });

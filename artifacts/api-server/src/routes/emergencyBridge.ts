@@ -109,6 +109,9 @@ emergencyBridgeRouter.post("/import-json", requireEmergencyFetchToken, async (re
       conflicts: result.conflicts,
       skippedReview: result.skippedReview,
       failureDetails: result.failureDetails,
+      // Per-bill truth. A device may only mark a bill synced from this list —
+      // the counters above say how many, not which.
+      outcomes: result.outcomes,
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });

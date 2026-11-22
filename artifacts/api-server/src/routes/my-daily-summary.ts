@@ -24,6 +24,7 @@ import {
 } from "../lib/pacs/modalityBillingSummary";
 import { resolveModalityQuery } from "../lib/pacs/imagingModalityBucket";
 import { buildLowStockSummary } from "../lib/inventoryLowStockSummary";
+import { listOpenEmergencyImportExceptions } from "../lib/emergencyImportExceptions";
 
 export const myDailySummaryRouter = Router();
 
@@ -101,13 +102,27 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
   // null = all-staff aggregate (super-admin ONLY); regular staff always see their own data.
   const isOwner = FULL_ACCESS_ROLES.has(session.role);
   const isSuperAdmin = session.role === "super_admin";
-  const staffName: string | null =
+  const requestedStaffName =
     isOwner && typeof req.query.staffName === "string" && req.query.staffName.trim()
       ? req.query.staffName.trim()
-      : isSuperAdmin
-        ? null           // super-admin with no filter → aggregate all staff
-        : session.subjectName;
+      : null;
+  const staffName: string | null =
+    requestedStaffName ??
+    (isSuperAdmin
+      ? null           // super-admin with no filter → aggregate all staff
+      : session.subjectName);
   const displayName = staffName ?? "All Staff";
+
+  // Emergency bills the desk handed CARE that CARE never turned into a bill.
+  // Scoped to the clinic day being viewed. An owner sees the whole day unless
+  // they filtered to one person, because the money at stake belongs to the
+  // clinic and was usually entered by someone else; ordinary staff see only
+  // their own entries.
+  const emergencyImport = await listOpenEmergencyImportExceptions({
+    from,
+    to,
+    staffName: requestedStaffName ?? (isOwner ? null : session.subjectName),
+  });
 
   const { start, end } = dayBoundsRange(from, to);
 
@@ -753,6 +768,7 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
     isFiltered: staffName !== null && isSuperAdmin && staffName !== session.subjectName,
     from,
     to,
+    emergencyImport,
     staffNames,
     byStaff,
     summary: {
