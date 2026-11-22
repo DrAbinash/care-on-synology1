@@ -153,6 +153,39 @@ REDIS_SERVICE="redis"; REDIS_CONTAINER="care-redis"
 API_SERVICE="api";     API_CONTAINER="care-api"
 WEB_SERVICE="web";     WEB_CONTAINER="care-web"
 
+# Where the locks live. They are machine-global by default so that two runs of
+# this script cannot overlap and so a deploy can refuse to start beside a
+# recovery — but they can be pointed elsewhere, which is what lets the test
+# for the escalation path run without touching the locks a real deploy uses.
+DEPLOY_LOCK_DIR="${DEPLOY_LOCK_DIR:-/tmp/care-deploy.lock}"
+RECOVER_LOCK_DIR="${RECOVER_LOCK_DIR:-/tmp/care-recover.lock}"
+
+# Where the escalation script really is.
+#
+# The message printed when the daemon does not serve has to name a path an
+# operator can paste, and it named /volume1/docker/care-erp-github/recover-
+# stalled-daemon.sh — a file that does not exist on this box. This script is
+# reached through a SYMLINK at the project root, while the escalation script
+# sits beside it in the checkout (.../care-on-synology1/). During the outage of
+# 2026-11-22 the operator who read the guard was sent to "No such file or
+# directory" while the clinic was down.
+#
+# So resolve it instead of guessing: read the physical path of THIS script
+# (readlink -f follows the symlink), look beside it, and only then fall back
+# to the project root and the historical path.
+SELF_PATH="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF_PATH")" 2>/dev/null && pwd -P)" || SELF_DIR=""
+STALLED_DAEMON_PATH=""
+for cand in \
+  "${STALLED_DAEMON_SCRIPT:-}" \
+  "${SELF_DIR:-/nonexistent}/recover-stalled-daemon.sh" \
+  "/volume1/docker/care-erp-github/care-on-synology1/recover-stalled-daemon.sh" \
+  "/volume1/docker/care-erp-github/recover-stalled-daemon.sh"; do
+  [ -n "$cand" ] || continue
+  if [ -f "$cand" ]; then STALLED_DAEMON_PATH="$cand"; break; fi
+done
+[ -n "$STALLED_DAEMON_PATH" ] || STALLED_DAEMON_PATH="${SELF_DIR:-/volume1/docker/care-erp-github}/recover-stalled-daemon.sh"
+
 # How long each wait may take. The API needs the startup-migration window,
 # measured at 176 s on 2026-11-12 — which is why the endpoint probes below LOOP
 # instead of sampling once.
@@ -267,21 +300,23 @@ wait_for() {
 }
 
 # ── Refuse to collide with a running deploy ──────────────────────────────────
-if [ -d /tmp/care-deploy.lock ]; then
-  printf '%s✗ REFUSED%s — a deploy holds /tmp/care-deploy.lock (its pid: %s).\n' \
-    "$BOLD" "$RED" "$(cat /tmp/care-deploy.lock/pid 2>/dev/null || echo unknown)"
-  printf '  Wait for it, or if it is stale: rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock\n\n'
+if [ -d "$DEPLOY_LOCK_DIR" ]; then
+  printf '%s✗ REFUSED%s — a deploy holds %s (its pid: %s).\n' \
+    "$BOLD" "$RED" "$DEPLOY_LOCK_DIR" "$(cat "$DEPLOY_LOCK_DIR/pid" 2>/dev/null || echo unknown)"
+  printf '  Wait for it, or if it is stale: rm -f %s/pid && rmdir %s\n\n' \
+    "$DEPLOY_LOCK_DIR" "$DEPLOY_LOCK_DIR"
   exit 3
 fi
 # The holder writes its pid INSIDE the directory, so `rmdir` alone can never work.
-if ! mkdir /tmp/care-recover.lock 2>/dev/null; then
-  printf '%s✗ REFUSED%s — another recovery holds /tmp/care-recover.lock (its pid: %s).\n' \
-    "$BOLD" "$RED" "$(cat /tmp/care-recover.lock/pid 2>/dev/null || echo unknown)"
-  printf '  If it is stale: rm -f /tmp/care-recover.lock/pid && rmdir /tmp/care-recover.lock\n\n'
+if ! mkdir "$RECOVER_LOCK_DIR" 2>/dev/null; then
+  printf '%s✗ REFUSED%s — another recovery holds %s (its pid: %s).\n' \
+    "$BOLD" "$RED" "$RECOVER_LOCK_DIR" "$(cat "$RECOVER_LOCK_DIR/pid" 2>/dev/null || echo unknown)"
+  printf '  If it is stale: rm -f %s/pid && rmdir %s\n\n' \
+    "$RECOVER_LOCK_DIR" "$RECOVER_LOCK_DIR"
   exit 3
 fi
-echo "$$" > /tmp/care-recover.lock/pid
-trap 'rm -f /tmp/care-recover.lock/pid; rmdir /tmp/care-recover.lock 2>/dev/null' EXIT
+echo "$$" > "$RECOVER_LOCK_DIR/pid"
+trap 'rm -f "$RECOVER_LOCK_DIR/pid"; rmdir "$RECOVER_LOCK_DIR" 2>/dev/null' EXIT
 
 {
 echo "==========================================================================="
@@ -336,7 +371,7 @@ elif [ "$daemon_probe_rc" != 0 ]; then
   printf '  the containers are still running (live-restore) but service names do not resolve,\n' | tee -a "$LOG"
   printf '  and the docker CLI will block rather than answer.\n' | tee -a "$LOG"
   printf '  Do not run this script. Read and run:\n' | tee -a "$LOG"
-  printf '    %s\n' "${STALLED_DAEMON_SCRIPT:-/volume1/docker/care-erp-github/recover-stalled-daemon.sh}" | tee -a "$LOG"
+  printf '    %s\n' "$STALLED_DAEMON_PATH" | tee -a "$LOG"
   printf '  which measures how long THIS MainPID has been failing to finish starting against the\n' | tee -a "$LOG"
   printf '  measured 18-33 min load bound, and only then restarts the unit — as root.\n' | tee -a "$LOG"
   printf '  Exiting BEFORE the container loop is the point: the untimed inspect on the next\n' | tee -a "$LOG"

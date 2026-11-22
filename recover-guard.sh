@@ -107,6 +107,27 @@ ACK="${GUARD_DIR}/recover-guard-ack"
 # 6 ticks at the 5-minute interval = 30 min, longer than any real deploy takes.
 LOCK_STUCK_AFTER="${LOCK_STUCK_AFTER:-6}"
 
+# The escalation script, as a path an operator can paste.
+#
+# rc=11 used to name a bare "recover-stalled-daemon.sh", and the operator who
+# read it during the 2026-11-22 outage guessed the project root — where the
+# file is not — and was told "No such file or directory" while the clinic was
+# down. The script lives beside this one in the checkout, so resolve it from
+# this file's own physical location (readlink -f follows the symlink the
+# runbook installs) and print a path that exists.
+GUARD_SELF="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+GUARD_SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$GUARD_SELF")" 2>/dev/null && pwd -P)" || GUARD_SELF_DIR=""
+STALLED_DAEMON=""
+for cand in \
+  "${STALLED_DAEMON_SCRIPT:-}" \
+  "${GUARD_SELF_DIR:-/nonexistent}/recover-stalled-daemon.sh" \
+  "/volume1/docker/care-erp-github/care-on-synology1/recover-stalled-daemon.sh" \
+  "/volume1/docker/care-erp-github/recover-stalled-daemon.sh"; do
+  [ -n "$cand" ] || continue
+  if [ -f "$cand" ]; then STALLED_DAEMON="$cand"; break; fi
+done
+[ -n "$STALLED_DAEMON" ] || STALLED_DAEMON="${GUARD_SELF_DIR:-/volume1/docker/care-erp-github}/recover-stalled-daemon.sh"
+
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
 mkdir -p "$GUARD_DIR" 2>/dev/null || {
@@ -158,7 +179,7 @@ case "$rc" in
     ;;
   4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it" ;;
   9) log "rc=9 — the DNS probe could not run while the daemon serves; read the recovery log, no action taken" ;;
-  11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  recover-stalled-daemon.sh  (read-only: it prints this MainPID's own age against the measured 18-33 min load bound and what it would do), then  recover-stalled-daemon.sh --act  only past the bound. Recovery log in $GUARD_DIR" ;;
+  11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  $STALLED_DAEMON  (read-only: it prints this MainPID's own age against the measured 18-33 min load bound and what it would do), then  $STALLED_DAEMON --act  only past the bound. Recovery log in $GUARD_DIR" ;;
   10) log "rc=10 — unexpected in fix mode" ;;
   5|6|7|8) log "rc=$rc — recovery ran and FAILED. Guard is DISARMED until $ACK exists." ;;
   *) log "rc=$rc — see the recovery log in $GUARD_DIR" ;;
