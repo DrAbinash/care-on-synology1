@@ -1009,15 +1009,17 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
 
     // The row now holds the bill's accession, and the bill IS the study it was
     // linked to. If the matcher were allowed to see that, rule 1 would award
-    // 50 points for evidence CARE wrote itself — 115 points, a GREEN accession
-    // match, and nobody asked.
+    // 50 points for evidence CARE wrote itself — 50 more than this row scores,
+    // and a GREEN accession match nobody asked for.
     const reasons = JSON.parse(String(row.matchReasons || "[]")) as string[];
     expect(
       reasons.some((r) => r.includes("Accession number matches exactly")),
       reasons.join(" | "),
     ).toBe(false);
-    // Name 20 + referrer 5 + modality 10 + description 10 + date 10 + sex 5 + age 5.
-    expect(row.matchPoints).toBe(65);
+    // Name 20 + referrer 5 + modality 10 + description 10 + body region 20
+    // + date 10 + sex 5 + age 5 = 85. Every leg the evidence earned is here;
+    // the accession leg is not.
+    expect(row.matchPoints).toBe(85);
     // And the owner's trial still stands: the film leaves the Match Center
     // queue exactly as it did before the copy existed. The copy is for people.
     expect(row.matchScore).toBe("GREEN");
