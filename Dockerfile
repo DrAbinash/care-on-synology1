@@ -163,6 +163,17 @@ COPY --from=api-build /repo/build-info.json                      ./build-info.js
 # what ships is the documents plus their own `SHA256SUMS` manifest — which is also how a
 # retrieved passage gets a version an auditor can re-check.
 COPY --from=api-build /repo/ai-knowledge/care-radiologist        ./ai-knowledge/care-radiologist
+# The letter-pad mark that server-rendered print/PDF HTML inlines as a data URL
+# (`lib/careLetterheadLogo.ts`). The destination is the loader's own contract, not
+# a preference: it tries `join(process.cwd(), "public/care-diagnostics-letterhead-logo.png")`
+# and this stage's WORKDIR is /app, so the file has to sit at
+# /app/public/care-diagnostics-letterhead-logo.png. Without it every candidate
+# misses, the loader returns an empty string — chosen deliberately over a
+# site-relative path that breaks in srcDoc print popups — and the signed PDF
+# prints the clinic's NAME where its logo should be. The SPA ships the same PNG
+# in its own bundle, which is why the on-screen header looked fine while the
+# document emailed to a referrer did not.
+COPY --from=api-build /repo/artifacts/diagnostic-erp/public/care-diagnostics-letterhead-logo.png ./public/care-diagnostics-letterhead-logo.png
 RUN chmod +x ./docker/api-entrypoint.sh
 
 EXPOSE 8080
