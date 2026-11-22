@@ -13,6 +13,13 @@ case "$1" in
     [ "${1:-}" = "-p" ] && shift 2
     case "${1:-}" in
       version) exit 0 ;;
+      config)
+        # The static-addressing gate reads the MERGED compose config and looks
+        # for a pinned address. Absent by default, so a scenario that says
+        # nothing about pinning is a scenario where the gate has nothing to
+        # guard — which is what every deploy looked like before the override.
+        val compose-config.json
+        exit 0 ;;
       build)
         # Witness what the build would actually interpolate. Compose reads GIT_COMMIT
         # out of .env at build time, and that key is a commit sha rather than a
@@ -47,6 +54,33 @@ case "$1" in
             exit "$(num verify.rc 0)" ;;
         esac ;;
     esac ;;
+  network)
+    # The static-addressing gate reads the address range of the compose network
+    # it is about to pin addresses on. The format string is the third argument,
+    # as it is for `docker inspect` above: `network inspect NAME --format FMT`.
+    shift
+    [ "${1:-}" = "inspect" ] && shift
+    fmt="${3:-}"
+    case "$fmt" in
+      *IPAM*)
+        # A network Docker allocated itself declares NO range at all — its
+        # IPAM config is empty — and that is the one case the gate has to
+        # survive, so it is modelled here rather than assumed away.
+        if [ -f "$STATE/network-no-ipam" ]; then :; else txt network-subnet "192.168.112.0/20"; fi ;;
+      # The range such a network hands out is visible only on the addresses of
+      # the containers attached to it.
+      *Containers*) txt network-containers "192.168.112.5/20 192.168.112.4/20 " ;;
+      *) ;;
+    esac
+    exit 0 ;;
+  run)
+    # The gate's probe: a throwaway container on the compose network at a
+    # pinned address. Its verdict is the whole point — `probe.err` carries the
+    # engine's refusal, which is the one answer the gate treats as fatal.
+    [ -s "$STATE/probe.err" ] && cat "$STATE/probe.err" >&2
+    exit "$(num probe.rc 0)" ;;
+  image)
+    exit "$(num image-inspect.rc 0)" ;;
   ps)
     # deploy.sh's daemon gate asks exactly one question of the engine — `docker
     # ps -q` — and TIMES the answer, so the stub has to be able to answer slowly

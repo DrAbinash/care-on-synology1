@@ -182,10 +182,13 @@ from the container's own `/etc/hosts`, so what matters is that the file carries
 the api's address and that no resolver directive crept back in:
 
 ```bash
-docker compose exec web grep ' api:' /etc/hosts   # MUST list the api's pinned address
+docker compose exec web grep -w api /etc/hosts   # MUST print one line: <ip><TAB>api
 grep -cE '^[[:space:]]*(resolver|resolver_timeout)[[:space:]]' docker/nginx.conf   # MUST print 0
 grep -c 'http://api:8080' docker/nginx.conf    # MUST print 5 (one per proxied location)
 ```
+
+The hosts line is `<ip><TAB>api` — a TAB, and no colon. `grep ' api:'` matches
+nothing and reads as "the entry is missing"; `grep -w api` is what matches it.
 
 If `/etc/hosts` has no `api` entry, **do not rebuild web** — nginx resolves the
 upstream at config load, so a web container started without that entry refuses
@@ -193,6 +196,33 @@ to start (`host not found in upstream`), and one started with a stale entry
 proxies to an address nothing is listening on: every `/api` request 502s while
 `docker ps` still reports `care-web` healthy (because `/nginx-health` is
 answered by nginx itself and never touches the upstream).
+
+**Deploy-time pre-flight for the pinned addresses** (added 22 Nov 2026, after
+the refusal was measured on the NAS). `docker-compose.override.yml` pins each
+service's address, and Docker only hands out a pinned address on a network that
+was **created with a user-defined subnet**. On a network Docker allocated
+itself, it refuses:
+
+```
+Error response from daemon: user specified IP address is supported only when connecting to networks with user configured subnets
+```
+
+That refusal does not fail the deploy — it fails the **recreate**. Compose
+removes the running `care-api` and `care-web` *before* it creates the new ones,
+so the clinic is left with no ERP at all, not with a failed deploy.
+
+`docker network inspect` cannot tell you which kind of network you have: the
+two look identical in `IPAM.Config`. The only honest test is to ask the engine
+for the address, which is what `deploy.sh` now does before it stops anything —
+it starts a throwaway container on the compose network at a free pinned
+address. If the engine refuses, the deploy **stops** and says so. Do not force
+it past that. Fix it by recreating the network with the subnet the override
+declares (stop the containers first — removing a network needs that), or by
+taking the pinned addresses out of the override and going back to Docker's DNS.
+
+```bash
+docker network inspect care-erp-github_default --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'   # SHOULD print 192.168.112.0/20
+```
 
 ---
 

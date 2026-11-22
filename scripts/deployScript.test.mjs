@@ -180,6 +180,11 @@ function evaluate(script, name, opts, subdir) {
   const seededEnv = opts.dotenv === undefined ? DEFAULT_DOTENV : opts.dotenv;
   const envPath = join(checkout, ".env");
   writeFileSync(envPath, seededEnv);
+  // A scenario that needs compose files in the checkout — the static-addressing
+  // gate reads them to learn whether an address is pinned — puts them here.
+  for (const [name, body] of Object.entries(opts.checkoutFiles || {})) {
+    writeFileSync(join(checkout, name), body);
+  }
 
   const files = {
     head: PRE_SHA,
@@ -958,6 +963,88 @@ const SCENARIOS = [
       notOut: ["✗ DEPLOYMENT STOPPED", "DEPLOYMENT COMPLETE"],
       notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
   }],
+
+  // ── X: the pinned address this deploy asks for ────────────────────────────
+  // docker-compose.override.yml pins each service's address so that no request
+  // the ERP makes has to be answered by Docker's embedded DNS. Docker refuses
+  // a pinned address on a network it allocated itself, and that refusal does
+  // not fail the deploy — it fails the RECREATE, because compose removes the
+  // running api and web before it creates the new ones. So the gate has to
+  // ask the engine before anything is stopped. These scenarios pin its three
+  // answers: refuse (stop before the recreate), accept (carry on), and
+  // nothing pinned at all (no probe, because there is nothing to guard).
+  ["X1-the-engine-refuses-a-pinned-address-so-nothing-is-recreated", {
+    state: { "compose-config.json": '{"services":{"api":{"networks":{"default":{"ipv4_address":"192.168.112.5"}}}}}',
+      "network-subnet": "192.168.112.0/20", "probe.rc": "1",
+      "probe.err": "Error response from daemon: user specified IP address is supported only when connecting to networks with user configured subnets" },
+    expect: { rc: 1,
+      out: ["will not hand out the pinned address", "no ERP at all", "Nothing has been deployed"],
+      // The recreate is the whole danger: the api and the web are removed and
+      // never come back. So nothing that touches them may have run.
+      notCalls: [BUILD, MIG, VERIFY, UP] },
+  }],
+
+  ["X2-the-engine-takes-the-pinned-address-and-the-deploy-goes-through", {
+    // The affirmative side, and the one that keeps the happy path honest: the
+    // question is actually asked, it is asked BEFORE the build, and a deploy
+    // that pins an address is not stopped by a network that accepts one.
+    state: { "compose-config.json": '{"services":{"api":{"networks":{"default":{"ipv4_address":"192.168.112.5"}}}}}',
+      "network-subnet": "192.168.112.0/20", "probe.rc": "0" },
+    expect: { rc: 0,
+      out: ["will hand out a pinned address on care-erp-github_default", "DEPLOYMENT COMPLETE"],
+      calls: ["run --rm --network care-erp-github_default --ip"],
+      order: ["run --rm --network care-erp-github_default --ip", BUILD, UP] },
+  }],
+
+  ["X3-a-rehearsal-predicts-the-refusal-instead-of-stopping", {
+    // The point of `--check` is to predict a real run. This refusal is the one
+    // a rehearsal exists to surface: it is reported, and nothing is stopped —
+    // including, unlike every other refusal here, the exit status.
+    args: ["--check"],
+    state: { "compose-config.json": '{"services":{"api":{"networks":{"default":{"ipv4_address":"192.168.112.5"}}}}}',
+      "network-subnet": "192.168.112.0/20", "probe.rc": "1",
+      "probe.err": "Error response from daemon: user specified IP address is supported only when connecting to networks with user configured subnets" },
+    expect: { rc: 0,
+      out: ["A real run would STOP right here", "REHEARSAL COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"],
+      notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
+
+  ["X4-nothing-is-pinned-so-the-gate-asks-nothing", {
+    // Before the override there was no pinned address and no gate, and the
+    // deploy must not invent a probe for one.
+    expect: { rc: 0, out: ["DEPLOYMENT COMPLETE"], notCalls: ["run --rm --network"] },
+  }],
+
+  ["X5-a-network-docker-allocated-itself-is-still-probed", {
+    // The fault this gate guards is a network Docker allocated itself — and
+    // such a network declares NO range anywhere: its IPAM config is empty.
+    // A gate that read the range only from IPAM.Config would find nothing
+    // there, stand down, and wave the deploy straight into the refusal that
+    // takes the clinic's ERP away. The range is visible on the addresses of
+    // the containers attached to it, and that is where the probe looks.
+    state: { "compose-config.json": '{"services":{"api":{"networks":{"default":{"ipv4_address":"192.168.112.5"}}}}}',
+      "network-no-ipam": "1", "network-containers": "172.21.0.3/16 172.21.0.2/16 ",
+      "probe.rc": "1",
+      "probe.err": "Error response from daemon: user specified IP address is supported only when connecting to networks with user configured subnets" },
+    expect: { rc: 1,
+      // The range in the message is the one read off the containers, which is
+      // the proof that the fallback ran and not merely the IPAM path.
+      out: ["will not hand out the pinned address", "172.21.0.0/16", "no ERP at all", "Nothing has been deployed"],
+      notCalls: [BUILD, MIG, VERIFY, UP] },
+  }],
+
+  ["X6-the-compose-file-alone-is-enough-to-guard", {
+    // The override is the file that ships the pinned address; the merged
+    // config is only compose's view of it. If that view cannot be read, the
+    // file still says what is pinned, and the gate must not stand down —
+    // a gate that stands down on a file it cannot read is a gate that is off.
+    checkoutFiles: { "docker-compose.override.yml": "services:\n  api:\n    networks:\n      default:\n        ipv4_address: 192.168.112.5\n" },
+    state: { "network-subnet": "192.168.112.0/20", "probe.rc": "0" },
+    expect: { rc: 0,
+      out: ["will hand out a pinned address on care-erp-github_default", "DEPLOYMENT COMPLETE"],
+      calls: ["run --rm --network care-erp-github_default --ip"] },
+  }],
 ];
 
 // ── Mutants ──────────────────────────────────────────────────────────────────
@@ -1308,6 +1395,37 @@ const MUTANTS = [
     killedBy: ["W1-a-slow-engine-stops-the-deploy-before-the-build",
                "W2-an-engine-that-never-answers-is-cut-off-not-awaited",
                "W3-an-engine-that-refuses-the-question-is-not-built-on"] },
+
+  // ── X: the pinned address the deploy asks for ──────────────────────────────
+  // The static-addressing gate. Docker refuses a pinned address on a network
+  // it allocated itself, and compose removes the running api and web before it
+  // creates the new ones — so that refusal is not a failed deploy, it is a
+  // clinic with no ERP. Each of these mutants removes one of the three things
+  // that stand between that refusal and the recreate.
+  { id: "XG1", note: "the engine's refusal of a pinned address is a warning, not a stop",
+    from: '    die "The Docker engine will not hand out the pinned address this deploy asks for." \\',
+    to: '    warn "The Docker engine will not hand out the pinned address this deploy asks for." \\', count: 1,
+    killedBy: ["X1-the-engine-refuses-a-pinned-address-so-nothing-is-recreated"] },
+
+  { id: "XG2", note: "the static-addressing gate never runs",
+    from: '  info "4b/6  Static addressing"\n  static_addressing_preflight\n', to: '', count: 1,
+    killedBy: ["X1-the-engine-refuses-a-pinned-address-so-nothing-is-recreated",
+               "X2-the-engine-takes-the-pinned-address-and-the-deploy-goes-through"] },
+
+  { id: "XG3", note: "the refusal is matched by a phrase the engine never says",
+    from: '      *"user specified IP address"*) refusal="$out"; break ;;',
+    to: '      *"a refusal that is not the one"*) refusal="$out"; break ;;', count: 1,
+    killedBy: ["X1-the-engine-refuses-a-pinned-address-so-nothing-is-recreated"] },
+
+  { id: "XG4", note: "a pinned address declared in the compose file is not noticed",
+    from: "    if grep -q 'ipv4_address' \"$f\"; then pinned=1; fi",
+    to:   "    if grep -q 'a_key_no_compose_file_declares' \"$f\"; then pinned=1; fi", count: 1,
+    killedBy: ["X6-the-compose-file-alone-is-enough-to-guard"] },
+
+  { id: "XG5", note: "the range of a network Docker allocated itself is read from a format it never answers",
+    from: "{{range .Containers}}{{.IPv4Address}} {{end}}",
+    to:   "{{range .NothingAtAll}}{{.IPv4Address}} {{end}}", count: 1,
+    killedBy: ["X5-a-network-docker-allocated-itself-is-still-probed"] },
 ];
 
 // ── Static validation (Task 6: "perform static validation") ──────────────────
@@ -1395,6 +1513,6 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     // nothing was proven about it.
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
-    expect(MUTANTS.length).toBe(60);
+    expect(MUTANTS.length).toBe(65);
   }, BATTERY_TIMEOUT_MS);
 });
