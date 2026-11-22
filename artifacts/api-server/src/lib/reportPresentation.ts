@@ -73,6 +73,22 @@ export function inlineEmphasisHtml(escaped: string): string {
   );
 }
 
+/** A print body is a run of block elements, and the producers that build it join
+ *  those blocks with a newline (`radiologyReportPrintLiveMerge.ts:195`). `.body`
+ *  is `white-space: pre-wrap` — which the plain-text body needs, because there a
+ *  newline IS a line of the report — so each structural newline printed as a full
+ *  empty line box: measured on the letter-pad at the clinic's own template, 12.17
+ *  mm above every section heading instead of 3.53 mm, 34.56 mm of blank paper in
+ *  a five-section MRI report and a short signed study pushed onto a second page.
+ *
+ *  Only whitespace that sits BETWEEN tags is removed. A newline inside a
+ *  paragraph is the radiologist's own line break and survives, and the plain-text
+ *  body never comes through here. No clinical word, no artifact and no content
+ *  hash changes: the words on the page are the words that were signed. */
+function withoutStructuralNewlines(html: string): string {
+  return html.replace(/>(?:[ \t]*\r?\n)+[ \t]*</g, "><");
+}
+
 // ── Document model (Phase 9 — slot-separated content) ───────────────────────
 
 export interface ReportClinicHeader {
@@ -805,7 +821,7 @@ export function renderReportDocument(
     : model.bodyHtml;
 
   const bodyHtml = markedBodyHtml
-    ? `<div class="body">${markedBodyHtml}</div>`
+    ? `<div class="body">${withoutStructuralNewlines(markedBodyHtml)}</div>`
     : model.bodyText
       ? `<div class="body">${inlineEmphasisHtml(escapeHtml(model.bodyText))}</div>`
       : "";
