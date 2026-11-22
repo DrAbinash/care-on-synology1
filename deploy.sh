@@ -50,6 +50,14 @@
 #       data (DROP/TRUNCATE/DELETE…)  → a VERIFIED backup within
 #                                        FRESH_BACKUP_MAX_AGE_MINUTES (default 60)
 #                                        AND an explicit --approve-destructive
+#   6. The engine is asked whether it is listening BEFORE the build starts, and
+#      the answer is timed rather than assumed. A build is the heaviest I/O this
+#      box sees, and on 2026-11-18 one started into an already-stalled dockerd
+#      took every container on the NAS down with it. `docker ps` that takes more
+#      than DAEMON_MAX_MS, or never returns, stops the deploy before it can do
+#      that — the threshold is measured from the daemon probe's own log, not
+#      guessed (see Configuration below).
+#
 #   scripts/ops-preflight.mjs is the fuller read-only gate (identity, restore
 #   evidence, credentials, disk) when an operator wants more than these.
 #
@@ -113,6 +121,37 @@ READINESS_POLL="${DEPLOY_READINESS_POLL_SECONDS:-5}"
 # Backup freshness the schema gates insist on (see BACKUP POLICY above).
 BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-26}"
 FRESH_BACKUP_MAX_AGE_MINUTES="${FRESH_BACKUP_MAX_AGE_MINUTES:-60}"
+
+# Is the engine listening, before we hand it a build? The threshold is measured
+# from the daemon probe's own log rather than guessed: 1,034 five-minute samples
+# between 18 Nov 09:18 and 22 Nov 01:36 IST. 1,009 of them are calm readings and
+# 959 of those answered `docker ps` within 330 ms (p50 30 ms, p90 59 ms), the
+# worst calm reading in the entire log being 4,429 ms (21 Nov 18:40:15). The
+# other 25 samples are storms: 5,180-87,119 ms, and twice the call did not
+# return at all inside its sample (4,700,679 ms and 3,673,900 ms recorded — 78
+# and 61 minutes of a daemon that was not answering). So 5,000 ms does not sit
+# in the middle of a continuum: nothing in three and a half days of logging
+# landed between 4,429 ms and 5,180 ms.
+DAEMON_MAX_MS="${DEPLOY_DAEMON_MAX_MS:-5000}"
+# The probe is itself bounded, because on a wedged engine `docker ps` is exactly
+# the call that never returns: an unbounded check would hang the deploy in the
+# same place this gate exists to stop it. 25 s is the reading the storm monitor
+# already uses for this call on this box.
+DAEMON_PROBE_SECONDS="${DEPLOY_DAEMON_PROBE_SECONDS:-25}"
+# Reported, deliberately never enforced. MemAvailable was under 2,000 MB in 63
+# samples on 21 Nov (1,546-1,982 MB, in five runs between 01:57 and 22:11 —
+# about 5.6 h of wall clock). In 40 of those samples the daemon answered
+# `docker ps` within 400 ms, and in 54 within this gate's own 5,000 ms ceiling:
+# the ERP was fine. A refusal there would have stopped legitimate deploys for
+# an evening and taught the operator to reach for the override, which is how a
+# gate dies. The 9 low-memory samples it would have caught are all storm
+# minutes the latency arm already refuses, so memory adds no decision — only
+# context, which is why the number is printed: a slow build then has a named
+# cause instead of a guess afterwards.
+DAEMON_MEM_WARN_MB="${DEPLOY_DAEMON_MEM_WARN_MB:-2000}"
+# The seam that lets scripts/deployScript.test.mjs drive the line above: MSYS
+# here has no /proc/meminfo, so the read is a path rather than a constant.
+MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 
 BOLD=$'\033[1m'; RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; NC=$'\033[0m'
 info() { printf '%s▶%s %s\n' "$BOLD" "$NC" "$*"; }
@@ -225,6 +264,65 @@ host_port() {
     p="$(sed -n 's/^HOST_PORT=//p' .env | tail -1 | tr -d '[:space:]')"
   fi
   printf '%s' "${p:-8888}"
+}
+
+# /proc/uptime is a float read with no subprocess, so taking two of them cannot
+# itself block on the wedged engine being measured — the same reason the storm
+# monitor uses it. Empty where /proc is absent, and the caller falls back to
+# whole seconds.
+uptime_seconds() { cut -d ' ' -f1 /proc/uptime 2>/dev/null || true; }
+
+# Ask the engine one cheap question and time the answer. `mode=rehearse` reports
+# what a real run would do and stops nothing; otherwise a slow or silent engine
+# stops the deploy before the build, which is the heaviest I/O this box sees.
+daemon_probe() {
+  local mode="$1" a="" b="" ms="" rc=0 mem="" reason="" wall
+  mem="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$MEMINFO_PATH" 2>/dev/null || true)"
+  a="$(uptime_seconds)"
+  wall="$(date +%s)"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${DAEMON_PROBE_SECONDS}" docker ps -q >/dev/null 2>&1 || rc=$?
+  else
+    warn "timeout(1) is not on this box: the daemon probe will run unbounded."
+    docker ps -q >/dev/null 2>&1 || rc=$?
+  fi
+  b="$(uptime_seconds)"
+  if [ -n "$a" ] && [ -n "$b" ]; then
+    ms="$(awk -v x="$a" -v y="$b" 'BEGIN { printf "%d", (y - x) * 1000 }')"
+  else
+    ms="$(( $(date +%s) - wall ))000"
+  fi
+
+  if [ "$rc" = 124 ]; then
+    reason="did not answer within ${DAEMON_PROBE_SECONDS}s (timeout ended the call)"
+  elif [ "$rc" != 0 ]; then
+    reason="refused the question (docker ps exited ${rc})"
+  elif [ -n "$ms" ] && [ "$ms" -gt "$DAEMON_MAX_MS" ]; then
+    reason="answered only after ${ms} ms, over the ${DAEMON_MAX_MS} ms a build needs"
+  fi
+
+  if [ -n "$mem" ] && [ "$mem" -lt "$DAEMON_MEM_WARN_MB" ]; then
+    warn "MemAvailable is ${mem} MB (under ${DAEMON_MEM_WARN_MB} MB). That alone does not stop a deploy: measured 21 Nov, at this level the daemon answered 'docker ps' within 400 ms in 40 of 63 samples and within 5,000 ms in 54 of them. It is printed because a build starting now writes thousands of layers into an array that is already queueing."
+  fi
+
+  if [ -z "$reason" ]; then
+    ok "Docker engine answered 'docker ps' in ${ms} ms${mem:+, MemAvailable ${mem} MB}"
+    return 0
+  fi
+  if [ "${DEPLOY_SKIP_DAEMON_GATE:-0}" = 1 ]; then
+    warn "DEPLOY_SKIP_DAEMON_GATE=1: continuing although the engine ${reason}."
+    return 0
+  fi
+  if [ "$mode" = rehearse ]; then
+    warn "A real run would STOP right here: the Docker engine ${reason}."
+    return 0
+  fi
+  die "The Docker engine ${reason}, so nothing is being built." \
+    "No image was rebuilt, no container was restarted, no migration was touched: the clinic keeps running exactly what it runs now." \
+    "Do not start a build into that. On 2026-11-18 an image build began on an engine already this slow, dockerd stopped serving, and every container on the NAS went down with it — that cost the clinic far more than waiting costs." \
+    "Re-check, read-only:  docker ps        (and the instrument the Docker Daemon light uses:  sh docker-daemon-probe.sh)" \
+    "When it answers in milliseconds again, run this script again — it starts from the top." \
+    "Only if you have decided the engine is fine:  DEPLOY_SKIP_DAEMON_GATE=1 $0"
 }
 
 # Stamp the commit being deployed into .env, so the build that follows bakes the
@@ -622,6 +720,10 @@ main() {
   printf '     restart : %s and %s only (--no-deps; never %s)\n' "$API_CONTAINER" "$WEB_CONTAINER" "$DB_CONTAINER"
   printf '     confirm : /api/health reports commit %s, plus %s/erp/\n' "${POST_SHA:0:12}" "http://127.0.0.1:${HOST_PORT_NO}"
   if [ "$REHEARSE" = 1 ]; then
+    # The engine is asked even in rehearsal: the point of --check is to predict
+    # what a real run does, and a run that stops on a wedged daemon is exactly
+    # the surprise the rehearsal exists to remove. It stops nothing here.
+    daemon_probe rehearse
     printf '\n%s═══════════════════════════════════════════════════════════%s\n' "$BOLD" "$NC"
     ok "REHEARSAL COMPLETE — nothing was built, migrated, restarted or stopped"
     printf '  The checkout moved %s → %s so the migration files could be read.\n' \
@@ -645,6 +747,11 @@ main() {
   fi
 
   echo ""
+  # Asked before .env is stamped, not just before the build: a box whose engine
+  # cannot answer `docker ps` in milliseconds is not going to be built on, and
+  # the clinic's secrets file has no reason to be rewritten by a run that stops.
+  daemon_probe real
+
   info "Stamping the build identity into .env"
   if stamp_env_commit "$POST_SHA"; then
     ok "GIT_COMMIT is now ${POST_SHA:0:12} — the images built next carry the commit being deployed"

@@ -317,11 +317,34 @@ rather than with a status line nobody could run.
 - **DB target printout** — host/port/db/user printed before any mutation (catches a wrong-`.env`).
 - **DB identity check** — `system_database_identity` stamped `app_name=care-erp`; a mismatch **fails loudly** rather than migrating the wrong database.
 - **Migration lock** — `schema_migration_lock` prevents two migration runs racing; auto-expires after 10 min if a run crashed.
+- **Pre-build daemon probe** — before anything heavy, `deploy.sh` asks the engine one cheap
+  question and times it, printing `Docker engine answered 'docker ps' in 30 ms`. The threshold
+  is measured, not guessed: 1,034 five-minute samples from the read-only IO sampler on this box
+  (`/volume1/docker/nas-io-monitor/nas-samples.csv`, 18 Nov 09:18 → 22 Nov 01:36 IST), which
+  times the *same* call the same way (`timeout 25 docker ps -q`). 1,009 of those samples are
+  calm and 959 of them answered within 330 ms (p50 30 ms, p90 59 ms); the worst calm reading
+  in the whole log is 4,429 ms (21 Nov 18:40:15). The other 25 are storms at 5,180–87,119 ms,
+  and in two of them the call did not return inside its own sample at all — 4,700,679 ms and
+  3,673,900 ms recorded, 78 and 61 minutes of a daemon that was not answering, both rows from
+  before the sampler itself was bounded. So nothing in three and a half days landed between
+  4,429 ms and 5,180 ms: over `DEPLOY_DAEMON_MAX_MS` (5000), or no answer within
+  `DEPLOY_DAEMON_PROBE_SECONDS` (25), the deploy **stops before the build** — because that is
+  the 2026-11-18 failure: an image build started on an engine already this slow, dockerd
+  stopped serving, and every container on the NAS went down with it. `MemAvailable` under
+  `DEPLOY_DAEMON_MEM_WARN_MB` (2000) is printed and deliberately **never** enforced: on 21 Nov
+  it sat at 1,546–1,982 MB across 63 samples (about 5.6 h, in five runs spread over the day) and
+  the daemon still answered inside the latency ceiling in 54 of them — the 9 that did not were
+  storm minutes this arm would refuse on latency anyway. A refusal on memory alone would have
+  stopped real deploys for an evening and taught the operator to reach for the override.
 
 ## 8. When NOT to deploy
 - A migration-order preflight fails: `node scripts/check-migration-order.cjs` → fix first.
 - `pnpm db:smoke` fails against a scratch DB → the clean boot is broken; do not ship.
 - Disk `<10%` free on the NAS → free space first (deploys write build layers).
+- The Docker engine answers `docker ps` slowly or not at all → `deploy.sh` now refuses on its
+  own (§7). Waiting costs a phone call; building into a wedged daemon cost the clinic its whole
+  stack on 2026-11-18. If you have looked at the box and decided the engine is fine,
+  `DEPLOY_SKIP_DAEMON_GATE=1 ./deploy.sh` is the override, and the log says it was used.
 
 ## 9. Deployment-readiness checklist (10 checks, with the command and what counts as evidence)
 

@@ -47,7 +47,19 @@ case "$1" in
             exit "$(num verify.rc 0)" ;;
         esac ;;
     esac ;;
-  ps)    val ps.out ;;
+  ps)
+    # deploy.sh's daemon gate asks exactly one question of the engine — `docker
+    # ps -q` — and TIMES the answer, so the stub has to be able to answer slowly
+    # (`ps.sleep`) and to answer "no" (`ps.rc`). Both are keyed to the bare `-q`
+    # form on purpose: the script's other `docker ps` call carries `--filter`
+    # and asks about the migration container, and a scenario that delayed THAT
+    # one would be measuring the harness's sleep, not the gate.
+    if [ "${2:-}" = "-q" ]; then
+      slp="$(num ps.sleep 0)"
+      [ "$slp" != 0 ] && sleep "$slp"
+    fi
+    val ps.out
+    exit "$(num ps.rc 0)" ;;
   tag)   : ;;
   exec)
     sql="${@: -1}"
