@@ -163,6 +163,17 @@ export {
   radiologyClosingStatementForSections,
   withoutRadiologyClosingStatement,
 } from "./text/closingStatement";
+// The impression's printed weight, owned once for the server renderer and the
+// Word converter. The renderer marks the body element (`markImpressionSectionHtml`)
+// and the Word reader decides the same question from the heading text it already
+// parses (`isImpressionSectionHeading`) — two doors, one vocabulary, or a signed
+// report prints bold in its PDF and plain in its .docx.
+export {
+  IMPRESSION_SECTION_CLASS,
+  IMPRESSION_SECTION_CSS,
+  isImpressionSectionHeading,
+  markImpressionSectionHtml,
+} from "./text/impressionEmphasis";
 // The Impression→Recommendation dependency behind Q005. Called by ./text/evaluate AND
 // by the live workspace validator, so an empty advice section means the same thing on
 // both paths: a gap only where the Impression states a plan that section should carry.

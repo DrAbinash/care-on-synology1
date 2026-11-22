@@ -31,6 +31,7 @@
  * accepts bare <h1>/<h3>/<h4>/<h5>/<h6> as well. Anything it does not
  * recognise is ignored rather than guessed at.
  */
+import { isImpressionSectionHeading } from "@workspace/report-quality";
 
 export interface InlineSegment {
   text: string;
@@ -588,7 +589,18 @@ export async function exportRadiologyReportToWord(
           }),
     );
 
+  let inImpressionSection = false;
   for (const block of blocks) {
+    // CARE's format prints the impression bold — it is the clinical bottom line,
+    // and the owner measured the sheet disagreeing with the page on exactly this.
+    // The PDF gets it from the marked section element (`impressionEmphasis.ts`);
+    // the Word door is fed EITHER the server's print HTML or this app's own
+    // preview HTML, and only the first carries the mark, so the sheet decides it
+    // from the heading text instead — from the same shared vocabulary, so the two
+    // doors cannot answer the question differently.
+    if (block.type === "heading1" || block.type === "heading2") {
+      inImpressionSection = isImpressionSectionHeading(block.text);
+    }
     if (block.type === "heading1") {
       children.push(new Paragraph({
         alignment: AlignmentType.CENTER,
@@ -635,12 +647,12 @@ export async function exportRadiologyReportToWord(
         })],
       }));
     } else if (block.type === "paragraph") {
-      children.push(new Paragraph({ spacing: { after: 120 }, children: runsFor(block.segments, 24) }));
+      children.push(new Paragraph({ spacing: { after: 120 }, children: runsFor(block.segments, 24, inImpressionSection ? { bold: true } : undefined) }));
     } else if (block.type === "list") {
       block.items.forEach((item, i) => {
         const runs = block.ordered
-          ? [new TextRun({ text: `${i + 1}. `, size: 24 }), ...runsFor(item, 24)]
-          : runsFor(item, 24);
+          ? [new TextRun({ text: `${i + 1}. `, size: 24, bold: inImpressionSection || undefined }), ...runsFor(item, 24, inImpressionSection ? { bold: true } : undefined)]
+          : runsFor(item, 24, inImpressionSection ? { bold: true } : undefined);
         children.push(new Paragraph({
           bullet: block.ordered ? undefined : { level: 0 },
           spacing: { after: 60 },

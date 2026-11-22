@@ -31,6 +31,8 @@ import { careLetterheadLogoDataUrl } from "./careLetterheadLogo";
 import {
   RADIOLOGY_CLOSING_STATEMENT_CLASS,
   radiologyClosingStatementHtmlIfAbsent,
+  IMPRESSION_SECTION_CSS,
+  markImpressionSectionHtml,
 } from "@workspace/report-quality";
 import {
   letterPadErpPdfLockCss,
@@ -743,8 +745,22 @@ export function renderReportDocument(
       : `<div class="impression"><strong>Impression:</strong> ${inlineEmphasisHtml(escapeHtml(model.impression))}</div>`
     : "";
 
-  const bodyHtml = model.bodyHtml
-    ? `<div class="body">${model.bodyHtml}</div>`
+  /** A radiology impression is not the slot above — the column is nulled for
+   *  radiology precisely because the body carries the section — so its bold has
+   *  to be placed INSIDE the body markup. Presentation only: the clinical text
+   *  the radiologist signed, the artifact it is stored in and its content hash
+   *  keep every byte, and D6's stored-vs-rendered comparison has already run by
+   *  the time this is called.
+   *
+   *  Both body shapes are marked (see `impressionEmphasis.ts`): the stored HTML
+   *  a signed report carries today, and the plain-text D4 render that
+   *  `ff_radiology_structured_read` serves when it is switched on. */
+  const markedBodyHtml = model.typeLabel === "RADIOLOGY"
+    ? markImpressionSectionHtml(model.bodyHtml)
+    : model.bodyHtml;
+
+  const bodyHtml = markedBodyHtml
+    ? `<div class="body">${markedBodyHtml}</div>`
     : model.bodyText
       ? `<div class="body">${inlineEmphasisHtml(escapeHtml(model.bodyText))}</div>`
       : "";
@@ -1047,6 +1063,12 @@ export function renderReportDocument(
       border-radius: 4px; padding: 8px 12px; margin: 0 0 12px;
       break-inside: avoid;
     }
+    /* The radiology impression section, bold exactly like the slot above, and
+       with no box: the section is inside the report body the radiologist signed,
+       and re-boxing his words would restyle the document he approved. The rule
+       ships with the mark that carries the class (lib/report-quality
+       src/text/impressionEmphasis.ts). */
+    ${IMPRESSION_SECTION_CSS}
 
     /* ── Parameters table ── */
     .params { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 11px; }

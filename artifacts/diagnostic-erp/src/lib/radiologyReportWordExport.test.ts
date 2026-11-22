@@ -243,8 +243,11 @@ describe("Word export letterpad + body fonts (clinic sample contract)", () => {
       ),
     ].join("\n");
     // Body paragraphs / list items must set half-points explicitly (Word default
-    // ~11pt looked tiny next to the clinic CT Brain .doc sample).
-    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\)/);
+    // ~11pt looked tiny next to the clinic CT Brain .doc sample). The third
+    // argument is the impression's bold override, so the pin is on the size, not
+    // on the call being argument-exact.
+    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\b[,)]/);
+    expect(wordSrc).toMatch(/runsFor\(item,\s*24\b[,)]/);
     expect(wordSrc).toMatch(/convertMillimetersToTwip\(42\)/);
     // Header ON/OFF is the clinic's own switch, and it must reach Word the same way
     // it reaches the PDF. It used to be hard-coded `physicalLetterpad: true` here,
@@ -585,5 +588,134 @@ describe("the owner's fixed closing statement reaches the .docx", () => {
     );
     expect(html).not.toMatch(/class="[^"]*closing-statement/);
     expect(count(await wordXml(html))).toBe(0);
+  });
+});
+
+/**
+ * The impression's WEIGHT in the sheet, read out of the packed .docx.
+ *
+ * The owner's measurement was that the printed page bolded the impression and the
+ * Word copy did not, on the same report — so the contract is not "the converter has
+ * a bold branch" but "the run the referrer opens is bold". Two doors, because the
+ * workspace exports the SERVER print HTML (`useWorkspaceExportShare.ts`) while a
+ * preview export goes through `buildPreviewHtml`, and only the server's carries the
+ * shared section mark (`lib/report-quality/src/text/impressionEmphasis.ts`). The
+ * converter therefore decides from the heading TEXT, from that same vocabulary, and
+ * the cases below are what stops the two doors from disagreeing again.
+ */
+describe("the impression prints bold in the .docx, like the findings heading", () => {
+  const IMPRESSION = "L4-L5 disc bulge with left L5 radiculopathy.";
+
+  function serverPrintHtmlForBold(bodyHtml: string): string {
+    return renderReportDocument(
+      {
+        reportNumber: "RPT-20261122-BOLD-1",
+        studyTitle: "MRI LUMBOSACRAL SPINE (PLAIN)",
+        typeLabel: "RADIOLOGY",
+        statusLabel: "VERIFIED",
+        clinic: { name: "Care Diagnostics", tagline: "Precision Imaging", address: "Deoghar", phone: "06432-1234" },
+        patientRows: [{ label: "Patient", value: "Synthetic^Patient" }, { label: "Age / Sex", value: "51y / F" }],
+        bodyHtml,
+        stamp: { kind: "verified", label: "VERIFIED on 22/11/2026" },
+        signatures: [{ name: "Dr Asha Rao", qualification: "MD (Radiodiagnosis)", label: "Signed:", whenLabel: " 22/11/2026" }],
+        generatedAtLabel: "22/11/2026, 3:04 pm",
+      },
+      resolvePresentationTemplate("care-classic"),
+    );
+  }
+
+  async function runsFor(html: string): Promise<Array<{ text: string; bold: boolean }>> {
+    vi.mocked(saveAs).mockClear();
+    vi.stubGlobal("Image", class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload: (() => void) | null = null;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    await exportRadiologyReportToWord(html, "impression-bold-check", { physicalLetterpad: true, keyImages: [] });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const JSZip = createRequire(require.resolve("docx"))("jszip");
+    const archive = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    const xml = await archive.file("word/document.xml").async("string");
+    // One run, its own bold property — not a whole-paragraph guess, and not a
+    // flattened string that cannot tell `<w:b/>` from plain text.
+    return (xml.match(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g) ?? [])
+      .map((run) => {
+        const t = run.match(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/);
+        return {
+          text: t ? t[1] : "",
+          bold: /<w:b(?:\s[^>]*)?\/>/.test(run) || /<w:b\s[^>]*w:val="(true|1)"/.test(run),
+        };
+      })
+      .filter((r) => r.text.trim() !== "");
+  }
+
+  function boldOf(runs: Array<{ text: string; bold: boolean }>, needle: string): boolean[] {
+    return runs.filter((r) => r.text.includes(needle)).map((r) => r.bold);
+  }
+
+  test("server print HTML: the impression paragraph is bold and the findings one is not", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Disc desiccation at L4-L5.</p>'
+      + `<div class="section-heading">IMPRESSION</div><p>${IMPRESSION}</p>`
+      + '<div class="section-heading">RECOMMENDATION</div><p>Neurology follow-up.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(runs.length, "the archive produced runs at all").toBeGreaterThan(5);
+    expect(boldOf(runs, IMPRESSION), "the impression").toEqual([true]);
+    expect(boldOf(runs, "Disc desiccation at L4-L5."), "findings prose").toEqual([false]);
+    expect(boldOf(runs, "Neurology follow-up."), "advice prose").toEqual([false]);
+    // And it is still the same sentence, once — bolding is a run property, not a
+    // second copy of the section.
+    expect(runs.filter((r) => r.text.includes(IMPRESSION)).length).toBe(1);
+  });
+
+  test("client preview HTML: the same verdict, because it decides from the heading text", async () => {
+    const html = buildPreviewHtml({
+      ...BASE_OPTS,
+      technique: "MRI without contrast.",
+      rawFindings: "Ventricles and sulci are age appropriate.",
+      impression: [IMPRESSION],
+      recommendation: "Neurology follow-up.",
+    });
+    const runs = await runsFor(html);
+    expect(boldOf(runs, IMPRESSION), "the impression").toEqual([true]);
+    // A NORMAL findings sentence, deliberately: the preview also bolds lines that
+    // assert pathology (`renderFindingsDocumentHtml`'s `emphasizeAbnormal`, a
+    // separate standing rule), so an abnormal sentence here would say nothing about
+    // the impression. What this pins is that marking the impression does not sweep
+    // the section above it into bold too.
+    expect(boldOf(runs, "Ventricles and sulci are age appropriate.")).toEqual([false]);
+  });
+
+  test("an ordered impression list is bold too, including its numbers", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Normal study.</p>'
+      + '<div class="section-heading">IMPRESSION</div>'
+      + "<ol><li>No acute intracranial abnormality.</li><li>Mild involution.</li></ol>";
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "No acute intracranial abnormality.").every(Boolean), "item text").toBe(true);
+    expect(boldOf(runs, "Mild involution.").every(Boolean), "item text").toBe(true);
+    expect(boldOf(runs, "1. ").every(Boolean), "the list marker carries it as well").toBe(true);
+  });
+
+  test("a normal study with no impression section bolds nothing extra", async () => {
+    const runs = await runsFor(serverPrintHtmlForBold(
+      '<div class="section-heading">FINDINGS</div><p>No acute infarct. Ventricles and sulci are age appropriate.</p>',
+    ));
+    expect(boldOf(runs, "No acute infarct. Ventricles and sulci are age appropriate.")).toEqual([false]);
+  });
+
+  test("the conclusion synonym the signing door also files under impression is bolded", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Normal.</p>'
+      + '<div class="section-heading">CONCLUSION</div><p>Mild spondylosis.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "Mild spondylosis.")).toEqual([true]);
+  });
+
+  test("the section ends at the next heading, so later prose is not swept in", async () => {
+    const body = '<div class="section-heading">IMPRESSION</div><p>Mild spondylosis.</p>'
+      + '<div class="section-heading">RECOMMENDATION</div><p>Follow up in six weeks.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "Mild spondylosis.")).toEqual([true]);
+    expect(boldOf(runs, "Follow up in six weeks.")).toEqual([false]);
   });
 });
