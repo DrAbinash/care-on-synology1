@@ -19,6 +19,7 @@ import {
   isApprovedMatchDecision,
   preserveApprovedPatientAssociationOnReintake,
 } from "./internal-radiology";
+import { ACCESSION_PROVENANCE } from "../lib/pacs/accessionProvenance";
 
 const dbAvailable = hasDatabaseUrl();
 
@@ -43,6 +44,7 @@ describe("preserveApprovedPatientAssociationOnReintake (unit)", () => {
       studyDescription: "MRI Brain Revised",
       studyDate: "2026-03-20",
       accessionNumber: "ACC-1",
+      accessionProvenance: ACCESSION_PROVENANCE.pacsIntake,
       studyInstanceUID: "1.2.3",
       aeTitle: null,
       ipAddress: null,
@@ -83,6 +85,7 @@ describe("preserveApprovedPatientAssociationOnReintake (unit)", () => {
       studyDescription: "MRI",
       studyDate: "2026-03-20",
       accessionNumber: "ACC-2",
+      accessionProvenance: ACCESSION_PROVENANCE.pacsIntake,
       studyInstanceUID: "1.2.4",
       aeTitle: null,
       ipAddress: null,
