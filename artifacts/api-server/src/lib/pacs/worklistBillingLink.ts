@@ -21,6 +21,11 @@ import {
 import { and, desc, eq, gte, lte, notInArray, sql } from "drizzle-orm";
 import { logger } from "../logger";
 import { splitConsoleCompositeForMatch } from "./dicomNameNormalize";
+import {
+  ACCESSION_PROVENANCE,
+  accessionForScoring,
+  carriedAccessionWrite,
+} from "./accessionProvenance";
 import { calculateMatchScore, normalizeAccessionKey, type DicomInput } from "./matchingEngine";
 import { isApprovedMatchDecision, pickUniqueRow } from "../radiologyIdentity";
 import { billLinkPoolModalityCondition } from "./mwlReturnLegSql";
@@ -141,7 +146,7 @@ function dicomFromWorklist(worklistItem: WorklistRow): DicomInput {
     sex: worklistItem.sex,
     modality: worklistItem.modality,
     studyDescription: worklistItem.studyDescription,
-    accessionNumber: worklistItem.accessionNumber ?? "",
+    accessionNumber: accessionForScoring(worklistItem),
     studyDate: worklistItem.studyDate,
     studyTime: null,
     studyInstanceUID: worklistItem.studyInstanceUID,
@@ -229,13 +234,34 @@ async function applyWorklistStudyLink(opts: {
     };
   }
 
+  // The X-ray console sends its films as print jobs, and a printed film carries
+  // no accession: measured on production 22 Nov, 0 of the last 42 DX worklist
+  // rows had one, so lane 1 above was unreachable for them by construction. The
+  // bill desk does hold the accession, so copy it onto the row and label where
+  // it came from — the screen, the printed report and any accession-keyed lookup
+  // then identify the film, while accessionForScoring keeps the value out of the
+  // matcher so it cannot earn the 50 points its own copy would otherwise hand
+  // it. carriedAccessionWrite holds the rules, including never touching an
+  // accession the modality really did send.
+  const carry = carriedAccessionWrite({
+    rowAccession: opts.worklistItem.accessionNumber,
+    rowProvenance: opts.worklistItem.accessionProvenance,
+    studyAccession: study.accessionNumber,
+  });
+
+  const worklistUpdates: Partial<typeof radiologyWorklistTable.$inferInsert> = {
+    studyId: opts.studyId,
+    patientId: study.patientId,
+    updatedAt: new Date(),
+  };
+  if (carry) {
+    worklistUpdates.accessionNumber = carry.accessionNumber;
+    worklistUpdates.accessionProvenance = carry.accessionProvenance;
+  }
+
   await db
     .update(radiologyWorklistTable)
-    .set({
-      studyId: opts.studyId,
-      patientId: study.patientId,
-      updatedAt: new Date(),
-    })
+    .set(worklistUpdates)
     .where(eq(radiologyWorklistTable.id, opts.worklistItem.id));
 
   const studyUpdates: Partial<typeof radiologyStudiesTable.$inferInsert> = {
@@ -253,7 +279,10 @@ async function applyWorklistStudyLink(opts: {
 
   await db.insert(radiologyAuditLogTable).values({
     worklistId: opts.worklistItem.id,
-    accessionNumber: opts.worklistItem.accessionNumber,
+    // The accession this link left on the row, not the one the row arrived
+    // with — otherwise a carried link is auditable only by a number nobody can
+    // see on the screen any more.
+    accessionNumber: carry?.accessionNumber ?? opts.worklistItem.accessionNumber,
     action: "AUTO_LINK_BILLED",
     actor: opts.actor,
     details: JSON.stringify({
@@ -261,6 +290,7 @@ async function applyWorklistStudyLink(opts: {
       matchPoints: opts.matchPoints,
       matchScore: opts.matchScore,
       method: opts.method,
+      accessionCarriedFromBill: carry ? true : false,
     }),
   });
 
@@ -303,7 +333,16 @@ async function attemptAutoLink(
   }
 
   // Fast path: normalized accession is the MWL work-id.
-  const accKey = normalizeAccessionKey(worklistItem.accessionNumber);
+  //
+  // A carried accession is deliberately excluded from this path. It is a value
+  // CARE copied from a bill, not one the modality sent, so trusting it here
+  // would let a row that a human unlinked in Match Center re-bind to the very
+  // same bill on self-written evidence and report that as a GREEN accession
+  // match. Only an accession that came in with the pixels may open lane 1.
+  const accKey =
+    worklistItem.accessionProvenance === ACCESSION_PROVENANCE.carriedFromBill
+      ? ""
+      : normalizeAccessionKey(worklistItem.accessionNumber);
   if (accKey) {
     const accRows = await db
       .select({

@@ -69,6 +69,7 @@ import { qualifiesForXrayAutoGreen, readXrayAutoGreenMode } from "../lib/pacs/xr
 import { formatDicomPersonNameForDisplay, reconcileAccessionVsReferringDoctor, parseConsoleCompositeName, splitConsoleCompositeForMatch } from "../lib/pacs/dicomNameNormalize";
 import { shouldFallbackToAccessionLookup, isWorklistUidRaceViolation } from "../lib/radiologyWorklistDedup";
 import { STUDY_UID_PROVENANCE } from "../lib/pacs/studyUidBinding";
+import { accessionForScoring, accessionIntakeWrite } from "../lib/pacs/accessionProvenance";
 import { assessIntakeIdentity, applyIntakeConflictWarning, type IntakeGuardReason } from "../lib/pacs/intakeIdentityGuard";
 import { radiologyOpenFallbackPath, resolveRadiologyOpen } from "../lib/resolveRadiologyOpen";
 import { runDicomIntakeAutomation } from "../lib/pacs/dicomIntakeAutomation";
@@ -167,7 +168,12 @@ export async function runMatchingEngineForWorklist(worklistId: number): Promise<
     sex: row.sex,
     modality: row.modality,
     studyDescription: row.studyDescription,
-    accessionNumber: row.accessionNumber ?? "",
+    // Score the accession the FILM carried, not the one the bill linker copied
+    // onto the row. billInput below is the very study that copy came from, so
+    // feeding it back here would score CARE's own write as DICOM evidence:
+    // accession 50 + name 20 + modality 10 = 80 clears the GREEN threshold of
+    // 75, and every name-lane link would land auto-approved with no reviewer.
+    accessionNumber: accessionForScoring(row),
     studyDate: row.studyDate,
     studyTime: null,
     studyInstanceUID: row.studyInstanceUID,
@@ -290,6 +296,9 @@ type WorklistIntakeValues = {
   studyDescription: string | null;
   studyDate: string | null;
   accessionNumber: string | null;
+  // Written with accessionNumber and never apart from it — see
+  // artifacts/api-server/src/lib/pacs/accessionProvenance.ts.
+  accessionProvenance: string | null;
   studyInstanceUID: string | null | undefined;
   aeTitle: string | null | undefined;
   ipAddress: string | null | undefined;
@@ -1030,6 +1039,8 @@ router.post("/radiology/studies", requireInternalApiKey, async (req, res) => {
     const isVoluson = sourceAeTitle === "Voluson" || (usgSettings.geAeTitle && sourceAeTitle === usgSettings.geAeTitle);
     const sourcePacsVal = isVoluson ? "Voluson Push" : (sourcePacs || "pacs");
 
+    const intakeAcc = accessionIntakeWrite(existing, accessionNumber);
+
     const values = {
       studyId: resolvedStudyId,
       patientId: resolvedPatientId,
@@ -1041,7 +1052,14 @@ router.post("/radiology/studies", requireInternalApiKey, async (req, res) => {
       modality,
       studyDescription,
       studyDate,
-      accessionNumber,
+      // Written as a pair with accessionProvenance below, in the same object,
+      // so an accession can never be stored without saying where it came from.
+      // A push that carries no accession does not erase one the bill linker
+      // copied here: Orthanc re-ingests a study routinely and every re-push is
+      // as blank as the first, so the plain `accessionNumber` this used to
+      // assign would undo the linker's work each time the film re-arrived.
+      accessionNumber: intakeAcc.accessionNumber,
+      accessionProvenance: intakeAcc.accessionProvenance,
       studyInstanceUID,
       // D1: a UID that arrives inside the pushed DICOM study is the strongest
       // provenance there is — the identifier came with the pixels, not from a

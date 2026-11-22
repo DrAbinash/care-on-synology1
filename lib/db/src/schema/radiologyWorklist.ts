@@ -30,6 +30,13 @@ export const radiologyWorklistTable = pgTable(
     // written in the same statement as study_instance_uid — including the
     // NULLs, so a purged UID cannot leave a provenance describing it behind.
     studyUidProvenance: text("study_uid_provenance"),
+    // How the currently-stored accession_number came to be on this row. The
+    // matching engine scores accession_number as DICOM-side evidence, and the
+    // bill linker fills it from the bill when the film carried none, so the two
+    // have to stay tellable apart. Values owned by
+    // artifacts/api-server/src/lib/pacs/accessionProvenance.ts. NULL means
+    // "unknown / predates provenance tracking" and is never rewritten.
+    accessionProvenance: text("accession_provenance"),
     aeTitle: text("ae_title"),
     ipAddress: text("ip_address"),
     port: integer("port"),

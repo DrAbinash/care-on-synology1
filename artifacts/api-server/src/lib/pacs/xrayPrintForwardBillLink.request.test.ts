@@ -81,6 +81,7 @@ import { createTestApp, hasDatabaseUrl } from "../../testSupport/apiTestApp";
 import { autoLinkBilledStudyForWorklist } from "./worklistBillingLink";
 import { runMatchingEngineForWorklist } from "../../routes/internal-radiology";
 import { XRAY_AUTO_GREEN_METHOD, XRAY_AUTO_GREEN_SETTING_KEY } from "./xrayAutoGreen";
+import { ACCESSION_PROVENANCE } from "./accessionProvenance";
 
 const dbAvailable = hasDatabaseUrl();
 const RUN = randomUUID().slice(0, 8);
@@ -114,6 +115,10 @@ const DOC_LONE_INTAKE = `Dhruvanand Bhoi ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_OT = `Haria Mannan ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_OT_VS_MR = `Bhonglibalari Naik ${randomUUID().slice(0, 6)}`;
 const DOC_LONE_MR_INTAKE = `Ibotembamacha Chanu ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_CARRY = `Dhaneswar Bora ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_CARRY_INTAKE = `Khagen Mahato ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_CARRY_REAL = `Rashmi Kisku ${randomUUID().slice(0, 6)}`;
+const DOC_LONE_CARRY_DETACH = `Basanti Murmu ${randomUUID().slice(0, 6)}`;
 
 /** One shared token set so rule 5 fires identically on every candidate. */
 const EXAM_DESC = `Chest PA ${RUN}`;
@@ -173,6 +178,11 @@ const PEOPLE: Record<string, string> = {
   b1: "Debarati",
   b2: "Khukumbar",
   b3: "Ibeton",
+  c1: "Chandramala",
+  c2: "Dipali",
+  c2b: "Girja",
+  c3: "Euphrosia",
+  c4: "Falguni",
 };
 
 const cleanupWorklistIds: number[] = [];
@@ -342,7 +352,7 @@ async function makeArrival(
 async function makeLoneBill(
   tag: string,
   opts: { kind: BillKind; doctor: string },
-): Promise<{ patientId: number; studyId: number; patientName: string }> {
+): Promise<{ patientId: number; studyId: number; patientName: string; accessionNumber: string }> {
   const shape = BILL_SHAPE[opts.kind];
   const [[testRow], [doctor]] = await Promise.all([
     db
@@ -393,6 +403,7 @@ async function makeLoneBill(
     patientId: patient!.id,
     studyId: study!.id,
     patientName: `${who} Barman ${RUN}${tag}`,
+    accessionNumber: study!.accessionNumber,
   };
 }
 
@@ -433,8 +444,15 @@ async function clearUnlinkedRivals(): Promise<void> {
     );
 }
 
-async function auditActions(worklistId: number): Promise<Array<{ action: string; details: string | null }>> {  return db
-    .select({ action: radiologyAuditLogTable.action, details: radiologyAuditLogTable.details })
+async function auditActions(
+  worklistId: number,
+): Promise<Array<{ action: string; details: string | null; accessionNumber: string | null }>> {
+  return db
+    .select({
+      action: radiologyAuditLogTable.action,
+      details: radiologyAuditLogTable.details,
+      accessionNumber: radiologyAuditLogTable.accessionNumber,
+    })
     .from(radiologyAuditLogTable)
     .where(eq(radiologyAuditLogTable.worklistId, worklistId));
 }
@@ -491,6 +509,10 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
         { name: DOC_LONE_OT_VS_MR, specialization: "Medicine" },
         { name: DOC_LONE_MR_INTAKE, specialization: "Medicine" },
         { name: DOC_LONE_INTAKE, specialization: "Medicine" },
+        { name: DOC_LONE_CARRY, specialization: "Medicine" },
+        { name: DOC_LONE_CARRY_INTAKE, specialization: "Medicine" },
+        { name: DOC_LONE_CARRY_REAL, specialization: "Medicine" },
+        { name: DOC_LONE_CARRY_DETACH, specialization: "Medicine" },
       ])
       .returning();
     doctorIds.push(...doctors.map((d) => d.id));
@@ -581,7 +603,11 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
     cleanupWorklistIds.push(worklistId);
 
     const row = await readWorklist(worklistId);
-    expect(row.accessionNumber).toBe("");
+    // The film arrived with no accession of its own, so the row now carries the
+    // one the winning bill carries — labelled CARRIED_FROM_BILL, so a later
+    // re-score never mistakes the copy for DICOM evidence the modality sent.
+    expect(row.accessionNumber).toBe(fixture.accessionA);
+    expect(row.accessionProvenance).toBe(ACCESSION_PROVENANCE.carriedFromBill);
     // The modality's own unusable PatientID stays on the row as recorded, and
     // the patient the row ends up pointing at is the one the WINNING BILL
     // names — intake invented no identity to get there.
@@ -914,6 +940,210 @@ describe.skipIf(!dbAvailable)("X-ray print-forward bill linking", () => {
       .where(eq(radiologyStudiesTable.id, bill.studyId))
       .limit(1);
     expect(rival?.modality).toBe("MR");
+  });
+
+  // ── the accession carry (owner ask, 22 Nov 2026) ──────────────────────────
+  //
+  // The X-ray console's films reach CARE as print jobs, and a printed film
+  // carries no accession: measured on production 22 Nov, 0 of the last 42 DX
+  // worklist rows had one. So the linker copies the bill's accession onto the
+  // row it just linked, which makes the film nameable on screen, on the
+  // printed report and in an accession-keyed lookup.
+  //
+  // The copy is also the one value in this codebase that must NOT be read back
+  // as evidence, because the matcher would be grading CARE's own handwriting:
+  // accession 50 + name 20 + modality 10 is 80, and GREEN starts at 75. These
+  // five cases pin the copy and the score apart.
+  it("carries the bill's accession onto a film that arrived without one", async () => {
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("c1", { kind: "xray", doctor: DOC_LONE_CARRY });
+    const worklistId = await makeArrival(
+      { tag: "c1", patientName: bill.patientName },
+      { referringDoctor: DOC_LONE_CARRY },
+    );
+
+    const result = await autoLinkBilledStudyForWorklist(worklistId, "vitest:carry");
+
+    expect(result.linked, JSON.stringify(result.reason)).toBe(true);
+    const row = await readWorklist(worklistId);
+    expect(row.accessionNumber).toBe(bill.accessionNumber);
+    // …and it says where the number came from. That label is the only thing
+    // standing between a copy and a self-approving link.
+    expect(row.accessionProvenance).toBe(ACCESSION_PROVENANCE.carriedFromBill);
+    // The audit trail has to carry the same number: a link that can only be
+    // audited by the value it replaced cannot be audited at all.
+    const audit = (await auditActions(worklistId)).find((a) => a.action === "AUTO_LINK_BILLED");
+    expect(audit?.accessionNumber).toBe(bill.accessionNumber);
+    expect(JSON.parse(audit!.details || "{}")).toMatchObject({ accessionCarriedFromBill: true });
+  });
+
+  it("does not score the carried accession, and the trial's promotion survives the copy", async () => {
+    await setKillSwitch(null);
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("c2", { kind: "xray", doctor: DOC_LONE_CARRY_INTAKE });
+
+    const res = await request(app)
+      .post("/api/internal/radiology/studies")
+      .set("Content-Type", "application/json")
+      .set("Authorization", `Bearer ${staffToken}`)
+      .send({
+        patientName: bill.patientName,
+        modality: "DX",
+        studyDate: WINDOW_DICOM,
+        studyDescription: EXAM_DESC,
+        referringDoctor: DOC_LONE_CARRY_INTAKE,
+        sex: "F",
+        age: "35Y",
+        studyInstanceUID: `1.2.826.xpl.${RUN}.intake.c2`,
+        patientId: `XPL-${RUN}-NOPATIENT`,
+      });
+    expect([200, 201]).toContain(res.status);
+    const worklistId = Number(res.body?.worklistId);
+    expect(Number.isInteger(worklistId) && worklistId > 0).toBe(true);
+    cleanupWorklistIds.push(worklistId);
+
+    const row = await readWorklist(worklistId);
+    expect(row.studyId, JSON.stringify(await auditActions(worklistId))).toBe(bill.studyId);
+    expect(row.accessionNumber).toBe(bill.accessionNumber);
+    expect(row.accessionProvenance).toBe(ACCESSION_PROVENANCE.carriedFromBill);
+
+    // The row now holds the bill's accession, and the bill IS the study it was
+    // linked to. If the matcher were allowed to see that, rule 1 would award
+    // 50 points for evidence CARE wrote itself — 115 points, a GREEN accession
+    // match, and nobody asked.
+    const reasons = JSON.parse(String(row.matchReasons || "[]")) as string[];
+    expect(
+      reasons.some((r) => r.includes("Accession number matches exactly")),
+      reasons.join(" | "),
+    ).toBe(false);
+    // Name 20 + referrer 5 + modality 10 + description 10 + date 10 + sex 5 + age 5.
+    expect(row.matchPoints).toBe(65);
+    // And the owner's trial still stands: the film leaves the Match Center
+    // queue exactly as it did before the copy existed. The copy is for people.
+    expect(row.matchScore).toBe("GREEN");
+  });
+
+  it("keeps the carried accession when the same film is pushed again with none", async () => {
+    await setKillSwitch(null);
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("c2b", { kind: "xray", doctor: DOC_LONE_CARRY_INTAKE });
+
+    const push = async () => {
+      const res = await request(app)
+        .post("/api/internal/radiology/studies")
+        .set("Content-Type", "application/json")
+        .set("Authorization", `Bearer ${staffToken}`)
+        .send({
+          patientName: bill.patientName,
+          modality: "DX",
+          studyDate: WINDOW_DICOM,
+          studyDescription: EXAM_DESC,
+          referringDoctor: DOC_LONE_CARRY_INTAKE,
+          sex: "F",
+          age: "35Y",
+          studyInstanceUID: `1.2.826.xpl.${RUN}.intake.c2b`,
+          patientId: `XPL-${RUN}-NOPATIENT`,
+        });
+      expect([200, 201]).toContain(res.status);
+      return Number(res.body?.worklistId);
+    };
+
+    const worklistId = await push();
+    cleanupWorklistIds.push(worklistId);
+    expect((await readWorklist(worklistId)).accessionNumber).toBe(bill.accessionNumber);
+
+    // Orthanc re-ingests a study routinely, and every one of those pushes is as
+    // blank as the first. A plain "accession = whatever arrived" write would
+    // blank the copy every time the film came back, and the row would go
+    // nameless again on the very films this was built for.
+    const again = await push();
+    expect(again).toBe(worklistId);
+
+    const row = await readWorklist(worklistId);
+    expect(row.accessionNumber).toBe(bill.accessionNumber);
+    expect(row.accessionProvenance).toBe(ACCESSION_PROVENANCE.carriedFromBill);
+  });
+
+  it("labels an accession the modality really sent, and still scores it", async () => {
+    await setKillSwitch(null);
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("c3", { kind: "xray", doctor: DOC_LONE_CARRY_REAL });
+
+    const res = await request(app)
+      .post("/api/internal/radiology/studies")
+      .set("Content-Type", "application/json")
+      .set("Authorization", `Bearer ${staffToken}`)
+      .send({
+        patientName: bill.patientName,
+        modality: "DX",
+        studyDate: WINDOW_DICOM,
+        studyDescription: EXAM_DESC,
+        // This one really did come with the pixels, so it is evidence and it
+        // scores — the label is what tells the two apart, not a blanket ban.
+        accessionNumber: bill.accessionNumber,
+        referringDoctor: DOC_LONE_CARRY_REAL,
+        sex: "F",
+        age: "35Y",
+        studyInstanceUID: `1.2.826.xpl.${RUN}.intake.c3`,
+        patientId: `XPL-${RUN}-NOPATIENT`,
+      });
+    expect([200, 201]).toContain(res.status);
+    const worklistId = Number(res.body?.worklistId);
+    expect(Number.isInteger(worklistId) && worklistId > 0).toBe(true);
+    cleanupWorklistIds.push(worklistId);
+
+    const row = await readWorklist(worklistId);
+    expect(row.accessionNumber).toBe(bill.accessionNumber);
+    expect(row.accessionProvenance).toBe(ACCESSION_PROVENANCE.pacsIntake);
+    expect(row.studyId).toBe(bill.studyId);
+    const reasons = JSON.parse(String(row.matchReasons || "[]")) as string[];
+    expect(
+      reasons.some((r) => r.includes("Accession number matches exactly")),
+      reasons.join(" | "),
+    ).toBe(true);
+    expect(row.matchScore).toBe("GREEN");
+  });
+
+  it("cannot re-link a detached film on the copy of its own bill's accession", async () => {
+    await setKillSwitch(null);
+    await clearUnlinkedRivals();
+    const bill = await makeLoneBill("c4", { kind: "xray", doctor: DOC_LONE_CARRY_DETACH });
+    const worklistId = await makeArrival(
+      { tag: "c4", patientName: bill.patientName },
+      { referringDoctor: DOC_LONE_CARRY_DETACH },
+    );
+    const first = await autoLinkBilledStudyForWorklist(worklistId, "vitest:carry");
+    expect(first.linked, JSON.stringify(first.reason)).toBe(true);
+
+    // The desk detaches the film from that bill and corrects the name the
+    // console printed. The copied accession stays on the row — that is the
+    // whole point of it — and no evidence that could reach the bill on its own
+    // is left.
+    await db
+      .update(radiologyWorklistTable)
+      .set({
+        studyId: null,
+        patientId: null,
+        patientName: `Nobody At All ${RUN}z9`,
+      })
+      .where(eq(radiologyWorklistTable.id, worklistId));
+
+    const result = await autoLinkBilledStudyForWorklist(worklistId, "vitest:carry");
+
+    // The bill is still there and the copy is still on the row, so the accession
+    // lane would have found it — and that lane decides identity on a work key
+    // and reports it GREEN. A key CARE wrote for itself is not evidence, so the
+    // lane stays shut and the film goes back to a person.
+    expect((await readWorklist(worklistId)).accessionNumber).toBe(bill.accessionNumber);
+    const [stillThere] = await db
+      .select({ id: radiologyStudiesTable.id })
+      .from(radiologyStudiesTable)
+      .where(eq(radiologyStudiesTable.id, bill.studyId))
+      .limit(1);
+    expect(stillThere?.id).toBe(bill.studyId);
+    expect(result.linked).toBe(false);
+    expect(result.reason).toContain("no confident");
+    expect((await readWorklist(worklistId)).studyId).toBeNull();
   });
 });
 
