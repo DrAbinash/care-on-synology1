@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chromium } from "playwright";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
@@ -250,13 +251,15 @@ describe("Word export letterpad + body fonts (clinic sample contract)", () => {
     expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\b[,)]/);
     expect(wordSrc).toMatch(/runsFor\(item,\s*24\b[,)]/);
     expect(wordSrc).toMatch(/convertMillimetersToTwip\(42\)/);
-    // Header ON/OFF is the clinic's own switch, and it must reach Word the same way
-    // it reaches the PDF. It used to be hard-coded `physicalLetterpad: true` here,
-    // which meant a Word copy never carried the hospital letterhead at all — even
-    // with Header ON — because the flag was not the radiologist's setting but a
-    // constant. When the switch is OFF the pre-printed letter-pad margin still wins.
-    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*!showLetterpadHeader/);
-    expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*true/);
+    // Word is the pad's copy, so its header space stays empty whatever the
+    // Header ON/OFF switch says. The switch still drives the PDF and screen
+    // doors, which print on plain paper and must carry the letterhead
+    // themselves. Owner ruling 2026-11-22, reversing the earlier wiring
+    // (`physicalLetterpad: !showLetterpadHeader`), which put a second CARE logo
+    // under the one the clinic's letter-pad already has printed — measured in
+    // his export as a 1 in top margin plus an embedded word/header1.xml.
+    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*true/);
+    expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*!showLetterpadHeader/);
   });
 });
 
@@ -750,6 +753,81 @@ describe("the selected images fit one Word page, sized by count", () => {
     expect(extents(xml)).toHaveLength(3);
     expect(xml).toContain("IMAGE COULD NOT BE READ");
     expect(xml).toContain("Sagittal T1");
+  });
+});
+
+describe("the Word copy always leaves the pre-printed pad's header space blank", () => {
+  // The owner prints his Word reports on the clinic's letter-pad, which already
+  // carries the CARE logo and centre name in the top ~42 mm. Measured on his
+  // export of 22 Nov: top margin 1440 twips (1 in) and a `word/header1.xml`
+  // holding the logo — the pad's own header printed a second time, below itself.
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const { convertMillimetersToTwip } = require("docx");
+
+  async function padArchive(physicalLetterpad: boolean) {
+    vi.mocked(saveAs).mockClear();
+    vi.stubGlobal("Image", class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload: (() => void) | null = null;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    await exportRadiologyReportToWord(
+      buildPreviewHtml({
+        ...BASE_OPTS,
+        rawFindings: "No acute infarct.",
+        impression: ["Normal study."],
+      }),
+      `letterpad-${physicalLetterpad ? "pad" : "embedded"}`,
+      { physicalLetterpad, keyImages: [] },
+    );
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return {
+      entries: Object.keys(zip.files),
+      xml: await zip.file("word/document.xml").async("string"),
+    };
+  }
+
+  function topMarginTwips(xml: string): number {
+    const m = /<w:pgMar w:top="(\d+)"/.exec(xml);
+    expect(m, "the archive carries no page margins at all").toBeTruthy();
+    return Number(m![1]);
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  test("on the pad: no header part, no footer part, and the pad's 42 mm kept empty", async () => {
+    const { entries, xml } = await padArchive(true);
+    expect(entries.filter((n) => /word\/(header|footer)\d*\.xml/.test(n))).toEqual([]);
+    expect(topMarginTwips(xml)).toBe(convertMillimetersToTwip(42));
+    // Nothing may be written into that space, so the body starts with the spacer
+    // paragraph and no CARE chrome before the demography.
+    expect(xml).not.toMatch(/MULTI SLICE|CT SCAN|COLOUR DOPPLER/);
+  });
+
+  test("the embedded-header door still exists, so blanking the pad is a choice, not a broken header", async () => {
+    const { entries, xml } = await padArchive(false);
+    expect(entries.filter((n) => /word\/header\d*\.xml/.test(n))).toHaveLength(1);
+    expect(entries.filter((n) => /word\/footer\d*\.xml/.test(n))).toHaveLength(1);
+    // The digital (plain-paper) door keeps Word's own default top margin.
+    expect(topMarginTwips(xml)).toBeLessThan(convertMillimetersToTwip(42));
+  });
+
+  test("the Word door passes the pad layout unconditionally, not the Header switch", () => {
+    const src = readFileSync(
+      new URL("../hooks/radiology-workspace/useWorkspaceExportShare.ts", import.meta.url),
+      "utf8",
+    );
+    expect(src).toContain("physicalLetterpad: true,");
+    // The earlier behaviour wired Word to the same switch the PDF reads; that is
+    // what put the logo on top of the pad's logo.
+    expect(src).not.toContain("physicalLetterpad: !showLetterpadHeader");
   });
 });
 

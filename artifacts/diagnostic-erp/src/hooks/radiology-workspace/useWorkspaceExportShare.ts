@@ -551,11 +551,17 @@ const handleExportWord = useCallback(async () => {
       studyDescription: headerValue(recordIdentity.studyDescription, canonicalDemography.studyDescription),
       dateOfBirth: headerValue(recordIdentity.dateOfBirth, canonicalDemography.dateOfBirth),
       chrome: activeStandardLetterhead(presentationTemplates),
-      // The same switch the PDF door reads: Header ON embeds the hospital
-      // letterhead, Header OFF reserves the ~42 mm top margin for the clinic's
-      // pre-printed physical letter-pad. It used to be hard-coded true here, so
-      // the Word copy carried no letterhead even with Header ON.
-      physicalLetterpad: !showLetterpadHeader,
+      // Word is always the pre-printed pad's copy: the ~42 mm under the top
+      // margin stays EMPTY, because the clinic's letter-pad already carries the
+      // CARE logo and centre name there — printing them again lands them half an
+      // inch below the pad's own and reads as a misprint.
+      //
+      // The Header ON/OFF switch still drives the PDF and screen doors, which
+      // print on plain paper and must carry the letterhead themselves. Owner
+      // ruling 2026-11-22, reversing the earlier "Word follows the switch"
+      // behaviour: his exported .docx measured a 1 in top margin plus an
+      // embedded header1.xml carrying the logo, over a pad that has it printed.
+      physicalLetterpad: true,
       keyImages,
     });
   } catch (err) {
@@ -571,7 +577,6 @@ const handleExportWord = useCallback(async () => {
   workflow.currentRow, previewHtml, toast, reportLayout, draftId, canonicalDemography,
   presentationTemplates, saveDraft, impressionStyle, headingCase, imageRefs,
   fetchFrozenKeyImageDataUrls, frozenKeyImageIdentities, livePrintBodyHtmlAtClick,
-  showLetterpadHeader,
   readExportAuthorization, buildClientPreviewHtml,
 ]);
 
