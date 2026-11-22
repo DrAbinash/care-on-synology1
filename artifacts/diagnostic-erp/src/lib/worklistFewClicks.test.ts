@@ -58,13 +58,46 @@ describe("worklist row opens the study (few-clicks pass 2)", () => {
   });
 });
 
+describe("the queue opens on MRI (owner ruling 2026-11-22)", () => {
+  it("a bare visit defaults to MR, while an explicit ?modality= still wins", () => {
+    const initIdx = src.indexOf("const [modalityFilter, setModalityFilter] = useState(() => {");
+    expect(initIdx).toBeGreaterThan(0);
+    const init = src.slice(initIdx, src.indexOf("});", initIdx));
+    expect(init).toContain('const param = new URLSearchParams(window.location.search).get("modality");');
+    // The no-param branch is the default the page opens with.
+    expect(init.indexOf('if (!param) return "MR";')).toBeGreaterThan(-1);
+    // Anything the operator asked for by URL is normalised and honoured, and a
+    // value this page cannot filter on falls back to the full list, not MRI.
+    expect(init).toContain("const normalized = normalizeModality(param);");
+    expect(init).toContain('return MODALITY_OPTIONS.includes(normalized) ? normalized : "all";');
+    expect(init.indexOf('return MODALITY_OPTIONS.includes(normalized)')).toBeGreaterThan(
+      init.indexOf('if (!param) return "MR";'),
+    );
+  });
+});
+
 describe("queue date defaults (few-clicks pass 2)", () => {
   it("the list opens on the last two IST calendar days by default", () => {
     expect(src).toContain("const [dateFrom, setDateFrom] = useState(() => daysAgoISO(1));");
     expect(src).toContain("const [dateTo, setDateTo] = useState(() => todayISO());");
     expect(src).toContain(
-      'import { DATE_PRESETS, daysAgoISO, studyDateInRange, todayISO } from "@/lib/dateRangePresets";',
+      'import { DATE_PRESETS, activeDatePresetLabel, daysAgoISO, quickDatePresets, studyDateInRange, todayISO } from "@/lib/dateRangePresets";',
     );
+  });
+
+  it("Today and Yesterday sit outside the popover, without moving the other presets", () => {
+    const chipsIdx = src.indexOf('data-testid="worklist-quick-date-presets"');
+    expect(chipsIdx).toBeGreaterThan(0);
+    const chips = src.slice(chipsIdx, src.indexOf("</div>", chipsIdx));
+    // The chips come from the shared preset list, not a hardcoded duplicate of it.
+    expect(chips).toContain("quickDatePresets().map((p)");
+    expect(chips).toContain("onClick={() => setDatePreset(p.from(), p.to())}");
+    // Which window the list is showing is visible on the chip itself.
+    expect(chips).toContain("aria-pressed={active}");
+    expect(chips).toContain("activeDatePresetLabel(dateFrom, dateTo) === p.label");
+    // The popover keeps the whole DATE_PRESETS list, so nothing was removed.
+    const popoverPresets = src.indexOf("{DATE_PRESETS.map((p) => (", chipsIdx);
+    expect(popoverPresets).toBeGreaterThan(chipsIdx);
   });
 
   it("Clear remains the explicit all-time override", () => {

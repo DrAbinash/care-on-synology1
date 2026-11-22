@@ -34,6 +34,11 @@ import { buildSignedReportBodyHtml, type SignedReportBodyInput } from "./radiolo
 import { LABEL_TO_SECTION } from "./storedReportBody";
 import { canalPrintPlan } from "@workspace/measurements";
 import {
+  IMPRESSION_SECTION_CLASS,
+  isImpressionSectionHeading,
+  markImpressionSectionHtml,
+} from "@workspace/report-quality";
+import {
   classifySignedReportBody,
   signedContentRefusal,
   signedReportSectionsOf,
@@ -271,5 +276,60 @@ describe("the door's section table matches the screen's", () => {
     // While the same Opinion line under real findings is an ordinary report.
     expect(verdict(`<h4>Findings</h4><p>Tendinopathy of the supraspinatus.</p>`
       + `<h4>Opinion</h4><p>No tear.</p>`)).toBe("ok");
+  });
+});
+
+/**
+ * The third table over the same headings: which section's printed weight is the
+ * bold one.
+ *
+ * `impressionEmphasis.ts` decides which section the PDF and the .docx set in
+ * bold, and it is a third copy of the label vocabulary — the door's
+ * `SECTION_LABELS`, the screen's `LABEL_TO_SECTION` and this one. Two of those
+ * three are already pinned above, and they are not identical (the door knows
+ * OPINION, the screen does not), so the emphasis module is pinned against the
+ * UNION: every label either table files under `impression` prints bold, and no
+ * label either files elsewhere does. A heading in the gap is an impression that
+ * reads bold on one door of the clinic and plain on the other.
+ */
+describe("the impression emphasis matches both section tables", () => {
+  const bothTables: Array<[string, string]> = [
+    ...Object.entries(LABEL_TO_SECTION),
+    ...Object.entries(SECTION_LABELS).map(([label, section]) => [label, section] as [string, string]),
+  ];
+
+  const impressionLabels = [...new Set(
+    bothTables.filter(([, section]) => section === "impression").map(([label]) => label),
+  )];
+
+  it.each(impressionLabels)("reads the heading %s as the section that prints bold", (label) => {
+    expect(isImpressionSectionHeading(label)).toBe(true);
+  });
+
+  it("reads no other label as the impression", () => {
+    const others = [...new Set(bothTables.filter(([, section]) => section !== "impression").map(([label]) => label))];
+    expect(others.length, "the pin would be vacuous with no non-impression labels").toBeGreaterThan(10);
+    for (const label of others) expect(isImpressionSectionHeading(label), label).toBe(false);
+  });
+
+  it("has no impression label the two tables do not already know", () => {
+    // The union above is derived from the tables, so this closes the other
+    // direction by checking the words the emphasis module recognises in the
+    // shapes a body actually arrives in.
+    for (const body of [
+      `<div class="section-heading">FINDINGS</div><p>Normal.</p><div class="section-heading">OPINION</div><p>Tendinopathy.</p>`,
+      `<div class="section-heading">FINDINGS</div><p>Normal.</p><div class="section-heading">CONCLUSION</div><p>Tendinopathy.</p>`,
+      `<div class="section-heading">FINDINGS</div><p>Normal.</p><div class="section-heading">IMPRESSIONS</div><p>Tendinopathy.</p>`,
+      `<div class="section-heading">FINDINGS</div><p>Normal.</p><div class="section-heading">IMPRESSION</div><p>Tendinopathy.</p>`,
+    ]) {
+      expect(markImpressionSectionHtml(body)).toContain(IMPRESSION_SECTION_CLASS);
+    }
+    // And the two clinical headings the tables file elsewhere stay plain.
+    for (const heading of ["FINDINGS", "TECHNIQUE", "RECOMMENDATION", "ADVICE", "MEASUREMENTS"]) {
+      const body = `<div class="section-heading">IMPRESSION</div><p>Stenosis.</p><div class="section-heading">${heading}</div><p>Other content.</p>`;
+      const marked = markImpressionSectionHtml(body);
+      expect(marked.split(`<div class="${IMPRESSION_SECTION_CLASS}">`).length - 1, heading).toBe(1);
+      expect(marked).toContain(`<div class="${IMPRESSION_SECTION_CLASS}"><div class="section-heading">IMPRESSION</div><p>Stenosis.</p></div>`);
+    }
   });
 });

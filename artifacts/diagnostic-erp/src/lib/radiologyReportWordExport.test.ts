@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { deflateSync } from "node:zlib";
+import { chromium } from "playwright";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import {
   exportRadiologyReportToWord,
   parseInlineHtml,
@@ -35,6 +38,47 @@ const BASE_OPTS: BuildPreviewHtmlOpts = {
   recommendation: "",
   imageRefs: [],
 };
+
+/**
+ * A real PNG of exactly the pixel size asked for, assembled from raw scanlines
+ * the way `reportPdfGenerator.allKeyImages.test.ts` in this package already does.
+ * Not sharp: sharp is a dependency of `api-server` alone, so `import("sharp")`
+ * resolves on a developer machine that walks the hoisted tree but fails CI,
+ * where each package sees only what it declares. The fixtures below are read for
+ * their IHDR dimensions only, so the pixel content is deliberately uniform.
+ */
+function solidPng(width: number, height: number): string {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y++) raw[y * (width * 3 + 1)] = 0; // filter byte
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // truecolour
+  const crc = (b: Buffer) => {
+    let c = ~0;
+    for (const byte of b) {
+      c ^= byte;
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+    return ~c >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const c = Buffer.alloc(4);
+    c.writeUInt32BE(crc(body), 0);
+    return Buffer.concat([len, body, c]);
+  };
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw, { level: 9 })),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return `data:image/png;base64,${png.toString("base64")}`;
+}
 
 describe("parseInlineHtml — real segments from real escHtml() output", () => {
   test("plain text with no markup", () => {
@@ -243,16 +287,21 @@ describe("Word export letterpad + body fonts (clinic sample contract)", () => {
       ),
     ].join("\n");
     // Body paragraphs / list items must set half-points explicitly (Word default
-    // ~11pt looked tiny next to the clinic CT Brain .doc sample).
-    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\)/);
+    // ~11pt looked tiny next to the clinic CT Brain .doc sample). The third
+    // argument is the impression's bold override, so the pin is on the size, not
+    // on the call being argument-exact.
+    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\b[,)]/);
+    expect(wordSrc).toMatch(/runsFor\(item,\s*24\b[,)]/);
     expect(wordSrc).toMatch(/convertMillimetersToTwip\(42\)/);
-    // Header ON/OFF is the clinic's own switch, and it must reach Word the same way
-    // it reaches the PDF. It used to be hard-coded `physicalLetterpad: true` here,
-    // which meant a Word copy never carried the hospital letterhead at all — even
-    // with Header ON — because the flag was not the radiologist's setting but a
-    // constant. When the switch is OFF the pre-printed letter-pad margin still wins.
-    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*!showLetterpadHeader/);
-    expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*true/);
+    // Word is the pad's copy, so its header space stays empty whatever the
+    // Header ON/OFF switch says. The switch still drives the PDF and screen
+    // doors, which print on plain paper and must carry the letterhead
+    // themselves. Owner ruling 2026-11-22, reversing the earlier wiring
+    // (`physicalLetterpad: !showLetterpadHeader`), which put a second CARE logo
+    // under the one the clinic's letter-pad already has printed — measured in
+    // his export as a 1 in top margin plus an embedded word/header1.xml.
+    expect(workspaceSrc).toMatch(/physicalLetterpad:\s*true/);
+    expect(workspaceSrc).not.toMatch(/physicalLetterpad:\s*!showLetterpadHeader/);
   });
 });
 
@@ -465,6 +514,360 @@ describe("real Word archive preserves the server's signature and image evidence"
   });
 });
 
+/**
+ * The signature box and column, read out of a produced .docx.
+ *
+ * The owner measured the two doors disagreeing on one signature: Word printed
+ * his ~6 cm mark, the printed page a small one under the name, and the name
+ * itself stood at the left margin while the sign sat at the right. The rule is
+ * the print page's (reportPresentation.ts): `.sigbox .sigimg img` is
+ * `max-width:180px; max-height:50px; object-fit:contain`, and
+ * `.letterpad .sigbox { text-align:right }` over `.sigmeta { margin:0 }`.
+ * A source-text grep cannot show either, so this builds the archive and reads
+ * the extent Word was handed and the alignment of the paragraph that carries
+ * the signer's name.
+ */
+describe("the signature is the print page's size, in the print page's column", () => {
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const EMU_PER_PX = 9525; // docx's own transform: 1 CSS px at 96 dpi
+  // The owner's own capture size, measured from the PDF's XObject.
+  const SIGN_W = 228;
+  const SIGN_H = 206;
+  // The box the print CSS gives the mark.
+  const PRINT_SIGN_BOX = { width: 180, height: 50 };
+
+  let signaturePng = "";
+
+  beforeAll(() => {
+    // Real PNG bytes at that size, so the image probe answers from the pixels
+    // the archive embeds rather than from a constant asserted here.
+    signaturePng = solidPng(SIGN_W, SIGN_H);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  function stubImageProbeFromPng() {
+    vi.stubGlobal("Image", class {
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      set src(value: string) {
+        const bytes = Buffer.from(value.split(",")[1] ?? "", "base64");
+        // PNG IHDR: 8-byte signature, 4-byte length, "IHDR", then width and
+        // height as big-endian uint32.
+        this.naturalWidth = bytes.readUInt32BE(16);
+        this.naturalHeight = bytes.readUInt32BE(20);
+        queueMicrotask(() => this.onload?.());
+      }
+    });
+  }
+
+  async function archive(html: string): Promise<string> {
+    stubImageProbeFromPng();
+    await exportRadiologyReportToWord(html, "signature-box", { physicalLetterpad: true, keyImages: [] });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return await zip.file("word/document.xml").async("string");
+  }
+
+  /** The `<w:p>` that carries a given run of text, and the extent of the one
+   *  picture the archive holds. */
+  function paragraphWith(xml: string, needle: string): string {
+    const p = xml.split(/(?=<w:p\b)/).find((chunk) => chunk.includes(needle));
+    expect(p, `no paragraph carries ${JSON.stringify(needle)}`).toBeTruthy();
+    return p as string;
+  }
+
+  const signedModel = (imageDataUrl: string): ReportDocumentModel => ({
+    reportNumber: "SYNTHETIC-SIGN", studyTitle: "MRI BRAIN", typeLabel: "RADIOLOGY",
+    statusLabel: "SIGNED", clinic: { name: "Synthetic clinic" }, patientRows: [],
+    bodyHtml: "<h3>FINDINGS</h3><p>No acute hemorrhage. Ventricles normal.</p><h3>IMPRESSION</h3><p>No acute intracranial abnormality.</p>",
+    keyImages: [],
+    signatures: [{
+      name: "Dr. O'Neil", qualification: "MD (Radiodiagnosis)", role: "Consultant Radiologist",
+      registrationNo: "REG-SYNTH-1", label: "Signed:", whenLabel: " 21 Oct 2026, 14:35 IST",
+      imageDataUrl,
+    }],
+    stamp: { kind: "verified", label: "SIGNED" }, generatedAtLabel: "",
+  });
+
+  test("the mark is contained in the print page's 180×50 box, not scaled on its longest side", async () => {
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    const scale = Math.min(PRINT_SIGN_BOX.width / SIGN_W, PRINT_SIGN_BOX.height / SIGN_H);
+    const expected = {
+      cx: Math.round(SIGN_W * scale) * EMU_PER_PX,
+      cy: Math.round(SIGN_H * scale) * EMU_PER_PX,
+    };
+    const drawn = /<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml);
+    expect(drawn, "the archive carries no picture at all").toBeTruthy();
+    expect({ cx: Number(drawn![1]), cy: Number(drawn![2]) }).toEqual(expected);
+    // The cap that produced the complaint would have been 220 on the long side.
+    expect(Number(drawn![1])).toBeLessThan(180 * EMU_PER_PX);
+    expect(Number(drawn![2])).toBeLessThanOrEqual(50 * EMU_PER_PX);
+  });
+
+  test("the signer's name and the timestamp stand in the right-hand column, tight", async () => {
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    for (const line of ["Dr. O&apos;Neil", "MD (Radiodiagnosis)", "Reg. No: REG-SYNTH-1", "21 Oct 2026, 14:35 IST"]) {
+      expect(paragraphWith(xml, line), `${line} must sit under the mark`).toMatch(/<w:jc w:val="right"\/>/);
+    }
+    // The clinical body keeps its own placement — this is the signature slot,
+    // not a document-wide alignment change.
+    expect(paragraphWith(xml, "No acute hemorrhage")).not.toMatch(/<w:jc w:val="right"\/>/);
+  });
+
+  test("the slot ends the impression section, so a name is never printed bold", async () => {
+    // IMPRESSION is the last section in that document, and the slot follows it.
+    const xml = await archive(renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic")));
+    const impression = paragraphWith(xml, "No acute intracranial abnormality.");
+    expect(impression).toContain("<w:b/>");
+    expect(paragraphWith(xml, "Dr. O&apos;Neil")).not.toContain("<w:b/>");
+  });
+
+  test("an unsigned report's NOT SIGNED mark rides the same column", async () => {
+    const xml = await archive(
+      renderReportDocument({ ...signedModel(signaturePng), signerUnsigned: true }, resolvePresentationTemplate("care-classic")),
+    );
+    expect(xml).toContain("NOT SIGNED");
+    expect(paragraphWith(xml, "NOT SIGNED")).toMatch(/<w:jc w:val="right"\/>/);
+    expect(xml).not.toContain("Dr. O&apos;Neil");
+  });
+
+  /** The two doors on the SAME pixels. Reading the printed page in the browser
+   *  that renders the PDF is the only way to say "Word cannot disagree" — the
+   *  CSS constant alone could be overridden somewhere further down the sheet. */
+  test("the printed page draws that mark the same size the archive was told to draw", async () => {
+    const html = renderReportDocument(signedModel(signaturePng), resolvePresentationTemplate("care-classic"));
+    const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    let painted;
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      await page.setContent(html, { waitUntil: "load" });
+      painted = await page.evaluate(() => {
+        const img = document.querySelector(".sigbox .sigimg img");
+        if (!img) return null;
+        const r = img.getBoundingClientRect();
+        return { width: r.width, height: r.height };
+      });
+    } finally {
+      await browser.close();
+    }
+    expect(painted, "the print page drew no signature image at all").toBeTruthy();
+    const xml = await archive(html);
+    const drawn = /<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml);
+    expect(drawn).toBeTruthy();
+    // Both are CSS px at 96 dpi, so the numbers are directly comparable; the
+    // tolerance is the rounding the contain fit does on each side.
+    expect(Math.abs(Number(drawn![1]) / EMU_PER_PX - painted!.width)).toBeLessThanOrEqual(2);
+    expect(Math.abs(Number(drawn![2]) / EMU_PER_PX - painted!.height)).toBeLessThanOrEqual(2);
+  }, 30_000);
+});
+
+/**
+ * Four selected captures on ONE Word page.
+ *
+ * The owner's words: "the images 4 of them should fill one page (smaller in
+ * size image)". Measured cause: every picture was capped only by
+ * `WORD_IMAGE_MAX_PX` (480 px ≈ 5 in) and stacked in its own paragraph, so four
+ * 512×512 DICOM captures needed ~1,920 px of a ~870 px sheet — three pages,
+ * two of them one image wide. The fix is the print rail's own rule (ports sized
+ * by count) moved across the full Word column.
+ *
+ * These read the PRODUCED archive: how many pictures, how big each was told to
+ * be, which row of which table cell it sits in, and whether the whole set fits
+ * one sheet. Real Word's page count is read separately over the same bytes.
+ */
+describe("the selected images fit one Word page, sized by count", () => {
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const EMU_PER_PX = 9525;
+  // The sheet the grid is laid out on: ~6.5 in wide, ~9.1 in of body.
+  const COLUMN_PX = 624;
+  const BODY_HEIGHT_PX = 870;
+  const CAPTION_PX = 34;
+
+  let png512 = "";
+  let png1024x768 = "";
+
+  beforeAll(() => {
+    png512 = solidPng(512, 512);
+    png1024x768 = solidPng(1024, 768);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  /** A probe that answers from the PNG's own IHDR, the way a browser does. */
+  async function archiveWithKeyImages(keyImages: { src: string; caption: string | null }[]): Promise<string> {
+    vi.stubGlobal("Image", class {
+      naturalWidth = 0;
+      naturalHeight = 0;
+      onload: (() => void) | null = null;
+      set src(value: string) {
+        const bytes = Buffer.from(value.split(",")[1] ?? "", "base64");
+        this.naturalWidth = bytes.readUInt32BE(16);
+        this.naturalHeight = bytes.readUInt32BE(20);
+        queueMicrotask(() => this.onload?.());
+      }
+    });
+    const html = renderReportDocument(
+      {
+        reportNumber: "SYNTHETIC-KI", studyTitle: "MRI BRAIN", typeLabel: "RADIOLOGY",
+        statusLabel: "SIGNED", clinic: { name: "Synthetic clinic" }, patientRows: [],
+        bodyHtml: "<h3>FINDINGS</h3><p>No acute hemorrhage. Ventricles normal.</p>",
+        keyImages: keyImages.map((image, i) => ({ ...image, displayOrder: i })),
+        signatures: [], stamp: { kind: "verified", label: "SIGNED" }, generatedAtLabel: "",
+      },
+      resolvePresentationTemplate("care-classic"),
+    );
+    await exportRadiologyReportToWord(html, "key-image-grid", { physicalLetterpad: true, keyImages });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return await zip.file("word/document.xml").async("string");
+  }
+
+  // Built per call: `png512` only exists once beforeAll() has decoded it.
+  const four = () => ["Axial T2", "Sagittal T1", "Axial DWI", "Coronal FLAIR"].map((caption) => ({ src: png512, caption }));
+
+  function extents(xml: string) {
+    return [...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)]
+      .map((m) => ({ w: Math.round(Number(m[1]) / EMU_PER_PX), h: Math.round(Number(m[2]) / EMU_PER_PX) }));
+  }
+
+  test("four captures become a two-row grid, and every one of them is square", async () => {
+    const xml = await archiveWithKeyImages(four());
+    const sizes = extents(xml);
+    expect(sizes).toHaveLength(4);
+    expect(new Set(sizes.map((s) => `${s.w}x${s.h}`)).size).toBe(1);
+    const size = sizes[0].w;
+    // Two across the column, so no picture may be wider than its half-column.
+    expect(size).toBeLessThanOrEqual(Math.floor(COLUMN_PX / 2));
+    // …and the whole set, captions included, has to live inside one sheet.
+    const stackedHeight = 2 * (size + CAPTION_PX);
+    expect(stackedHeight).toBeLessThan(BODY_HEIGHT_PX);
+    // The grid is a table: two rows, four picture-bearing cells, in order.
+    expect((xml.match(/<w:tr\b/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((xml.match(/<w:tc>/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    for (const caption of ["Axial T2", "Sagittal T1", "Axial DWI", "Coronal FLAIR"]) {
+      expect(xml).toContain(caption);
+    }
+  });
+
+  test("the grid starts on its own page, so the set cannot be split across sheets", async () => {
+    const xml = await archiveWithKeyImages(four());
+    const heading = xml.split(/(?=<w:p\b)/).find((p) => p.includes("KEY IMAGES"));
+    expect(heading).toContain('<w:pageBreakBefore/>');
+  });
+
+  test("a lone capture keeps the size it always had", async () => {
+    const xml = await archiveWithKeyImages([{ src: png512, caption: "Axial T2" }]);
+    expect(extents(xml)).toEqual([{ w: 480, h: 480 }]);
+  });
+
+  test("a wide picture is contained, not stretched into a square port", async () => {
+    const xml = await archiveWithKeyImages([
+      { src: png1024x768, caption: "Axial T2" }, { src: png1024x768, caption: "Sagittal T1" },
+    ]);
+    const [a, b] = extents(xml);
+    expect(a.w / a.h).toBeCloseTo(1024 / 768, 2);
+    expect(b).toEqual(a);
+    expect(a.w).toBeLessThanOrEqual(Math.floor(COLUMN_PX / 2));
+  });
+
+  test("an unreadable cell still takes its place in the grid, and names itself", async () => {
+    const xml = await archiveWithKeyImages([
+      { src: png512, caption: "Axial T2" }, { src: "", caption: "Sagittal T1" },
+      { src: png512, caption: "Axial DWI" }, { src: png512, caption: "Coronal FLAIR" },
+    ]);
+    expect(extents(xml)).toHaveLength(3);
+    expect(xml).toContain("IMAGE COULD NOT BE READ");
+    expect(xml).toContain("Sagittal T1");
+  });
+});
+
+describe("the Word copy always leaves the pre-printed pad's header space blank", () => {
+  // The owner prints his Word reports on the clinic's letter-pad, which already
+  // carries the CARE logo and centre name in the top ~42 mm. Measured on his
+  // export of 22 Nov: top margin 1440 twips (1 in) and a `word/header1.xml`
+  // holding the logo — the pad's own header printed a second time, below itself.
+  const require = createRequire(import.meta.url);
+  const JSZip = createRequire(require.resolve("docx"))("jszip");
+  const { convertMillimetersToTwip } = require("docx");
+
+  async function padArchive(physicalLetterpad: boolean) {
+    vi.mocked(saveAs).mockClear();
+    vi.stubGlobal("Image", class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload: (() => void) | null = null;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    await exportRadiologyReportToWord(
+      buildPreviewHtml({
+        ...BASE_OPTS,
+        rawFindings: "No acute infarct.",
+        impression: ["Normal study."],
+      }),
+      `letterpad-${physicalLetterpad ? "pad" : "embedded"}`,
+      { physicalLetterpad, keyImages: [] },
+    );
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const zip = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    return {
+      entries: Object.keys(zip.files),
+      xml: await zip.file("word/document.xml").async("string"),
+    };
+  }
+
+  function topMarginTwips(xml: string): number {
+    const m = /<w:pgMar w:top="(\d+)"/.exec(xml);
+    expect(m, "the archive carries no page margins at all").toBeTruthy();
+    return Number(m![1]);
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  test("on the pad: no header part, no footer part, and the pad's 42 mm kept empty", async () => {
+    const { entries, xml } = await padArchive(true);
+    expect(entries.filter((n) => /word\/(header|footer)\d*\.xml/.test(n))).toEqual([]);
+    expect(topMarginTwips(xml)).toBe(convertMillimetersToTwip(42));
+    // Nothing may be written into that space, so the body starts with the spacer
+    // paragraph and no CARE chrome before the demography.
+    expect(xml).not.toMatch(/MULTI SLICE|CT SCAN|COLOUR DOPPLER/);
+  });
+
+  test("the embedded-header door still exists, so blanking the pad is a choice, not a broken header", async () => {
+    const { entries, xml } = await padArchive(false);
+    expect(entries.filter((n) => /word\/header\d*\.xml/.test(n))).toHaveLength(1);
+    expect(entries.filter((n) => /word\/footer\d*\.xml/.test(n))).toHaveLength(1);
+    // The digital (plain-paper) door keeps Word's own default top margin.
+    expect(topMarginTwips(xml)).toBeLessThan(convertMillimetersToTwip(42));
+  });
+
+  test("the Word door passes the pad layout unconditionally, not the Header switch", () => {
+    const src = readFileSync(
+      new URL("../hooks/radiology-workspace/useWorkspaceExportShare.ts", import.meta.url),
+      "utf8",
+    );
+    expect(src).toContain("physicalLetterpad: true,");
+    // The earlier behaviour wired Word to the same switch the PDF reads; that is
+    // what put the logo on top of the pad's logo.
+    expect(src).not.toContain("physicalLetterpad: !showLetterpadHeader");
+  });
+});
+
 describe("the owner's fixed closing statement reaches the .docx", () => {
   // A referrer is sent this file, so the Word copy must agree with the printed one:
   // the mandated sentence present, and present exactly once. This converter is
@@ -585,5 +988,134 @@ describe("the owner's fixed closing statement reaches the .docx", () => {
     );
     expect(html).not.toMatch(/class="[^"]*closing-statement/);
     expect(count(await wordXml(html))).toBe(0);
+  });
+});
+
+/**
+ * The impression's WEIGHT in the sheet, read out of the packed .docx.
+ *
+ * The owner's measurement was that the printed page bolded the impression and the
+ * Word copy did not, on the same report — so the contract is not "the converter has
+ * a bold branch" but "the run the referrer opens is bold". Two doors, because the
+ * workspace exports the SERVER print HTML (`useWorkspaceExportShare.ts`) while a
+ * preview export goes through `buildPreviewHtml`, and only the server's carries the
+ * shared section mark (`lib/report-quality/src/text/impressionEmphasis.ts`). The
+ * converter therefore decides from the heading TEXT, from that same vocabulary, and
+ * the cases below are what stops the two doors from disagreeing again.
+ */
+describe("the impression prints bold in the .docx, like the findings heading", () => {
+  const IMPRESSION = "L4-L5 disc bulge with left L5 radiculopathy.";
+
+  function serverPrintHtmlForBold(bodyHtml: string): string {
+    return renderReportDocument(
+      {
+        reportNumber: "RPT-20261122-BOLD-1",
+        studyTitle: "MRI LUMBOSACRAL SPINE (PLAIN)",
+        typeLabel: "RADIOLOGY",
+        statusLabel: "VERIFIED",
+        clinic: { name: "Care Diagnostics", tagline: "Precision Imaging", address: "Deoghar", phone: "06432-1234" },
+        patientRows: [{ label: "Patient", value: "Synthetic^Patient" }, { label: "Age / Sex", value: "51y / F" }],
+        bodyHtml,
+        stamp: { kind: "verified", label: "VERIFIED on 22/11/2026" },
+        signatures: [{ name: "Dr Asha Rao", qualification: "MD (Radiodiagnosis)", label: "Signed:", whenLabel: " 22/11/2026" }],
+        generatedAtLabel: "22/11/2026, 3:04 pm",
+      },
+      resolvePresentationTemplate("care-classic"),
+    );
+  }
+
+  async function runsFor(html: string): Promise<Array<{ text: string; bold: boolean }>> {
+    vi.mocked(saveAs).mockClear();
+    vi.stubGlobal("Image", class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload: (() => void) | null = null;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    await exportRadiologyReportToWord(html, "impression-bold-check", { physicalLetterpad: true, keyImages: [] });
+    expect(saveAs).toHaveBeenCalledTimes(1);
+    const [blob] = vi.mocked(saveAs).mock.calls[0];
+    const JSZip = createRequire(require.resolve("docx"))("jszip");
+    const archive = await JSZip.loadAsync(await (blob as Blob).arrayBuffer());
+    const xml = await archive.file("word/document.xml").async("string");
+    // One run, its own bold property — not a whole-paragraph guess, and not a
+    // flattened string that cannot tell `<w:b/>` from plain text.
+    return (xml.match(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g) ?? [])
+      .map((run) => {
+        const t = run.match(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/);
+        return {
+          text: t ? t[1] : "",
+          bold: /<w:b(?:\s[^>]*)?\/>/.test(run) || /<w:b\s[^>]*w:val="(true|1)"/.test(run),
+        };
+      })
+      .filter((r) => r.text.trim() !== "");
+  }
+
+  function boldOf(runs: Array<{ text: string; bold: boolean }>, needle: string): boolean[] {
+    return runs.filter((r) => r.text.includes(needle)).map((r) => r.bold);
+  }
+
+  test("server print HTML: the impression paragraph is bold and the findings one is not", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Disc desiccation at L4-L5.</p>'
+      + `<div class="section-heading">IMPRESSION</div><p>${IMPRESSION}</p>`
+      + '<div class="section-heading">RECOMMENDATION</div><p>Neurology follow-up.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(runs.length, "the archive produced runs at all").toBeGreaterThan(5);
+    expect(boldOf(runs, IMPRESSION), "the impression").toEqual([true]);
+    expect(boldOf(runs, "Disc desiccation at L4-L5."), "findings prose").toEqual([false]);
+    expect(boldOf(runs, "Neurology follow-up."), "advice prose").toEqual([false]);
+    // And it is still the same sentence, once — bolding is a run property, not a
+    // second copy of the section.
+    expect(runs.filter((r) => r.text.includes(IMPRESSION)).length).toBe(1);
+  });
+
+  test("client preview HTML: the same verdict, because it decides from the heading text", async () => {
+    const html = buildPreviewHtml({
+      ...BASE_OPTS,
+      technique: "MRI without contrast.",
+      rawFindings: "Ventricles and sulci are age appropriate.",
+      impression: [IMPRESSION],
+      recommendation: "Neurology follow-up.",
+    });
+    const runs = await runsFor(html);
+    expect(boldOf(runs, IMPRESSION), "the impression").toEqual([true]);
+    // A NORMAL findings sentence, deliberately: the preview also bolds lines that
+    // assert pathology (`renderFindingsDocumentHtml`'s `emphasizeAbnormal`, a
+    // separate standing rule), so an abnormal sentence here would say nothing about
+    // the impression. What this pins is that marking the impression does not sweep
+    // the section above it into bold too.
+    expect(boldOf(runs, "Ventricles and sulci are age appropriate.")).toEqual([false]);
+  });
+
+  test("an ordered impression list is bold too, including its numbers", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Normal study.</p>'
+      + '<div class="section-heading">IMPRESSION</div>'
+      + "<ol><li>No acute intracranial abnormality.</li><li>Mild involution.</li></ol>";
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "No acute intracranial abnormality.").every(Boolean), "item text").toBe(true);
+    expect(boldOf(runs, "Mild involution.").every(Boolean), "item text").toBe(true);
+    expect(boldOf(runs, "1. ").every(Boolean), "the list marker carries it as well").toBe(true);
+  });
+
+  test("a normal study with no impression section bolds nothing extra", async () => {
+    const runs = await runsFor(serverPrintHtmlForBold(
+      '<div class="section-heading">FINDINGS</div><p>No acute infarct. Ventricles and sulci are age appropriate.</p>',
+    ));
+    expect(boldOf(runs, "No acute infarct. Ventricles and sulci are age appropriate.")).toEqual([false]);
+  });
+
+  test("the conclusion synonym the signing door also files under impression is bolded", async () => {
+    const body = '<div class="section-heading">FINDINGS</div><p>Normal.</p>'
+      + '<div class="section-heading">CONCLUSION</div><p>Mild spondylosis.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "Mild spondylosis.")).toEqual([true]);
+  });
+
+  test("the section ends at the next heading, so later prose is not swept in", async () => {
+    const body = '<div class="section-heading">IMPRESSION</div><p>Mild spondylosis.</p>'
+      + '<div class="section-heading">RECOMMENDATION</div><p>Follow up in six weeks.</p>';
+    const runs = await runsFor(serverPrintHtmlForBold(body));
+    expect(boldOf(runs, "Mild spondylosis.")).toEqual([true]);
+    expect(boldOf(runs, "Follow up in six weeks.")).toEqual([false]);
   });
 });

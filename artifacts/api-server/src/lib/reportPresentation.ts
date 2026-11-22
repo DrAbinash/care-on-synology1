@@ -31,6 +31,8 @@ import { careLetterheadLogoDataUrl } from "./careLetterheadLogo";
 import {
   RADIOLOGY_CLOSING_STATEMENT_CLASS,
   radiologyClosingStatementHtmlIfAbsent,
+  IMPRESSION_SECTION_CSS,
+  markImpressionSectionHtml,
 } from "@workspace/report-quality";
 import {
   letterPadErpPdfLockCss,
@@ -69,6 +71,22 @@ export function inlineEmphasisHtml(escaped: string): string {
     (_whole, starRun: string | undefined, underscoreRun: string | undefined) =>
       `<strong>${starRun ?? underscoreRun}</strong>`,
   );
+}
+
+/** A print body is a run of block elements, and the producers that build it join
+ *  those blocks with a newline (`radiologyReportPrintLiveMerge.ts:195`). `.body`
+ *  is `white-space: pre-wrap` — which the plain-text body needs, because there a
+ *  newline IS a line of the report — so each structural newline printed as a full
+ *  empty line box: measured on the letter-pad at the clinic's own template, 12.17
+ *  mm above every section heading instead of 3.53 mm, 34.56 mm of blank paper in
+ *  a five-section MRI report and a short signed study pushed onto a second page.
+ *
+ *  Only whitespace that sits BETWEEN tags is removed. A newline inside a
+ *  paragraph is the radiologist's own line break and survives, and the plain-text
+ *  body never comes through here. No clinical word, no artifact and no content
+ *  hash changes: the words on the page are the words that were signed. */
+function withoutStructuralNewlines(html: string): string {
+  return html.replace(/>(?:[ \t]*\r?\n)+[ \t]*</g, "><");
 }
 
 // ── Document model (Phase 9 — slot-separated content) ───────────────────────
@@ -225,6 +243,51 @@ export interface ReportDocumentModel {
    *  watermark (previously it only moved a FE-side slider that nothing read). */
   draftWatermarkOpacity?: number;
   autoPrint?: boolean;
+}
+
+/**
+ * The authority a report's own record prints, in the three places a document
+ * says it: the status chip, the footer bar and the identity table's Status row.
+ *
+ * Owner ruling 2026-11-22, on a report he had signed that still printed
+ * "PRELIMINARY — pending verification": "make signing itself print as final."
+ * Signing is the act that authorizes a radiology report — verification is an
+ * internal audit step, and it still shows where it always showed (the worklist
+ * and the hub's own pending-verification badges). What must not happen is a
+ * signed patient document calling itself preliminary, because the referrer treats
+ * what he receives as the report, and a caveat that is not ours to hedge turns a
+ * finished opinion into a half one.
+ *
+ * All three lines come from one decision on purpose: the chip saying SIGNED
+ * beside a Status row saying PENDING VERIFICATION is the same defect wearing a
+ * different hat, and only one of the two was ever looked at.
+ *
+ * Lives here rather than at the call site because the rule has to be reachable
+ * without a database: it reads two timestamp columns and a status slug.
+ */
+export function reportAuthority(record: {
+  verifiedAt?: Date | string | null;
+  signedAt?: Date | string | null;
+  status?: string | null;
+}): { stamp: ReportDocumentModel["stamp"]; statusLabel: string } {
+  if (record.verifiedAt) {
+    return {
+      stamp: { kind: "verified", label: `VERIFIED on ${new Date(record.verifiedAt).toLocaleString("en-IN")}` },
+      statusLabel: "VERIFIED",
+    };
+  }
+  if (record.signedAt) {
+    return {
+      stamp: { kind: "verified", label: `SIGNED on ${new Date(record.signedAt).toLocaleString("en-IN")}` },
+      statusLabel: "SIGNED",
+    };
+  }
+  // Nothing has authorized this document, so it prints its own lifecycle status
+  // — which for a draft is DRAFT, and the chip says so in the same breath.
+  return {
+    stamp: { kind: "draft", label: "DRAFT (not signed)" },
+    statusLabel: (record.status ?? "draft").replace(/_/g, " ").toUpperCase(),
+  };
 }
 
 // ── Template model (Phase 8/9 — registry + typography slots) ────────────────
@@ -743,8 +806,22 @@ export function renderReportDocument(
       : `<div class="impression"><strong>Impression:</strong> ${inlineEmphasisHtml(escapeHtml(model.impression))}</div>`
     : "";
 
-  const bodyHtml = model.bodyHtml
-    ? `<div class="body">${model.bodyHtml}</div>`
+  /** A radiology impression is not the slot above — the column is nulled for
+   *  radiology precisely because the body carries the section — so its bold has
+   *  to be placed INSIDE the body markup. Presentation only: the clinical text
+   *  the radiologist signed, the artifact it is stored in and its content hash
+   *  keep every byte, and D6's stored-vs-rendered comparison has already run by
+   *  the time this is called.
+   *
+   *  Both body shapes are marked (see `impressionEmphasis.ts`): the stored HTML
+   *  a signed report carries today, and the plain-text D4 render that
+   *  `ff_radiology_structured_read` serves when it is switched on. */
+  const markedBodyHtml = model.typeLabel === "RADIOLOGY"
+    ? markImpressionSectionHtml(model.bodyHtml)
+    : model.bodyHtml;
+
+  const bodyHtml = markedBodyHtml
+    ? `<div class="body">${withoutStructuralNewlines(markedBodyHtml)}</div>`
     : model.bodyText
       ? `<div class="body">${inlineEmphasisHtml(escapeHtml(model.bodyText))}</div>`
       : "";
@@ -1047,6 +1124,12 @@ export function renderReportDocument(
       border-radius: 4px; padding: 8px 12px; margin: 0 0 12px;
       break-inside: avoid;
     }
+    /* The radiology impression section, bold exactly like the slot above, and
+       with no box: the section is inside the report body the radiologist signed,
+       and re-boxing his words would restyle the document he approved. The rule
+       ships with the mark that carries the class (lib/report-quality
+       src/text/impressionEmphasis.ts). */
+    ${IMPRESSION_SECTION_CSS}
 
     /* ── Parameters table ── */
     .params { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 11px; }
@@ -1150,13 +1233,16 @@ export function renderReportDocument(
     .image-cell:has(img[src]):not(:has(img[src=""])) .image-unreadable { display: none; }
     ${sidePanel ? `
     /* Square ports sized by count so 1–6 fit page 1 with the report body
-       (full rail-width 1:1 cells overflow A4 and orphan the signature). */
-    .image-panel-side[data-image-count="1"] { --ki-size: 48mm; }
-    .image-panel-side[data-image-count="2"] { --ki-size: 40mm; }
-    .image-panel-side[data-image-count="3"] { --ki-size: 32mm; }
-    .image-panel-side[data-image-count="4"] { --ki-size: 26mm; }
-    .image-panel-side[data-image-count="5"] { --ki-size: 22mm; }
-    .image-panel-side[data-image-count="6"] { --ki-size: 18mm; }
+       (full rail-width 1:1 cells overflow A4 and orphan the signature).
+       Enlarged once the plate stopped padding the images with the whole cell:
+       the pictures the owner could not read are what this rule trades against,
+       and the stack is still capped by count, not by the column. */
+    .image-panel-side[data-image-count="1"] { --ki-size: 50mm; }
+    .image-panel-side[data-image-count="2"] { --ki-size: 44mm; }
+    .image-panel-side[data-image-count="3"] { --ki-size: 38mm; }
+    .image-panel-side[data-image-count="4"] { --ki-size: 32mm; }
+    .image-panel-side[data-image-count="5"] { --ki-size: 27mm; }
+    .image-panel-side[data-image-count="6"] { --ki-size: 23mm; }
     .image-viewport {
       position: relative; width: 100%; flex: 0 0 auto;
       aspect-ratio: 1 / 1; height: auto; min-height: 0;
@@ -1209,31 +1295,52 @@ export function renderReportDocument(
     .hdr-rule { border-top: 0.35mm solid #141414; margin: 2mm 0 0; }
     .letterpad-addr { color: #111; font-size: 9.5px; text-align: center; padding: 2px 12px 0; }
     .letterpad-contact { color: #111; font-size: 9px; text-align: center; padding: 2px 12px 6px; }
+    /* The navy plate is painted on the two boxes the rail actually holds, NOT on
+       the rail itself. The rail is a table CELL: the content-area's side-column
+       rule out-ranks its "inline-flex" rule, and a cell's background always
+       fills its whole row and its whole 30% column — measured on the clinic's
+       care-classic template: 60.64 x 298.71 mm of navy around four 26 mm
+       pictures, i.e. 17.59 mm down each side and 43 mm under the last image,
+       exactly the "blue box pads the images too extra" that was reported.
+       Painting the heading and the picture stack instead makes the plate the
+       picture width plus an even frame. */
     .image-panel-keyrail {
+      background: transparent;
+      color: #fff;
+      padding: 0;
+      border: none;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .image-panel-keyrail .image-panel-heading,
+    .image-panel-keyrail .image-grid {
+      /* content-box keeps --ki-size the width of the PICTURE, so the frame is
+         added outside it and a plate can never shrink the image it pads. */
+      box-sizing: content-box;
+      width: var(--ki-size, 48mm);
+      max-width: 100%;
+      /* Extreme right within the side column (level with the DATE edge). */
+      margin: 0 0 0 auto;
       background: #0f172a;
       color: #fff;
-      /* Equal 2.5mm frame on all sides — images centered in the navy rail */
-      padding: 2.5mm;
       border: 0.35mm solid #3b82f6;
-      border-radius: 3px;
       -webkit-print-color-adjust: exact;
       print-color-adjust: exact;
     }
     .image-panel-keyrail .image-panel-heading {
-      color: #fff;
-      border-bottom-color: #3b82f6;
+      padding: 2.5mm 2.5mm 1.5mm;
+      border-bottom: none;
+      border-radius: 3px 3px 0 0;
       letter-spacing: 0;
-      margin-bottom: 4px;
-      width: 100%;
       text-align: center;
     }
     .image-panel-keyrail .image-caption { background: #1e3a8a; }
     .image-panel-keyrail .image-grid {
       gap: 3px;
-      width: var(--ki-size, 48mm);
-      max-width: 100%;
       align-items: center;
-      margin: 0 auto;
+      padding: 0 2.5mm 2.5mm;
+      border-top: none;
+      border-radius: 0 0 3px 3px;
     }
     .letterpad .signame { color: #b91c1c; font-size: 11pt; }
     .letterpad .reportno { display: none; }
