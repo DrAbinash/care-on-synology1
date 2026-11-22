@@ -461,12 +461,22 @@ export type WordLetterheadOpts = {
   dateOfBirth?: string;
   chrome?: import("./careLetterpadChrome").CareLetterpadChrome;
   /**
-   * When true: omit the embedded CARE letterhead and leave the ~42 mm top margin so
-   * the radiologist can print on the pre-printed physical letter-pad. Demography
-   * still appears, in the body instead of the page header. The workspace now passes
-   * `!showLetterpadHeader` — the same switch the PDF door reads — rather than
-   * hard-coding it, so a Word copy carries the hospital letterhead whenever the
-   * clinic's own Header setting is on.
+   * Which sheet this .docx is printed on.
+   *
+   * True (the clinic's default): omit the embedded CARE letterhead and leave the
+   * ~42 mm under the top margin EMPTY, because the pre-printed physical letter-pad
+   * carries the logo and centre name there already. Demography still appears, in
+   * the body rather than in a page header.
+   *
+   * False: plain blank paper, so the .docx prints the letterhead itself — logo,
+   * centre name, address, phone, e-mail and the services footer — the way the PDF
+   * door draws it.
+   *
+   * The workspace passes the per-browser paper switch
+   * (`readWordPaper() === "pad"`), NOT the clinic's Header ON/OFF switch: that
+   * switch drives the PDF and screen doors, which are printed on plain paper, and
+   * tying Word to it is what once landed a second CARE logo half an inch below the
+   * pad's own. Owner ruling 2026-11-22.
    */
   physicalLetterpad?: boolean;
   /**
@@ -570,8 +580,23 @@ export function safeFileNamePart(raw: string): string {
 }
 
 /**
- * Builds a downloadable .docx from preview/print HTML, with the CARE letter-pad
- * header and NAME/AGE/SEX demography (same chrome as the PDF).
+ * The downloaded file's name, carrying which sheet it is for.
+ *
+ * The pad copy — the daily case — keeps the plain name. The blank-paper copy is
+ * marked, because both variants of one study can sit in the same Downloads
+ * folder minutes apart, and a file that cannot be told from its twin gets
+ * printed on the wrong sheet: the pad's own letterhead with a second CARE logo
+ * under it, or a plain sheet with nothing at the top at all.
+ */
+export function wordFileBaseName(baseName: string, physicalLetterpad: boolean): string {
+  return physicalLetterpad ? baseName : `${baseName}_blank-paper`;
+}
+
+/**
+ * Builds a downloadable .docx from preview/print HTML. The CARE letterhead and
+ * the NAME/AGE/SEX demography are drawn either into the page header (plain
+ * paper, the same chrome as the PDF) or left out of the header and put in the
+ * body, which is what the pre-printed pad needs — see `physicalLetterpad`.
  */
 export async function exportRadiologyReportToWord(
   html: string,
@@ -1064,5 +1089,5 @@ export async function exportRadiologyReportToWord(
     }],
   });
   const blob = await Packer.toBlob(doc);
-  saveAs(blob, `${fileBaseName}.docx`);
+  saveAs(blob, `${wordFileBaseName(fileBaseName, physicalLetterpad)}.docx`);
 }

@@ -10,6 +10,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/fetchApi";
 import { demographyFromPrintHtml, exportRadiologyReportToWord, safeFileNamePart } from "@/lib/radiologyReportWordExport";
+import { readWordPaper } from "@/lib/wordPaperPreference";
 import { exportRadiologyReportToPdf, keyImagesForExport } from "@/lib/radiologyReportPdfExport";
 import type { ReportKeyImage, PrintSettings } from "@/lib/reportPdfGenerator";
 import {
@@ -551,17 +552,21 @@ const handleExportWord = useCallback(async () => {
       studyDescription: headerValue(recordIdentity.studyDescription, canonicalDemography.studyDescription),
       dateOfBirth: headerValue(recordIdentity.dateOfBirth, canonicalDemography.dateOfBirth),
       chrome: activeStandardLetterhead(presentationTemplates),
-      // Word is always the pre-printed pad's copy: the ~42 mm under the top
-      // margin stays EMPTY, because the clinic's letter-pad already carries the
-      // CARE logo and centre name there — printing them again lands them half an
-      // inch below the pad's own and reads as a misprint.
+      // Which sheet the .docx goes on is read at the click, from this browser's
+      // paper switch — so what prints matches the switch as he left it, even if
+      // the panel that drew it unmounted since.
       //
-      // The Header ON/OFF switch still drives the PDF and screen doors, which
-      // print on plain paper and must carry the letterhead themselves. Owner
-      // ruling 2026-11-22, reversing the earlier "Word follows the switch"
-      // behaviour: his exported .docx measured a 1 in top margin plus an
-      // embedded header1.xml carrying the logo, over a pad that has it printed.
-      physicalLetterpad: true,
+      // Default is the pre-printed pad: the ~42 mm under the top margin stays
+      // EMPTY, because the clinic's letter-pad already carries the CARE logo and
+      // centre name there — printing them again lands them half an inch below the
+      // pad's own and reads as a misprint (owner ruling 2026-11-22). Choosing
+      // blank paper makes Word print the letterhead itself, the way the PDF does,
+      // so the same report can go out on either stock.
+      //
+      // This is NOT the Header ON/OFF switch: that one drives the PDF and screen
+      // doors, which are printed on plain paper and must carry the letterhead
+      // themselves. Tying Word to it is what produced the doubled logo.
+      physicalLetterpad: readWordPaper() === "pad",
       keyImages,
     });
   } catch (err) {
