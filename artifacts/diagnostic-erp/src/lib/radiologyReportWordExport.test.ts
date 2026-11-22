@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { deflateSync } from "node:zlib";
 import { chromium } from "playwright";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import {
@@ -37,6 +38,47 @@ const BASE_OPTS: BuildPreviewHtmlOpts = {
   recommendation: "",
   imageRefs: [],
 };
+
+/**
+ * A real PNG of exactly the pixel size asked for, assembled from raw scanlines
+ * the way `reportPdfGenerator.allKeyImages.test.ts` in this package already does.
+ * Not sharp: sharp is a dependency of `api-server` alone, so `import("sharp")`
+ * resolves on a developer machine that walks the hoisted tree but fails CI,
+ * where each package sees only what it declares. The fixtures below are read for
+ * their IHDR dimensions only, so the pixel content is deliberately uniform.
+ */
+function solidPng(width: number, height: number): string {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y++) raw[y * (width * 3 + 1)] = 0; // filter byte
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // truecolour
+  const crc = (b: Buffer) => {
+    let c = ~0;
+    for (const byte of b) {
+      c ^= byte;
+      for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+    return ~c >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const c = Buffer.alloc(4);
+    c.writeUInt32BE(crc(body), 0);
+    return Buffer.concat([len, body, c]);
+  };
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", deflateSync(raw, { level: 9 })),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+  return `data:image/png;base64,${png.toString("base64")}`;
+}
 
 describe("parseInlineHtml — real segments from real escHtml() output", () => {
   test("plain text with no markup", () => {
@@ -497,14 +539,10 @@ describe("the signature is the print page's size, in the print page's column", (
 
   let signaturePng = "";
 
-  beforeAll(async () => {
+  beforeAll(() => {
     // Real PNG bytes at that size, so the image probe answers from the pixels
     // the archive embeds rather than from a constant asserted here.
-    const { default: sharp } = await import("sharp");
-    const buf = await sharp({
-      create: { width: SIGN_W, height: SIGN_H, channels: 3, background: { r: 200, g: 200, b: 200 } },
-    }).png().toBuffer();
-    signaturePng = `data:image/png;base64,${buf.toString("base64")}`;
+    signaturePng = solidPng(SIGN_W, SIGN_H);
   });
 
   afterEach(() => {
@@ -656,10 +694,9 @@ describe("the selected images fit one Word page, sized by count", () => {
   let png512 = "";
   let png1024x768 = "";
 
-  beforeAll(async () => {
-    const { default: sharp } = await import("sharp");
-    png512 = `data:image/png;base64,${(await sharp({ create: { width: 512, height: 512, channels: 3, background: { r: 10, g: 20, b: 30 } } }).png().toBuffer()).toString("base64")}`;
-    png1024x768 = `data:image/png;base64,${(await sharp({ create: { width: 1024, height: 768, channels: 3, background: { r: 40, g: 50, b: 60 } } }).png().toBuffer()).toString("base64")}`;
+  beforeAll(() => {
+    png512 = solidPng(512, 512);
+    png1024x768 = solidPng(1024, 768);
   });
 
   afterEach(() => {
