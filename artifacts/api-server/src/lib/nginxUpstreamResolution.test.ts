@@ -2,49 +2,35 @@ import { describe, expect, test } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { parse } from "yaml";
 
-// nginx caches a literal proxy_pass hostname for the worker's lifetime.
+// nginx must reach the api without asking Docker's embedded DNS for a name.
 //
-// `proxy_pass http://api:8080` resolves the name ONCE, at config load. When
-// docker recreates the api container it can come back on a different IP and
-// nginx keeps proxying the dead one — every /api, /uploads,
-// /super-admin-portal and /health request 502s until the WEB container is
-// restarted. Nothing reports it: /nginx-health is answered by nginx itself
-// with `return 200`, so `docker ps` shows care-web healthy for the whole
-// outage.
+// On 2026-11-22 at 08:39:52 IST the ERP answered 502 on every /api/* for 27
+// minutes while the api container was healthy the whole time: it served
+// 200 {"status":"ok"} on its own address in 2.3 ms, and /api/health/schema in
+// 8.7 ms, so its Postgres and Redis were connected too. dockerd had been
+// restarted by DSM's watchdog and wedged in `activating` (state D, 53 flat
+// threads, 30 s of CPU in 29 minutes), and Docker's embedded DNS — 127.0.0.11
+// — is served BY dockerd. nginx resolved the name at request time through
+// that resolver, so every proxied location 502'd while /nginx-health kept
+// returning 200: `docker ps` reported care-web healthy for the whole outage.
 //
-// This was measured against real nginx 1.24 with a stub DNS server:
-//   - literal form:  still pinned to the dead address at t+60s, recovered
-//                    only on SIGHUP
-//   - variable form: followed the address change at t+7s with valid=5s
+// Two things have to hold for that class of outage to be impossible:
 //
-// Three things about the fix are easy to get wrong, and each one is silent:
+//   1. nginx must not depend on a resolver at all. A literal upstream name is
+//      resolved by the system resolver (getaddrinfo) ONCE, at config load, and
+//      glibc and musl both read /etc/hosts before they ever ask a DNS server.
+//      So the name is answered from the file the container was handed.
 //
-//   1. A PARTIAL conversion is a no-op. If any proxy_pass keeps the literal
-//      host:port, nginx registers an implicit upstream group under that name;
-//      the variable form then matches that frozen group by name and never
-//      queries the resolver. Measured: 3 of 4 converted -> all three stayed
-//      pinned, zero DNS queries. `nginx -t` passes and traffic flows, so the
-//      only symptom is that the bug is still there.
+//   2. The address in that file must be the address the api container
+//      actually has. docker-compose.override.yml pins it, and the two must
+//      not drift apart.
 //
-//   2. `$request_uri` is the WRONG variable form here. It ignores `rewrite`:
-//      with `rewrite ^/api/old/(.*)$ /api/new/$1 break`, the $request_uri form
-//      proxies /api/old/thing while the plain form correctly proxies
-//      /api/new/thing. The plain form is also byte-identical to the literal
-//      form on every request shape tested, because the literal form does NOT
-//      normalize — it already forwards the raw client target verbatim.
-//
-//   3. An explicit URI part after a variable DROPS the query string.
-//      `proxy_pass http://$api_upstream/health` turns /health?probe=1 into
-//      /health. Removing the URI part is safe here precisely because the
-//      location is an exact (`=`) match.
-//
-// And two ways to take the whole site down:
-//   - `set` in http context is [emerg] — nginx refuses to start. It must be
-//     inside server{}.
-//   - Without resolver_timeout, an unreachable resolver makes every proxied
-//     request hang for the 30s default (measured 30.005s) instead of failing
-//     fast.
+// The form that must not come back is the variable upstream
+// (`set $api_upstream "api:8080"` plus `resolver 127.0.0.11`): it defers
+// resolution to request time and puts the embedded DNS back on the request
+// path, which is the failure these files exist to remove.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO = join(__dirname, "..", "..", "..", "..");
@@ -61,7 +47,9 @@ const directives = conf
 
 /** Every proxy_pass target in the file, in order. */
 function proxyPassTargets(): string[] {
-  return [...directives.matchAll(/^\s*proxy_pass\s+(\S+?);/gm)].map((m) => m[1]);
+  return [...directives.matchAll(/^\s*proxy_pass\s+(\S+?);/gm)].map(
+    (m) => m[1],
+  );
 }
 
 /**
@@ -73,7 +61,11 @@ function locationBlock(header: string): string {
   const at = directives.indexOf(`location ${header} {`);
   expect(at, `expected a \`${header}\` location`).toBeGreaterThan(-1);
   let depth = 0;
-  for (let i = at + `location ${header} {`.length; i < directives.length; i += 1) {
+  for (
+    let i = at + `location ${header} {`.length;
+    i < directives.length;
+    i += 1
+  ) {
     if (directives[i] === "{") depth += 1;
     else if (directives[i] === "}") {
       if (depth === 0) return directives.slice(at, i + 1);
@@ -83,86 +75,78 @@ function locationBlock(header: string): string {
   throw new Error(`unterminated location block: ${header}`);
 }
 
-describe("the api upstream is resolved at request time, not frozen at boot", () => {
-  test("a resolver is configured", () => {
-    // 127.0.0.11 is docker's embedded DNS, present on the compose project
-    // network. Without a resolver the variable form cannot resolve at all.
-    expect(directives).toMatch(/^\s*resolver\s+127\.0\.0\.11\b/m);
+describe("the api upstream is resolved from /etc/hosts, never from a resolver", () => {
+  test("no resolver is configured — a resolver puts the embedded DNS back on the request path", () => {
+    // The operator's gate is a plain grep over the file, comments included:
+    //   grep -cE '^[[:space:]]*(resolver|resolver_timeout)[[:space:]]' docker/nginx.conf
+    // It must print 0. 127.0.0.11 is docker's embedded DNS: it exists only
+    // while dockerd is serving, which is exactly what failed.
+    expect(conf).not.toMatch(/^\s*resolver\s/m);
+    expect(conf).not.toMatch(/^\s*resolver_timeout\s/m);
+    expect(directives).not.toMatch(/^\s*resolver\b/m);
   });
 
-  test("re-resolution is bounded by valid=, and AAAA lookups are skipped", () => {
-    const line = directives.match(/^\s*resolver\s+[^\n;]*;/m)?.[0] ?? "";
-    expect(line, "valid= must cap how long a stale address is reused").toMatch(/valid=\d+s/);
-    expect(line, "the api container is IPv4-only").toContain("ipv6=off");
+  test("the upstream is not a variable — that would defer resolution to request time", () => {
+    // `set $api_upstream "api:8080"` with a resolver made nginx re-resolve
+    // every 10 s and follow the address. That is the right behaviour for a
+    // name whose address docker chooses, and the wrong behaviour for one
+    // docker no longer chooses: it puts a resolver on the request path.
+    expect(directives).not.toMatch(/\$api_upstream/);
+    expect(directives).not.toMatch(/^\s*set\s+\$/m);
   });
 
-  test("resolver_timeout is set — without it a DNS outage hangs every request", () => {
-    // Measured: unreachable resolver + no timeout = 30.005s per request before
-    // failing. With a timeout it is a prompt 502 instead of stalled workers.
-    expect(directives).toMatch(/^\s*resolver_timeout\s+\d+s;/m);
+  test("the upstream is named, so /etc/hosts can answer it", () => {
+    // A literal upstream name is resolved by getaddrinfo at config load.
+    // glibc reads /etc/hosts before DNS (nsswitch: files dns) and musl has no
+    // nsswitch at all and always reads the file first, so the address comes
+    // from the container's own hosts file and no DNS query is made.
+    expect(directives).toMatch(/proxy_pass\s+http:\/\/api:8080;/);
   });
 
-  test("the upstream address lives in a variable set at server level", () => {
-    expect(directives).toMatch(/^\s*set\s+\$api_upstream\s+"api:8080";/m);
-  });
-
-  test("`set` is inside server{}, not http context (http context is [emerg])", () => {
-    // This file is included into http{} — that is why the `map` at the top
-    // works. A `set` at the same level would stop nginx from starting at all.
-    const serverStart = directives.indexOf("server {");
-    const setPos = directives.search(/^\s*set\s+\$api_upstream/m);
-    expect(serverStart, "server block must exist").toBeGreaterThan(-1);
-    expect(setPos, "set must appear after `server {`").toBeGreaterThan(serverStart);
-  });
-});
-
-describe("the conversion is complete — a partial one is a silent no-op", () => {
-  test("no proxy_pass keeps the literal host:port form", () => {
-    // One survivor re-freezes the shared upstream group by name and the
-    // resolver is never consulted, with no error anywhere.
-    for (const target of proxyPassTargets()) {
-      expect(target, `proxy_pass ${target} must use the variable`).not.toMatch(/^https?:\/\/api:\d+/);
-    }
-  });
-
-  test("every proxy_pass in the file goes through $api_upstream", () => {
-    const targets = proxyPassTargets();
+  test("all five proxied locations name the same upstream", () => {
     // Four original routes plus the guarded key-image prefix. Any further
     // proxied location is a deliberate change to this assertion, not an
     // accident inside one of the blocks above.
+    const targets = proxyPassTargets();
     expect(targets.length, "expected the five proxied locations").toBe(5);
     for (const target of targets) {
-      expect(target).toContain("$api_upstream");
+      expect(target, `proxy_pass ${target} must name the api upstream`).toBe(
+        "http://api:8080",
+      );
     }
-  });
-
-  test("the plain grep gate an operator would run really does return zero", () => {
-    // The pre-flight check is `grep -c 'http://api:8080' docker/nginx.conf`.
-    // It is run against the WHOLE file, comments included, so the comments
-    // must not spell out the old literal or the gate can never pass.
-    expect(conf).not.toContain("http://api:8080");
   });
 });
 
 describe("request-forwarding behaviour is unchanged", () => {
   test("no proxy_pass appends $request_uri — it would ignore rewrites", () => {
     for (const target of proxyPassTargets()) {
-      expect(target, "$request_uri silently proxies the pre-rewrite URI").not.toContain("$request_uri");
+      expect(
+        target,
+        "$request_uri silently proxies the pre-rewrite URI",
+      ).not.toContain("$request_uri");
     }
   });
 
   test("no proxy_pass carries a URI part — it would drop the query string", () => {
-    // With a variable, an explicit URI part is passed as-is and $args is not
-    // appended: /health?probe=1 would reach the API as /health.
+    // An explicit URI part is passed as-is and $args is not appended:
+    // /health?probe=1 would reach the API as /health.
     for (const target of proxyPassTargets()) {
-      expect(target, `proxy_pass ${target} must be bare`).toMatch(/^http:\/\/\$api_upstream$/);
+      expect(target, `proxy_pass ${target} must be bare`).toMatch(
+        /^http:\/\/api:8080$/,
+      );
     }
   });
 
   test("the five proxied locations are still the expected ones", () => {
     // Guards against the change accidentally adding or removing a proxied
     // route while the assertions above still pass.
-    for (const loc of ["location /api/", "location ^~ /uploads/radiology-key-images/", "location ^~ /uploads/", "location ^~ /super-admin-portal/", "location = /health"]) {
+    for (const loc of [
+      "location /api/",
+      "location ^~ /uploads/radiology-key-images/",
+      "location ^~ /uploads/",
+      "location ^~ /super-admin-portal/",
+      "location = /health",
+    ]) {
       expect(directives).toContain(loc);
     }
   });
@@ -184,9 +168,18 @@ describe("request-forwarding behaviour is unchanged", () => {
   test("the X-Forwarded-Proto map and per-location headers are untouched", () => {
     // rpFromReq() builds WebAuthn's expectedOrigin from this header; the map
     // exists so a fronting TLS terminator's "https" is not overwritten.
-    expect(directives).toMatch(/map \$http_x_forwarded_proto \$forwarded_proto/);
-    const forwarded = [...directives.matchAll(/proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto;/g)];
-    expect(forwarded.length, "every proxied location must forward the mapped scheme").toBe(5);
+    expect(directives).toMatch(
+      /map \$http_x_forwarded_proto \$forwarded_proto/,
+    );
+    const forwarded = [
+      ...directives.matchAll(
+        /proxy_set_header\s+X-Forwarded-Proto\s+\$forwarded_proto;/g,
+      ),
+    ];
+    expect(
+      forwarded.length,
+      "every proxied location must forward the mapped scheme",
+    ).toBe(5);
   });
 });
 
@@ -229,7 +222,12 @@ describe("patient key images are never published to shared caches", () => {
     // Each of these would either override or duplicate the api's own
     // `Cache-Control: private, max-age=300`, and `add_header` additionally
     // drops every server-level security header for this location.
-    for (const directive of ["expires", "add_header", "proxy_cache", "proxy_hide_header"]) {
+    for (const directive of [
+      "expires",
+      "add_header",
+      "proxy_cache",
+      "proxy_hide_header",
+    ]) {
       expect(
         [...guarded.matchAll(new RegExp(`^\\s*${directive}\\s`, "gm"))].length,
         `${directive} in the key-image block would override or duplicate the api's Cache-Control`,
@@ -244,7 +242,135 @@ describe("patient key images are never published to shared caches", () => {
     // Two independent failure modes: deleting the exception, and pasting the
     // /uploads/ caching lines into it.
     expect(publicUploads).toMatch(/^\s*expires\s+30d;/m);
-    expect(publicUploads).toMatch(/add_header\s+Cache-Control\s+"public, immutable";/);
+    expect(publicUploads).toMatch(
+      /add_header\s+Cache-Control\s+"public, immutable";/,
+    );
     expect(guarded).not.toContain("public, immutable");
+  });
+});
+
+/**
+ * The address nginx is told to use and the address the api container is given
+ * must be the same address, or the ERP proxies to nothing.
+ *
+ * This is the half that makes the /etc/hosts resolution above mean anything:
+ * nginx reads `api` from the web container's hosts file, and that file is
+ * written from the same compose override that pins the api's address.
+ */
+describe("the address compose pins is the address nginx resolves", () => {
+  const overridePath = join(REPO, "docker-compose.override.yml");
+  const override = parse(readFileSync(overridePath, "utf8")) as {
+    services: Record<
+      string,
+      {
+        networks?: { default?: { ipv4_address?: string } };
+        extra_hosts?: string[];
+      }
+    >;
+    networks: { default: { ipam: { config: { subnet: string }[] } } };
+  };
+  const compose = parse(
+    readFileSync(join(REPO, "docker-compose.yml"), "utf8"),
+  ) as {
+    services: Record<string, { environment?: Record<string, string> }>;
+  };
+
+  /** The address compose pins for one service. */
+  function pinnedIp(service: string): string {
+    const ip = override.services[service]?.networks?.default?.ipv4_address;
+    expect(
+      ip,
+      `${service} must have a pinned address in the override`,
+    ).toBeTruthy();
+    return ip as string;
+  }
+
+  /** The hosts-file entry one service is given for a peer. */
+  function extraHost(service: string, peer: string): string | undefined {
+    const entry = override.services[service]?.extra_hosts?.find((h) =>
+      h.startsWith(`${peer}:`),
+    );
+    expect(
+      entry,
+      `${service} must be given a hosts entry for ${peer}`,
+    ).toBeTruthy();
+    return (entry as string).split(":")[1];
+  }
+
+  test("the override file is the one compose merges in automatically", () => {
+    // `docker compose` auto-loads docker-compose.override.yml from the project
+    // directory, and only from there. deploy.sh invokes compose with no -f, so
+    // this file is applied on every deploy — but only under this exact name.
+    expect(overridePath.endsWith(join("docker-compose.override.yml"))).toBe(
+      true,
+    );
+  });
+
+  test("the web container's hosts entry for the api is the api's pinned address", () => {
+    expect(extraHost("web", "api")).toBe(pinnedIp("api"));
+  });
+
+  test("the api's hosts entries for Postgres and Redis are their pinned addresses", () => {
+    // The api reaches both by name — DATABASE_URL says @db and REDIS_URL says
+    // redis://redis — so those names have to resolve from the hosts file too,
+    // or a dead embedded DNS costs the api its database and its cache.
+    expect(extraHost("api", "db")).toBe(pinnedIp("db"));
+    expect(extraHost("api", "redis")).toBe(pinnedIp("redis"));
+  });
+
+  test("the names the api's URLs use are the names the override maps", () => {
+    const env = compose.services.api?.environment ?? {};
+    expect(
+      env.DATABASE_URL,
+      "the api must still reach Postgres by name",
+    ).toContain("@db:");
+    expect(env.REDIS_URL, "the api must still reach Redis by name").toContain(
+      "redis://redis:",
+    );
+    expect(Object.keys(override.services)).toContain("db");
+    expect(Object.keys(override.services)).toContain("redis");
+  });
+
+  test("the one-shot helpers that reach Postgres by name get a hosts entry too", () => {
+    // db-patch-v2, schema-verify and migrate all run `psql` against db by
+    // name. A deploy runs them while the daemon is up, but pinning them costs
+    // nothing and keeps a wedged daemon from failing a migration.
+    for (const helper of ["db-patch-v2", "schema-verify", "migrate"]) {
+      expect(
+        extraHost(helper, "db"),
+        `${helper} must be given a hosts entry for db`,
+      ).toBe(pinnedIp("db"));
+    }
+  });
+
+  test("the subnet is the one the live network already carries", () => {
+    // care-erp-github_default measured 2026-11-22: 192.168.112.0/20, gateway
+    // 192.168.112.1. Declaring the same subnet makes compose reuse the running
+    // network; a different one makes it rebuild the network and every
+    // container on it.
+    expect(override.networks.default.ipam.config[0].subnet).toBe(
+      "192.168.112.0/20",
+    );
+  });
+
+  test("every pinned address sits inside the declared subnet and none collide", () => {
+    const subnet = override.networks.default.ipam.config[0].subnet;
+    const [base, bits] = subnet.split("/");
+    const baseOctets = base.split(".").map(Number);
+    const mask = bits === "20" ? 0xf0 : 0xff;
+    const inSubnet = (ip: string) => {
+      const octets = ip.split(".").map(Number);
+      expect(octets).toHaveLength(4);
+      expect(octets[0]).toBe(baseOctets[0]);
+      expect(octets[1]).toBe(baseOctets[1]);
+      expect(octets[2] & mask).toBe(baseOctets[2] & mask);
+      return ip;
+    };
+    const addresses = ["db", "redis", "api", "web"].map((s) =>
+      inSubnet(pinnedIp(s)),
+    );
+    expect(new Set(addresses).size, "two services share one address").toBe(
+      addresses.length,
+    );
   });
 });

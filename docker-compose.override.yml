@@ -1,0 +1,97 @@
+# Static service addressing for the CARE ERP project, so that no request the
+# ERP makes has to go through Docker's embedded DNS.
+#
+# WHY THIS FILE EXISTS. On 2026-11-22 at 08:39:52 IST the ERP began returning
+# 502 on every /api/* request and stayed that way for 27 minutes while the api
+# container itself was healthy the whole time. Measured on the box:
+#
+#   - dockerd had been restarted by DSM's watchdog and wedged in `activating`
+#     (state D, 53 flat threads, 30 s of CPU in 29 minutes);
+#   - the api container answered on its own address the entire time:
+#     192.168.112.5:8080/api/healthz -> 200 {"status":"ok"} in 2.3 ms, and
+#     /api/health/schema -> 200 in 8.7 ms, so its Postgres and Redis were
+#     connected too;
+#   - the ERP's nginx could not resolve the NAME "api", because Docker's
+#     embedded DNS (127.0.0.11) is served BY dockerd. Every proxied location
+#     answered 502 while /nginx-health kept returning 200, so the outage was
+#     invisible to `docker ps`.
+#
+# The fix is to take the name out of the request path: pin each service's
+# address, hand the containers a /etc/hosts entry for their peers, and let the
+# resolver read that file instead of asking dockerd. The api then reaches
+# Postgres and Redis without DNS, and nginx reaches the api without DNS, so a
+# wedged or restarted daemon no longer takes the clinic's ERP offline.
+#
+# WHY IT IS A SEPARATE FILE. docs/CARE_HOPE_CREDENTIAL_ROTATION_RUNBOOK.md cites
+# docker-compose.yml BY LINE (:340-:343, the two partner secrets the api needs),
+# and scripts/credentialRotationReadiness.test.mjs asserts that the named
+# variable still appears within +/-5 lines of each citation. Inserting lines into
+# that file near the api's environment block would silently move those citations
+# and break a test an operator relies on mid-incident. `docker compose` merges
+# this file in automatically (deploy.sh invokes it with no -f), so the base file
+# stays byte-identical while the running stack gets the static addresses.
+#
+# The subnet below is the one the live network already carries: the bridge
+# docker-cba4cc54 on the NAS is 192.168.112.1/20, so the network is
+# 192.168.112.0/20 and its name is care-erp-github_default (both measured
+# 2026-11-22). Declaring the SAME subnet and name makes compose reuse the
+# running network instead of rebuilding it; a different subnet would make
+# compose either fail or recreate the network and every container on it.
+#
+# The addresses are the live ones, measured on the NAS 2026-11-22 by port:
+# .2 answers PING with +PONG (redis), .3 has 5432 open (postgres), .4 serves
+# /erp/ with 200 (nginx), .5 serves /api/healthz with {"status":"ok"} (api),
+# and .6 answers nothing. Pinning them in step with the live ones means the
+# first deploy of this file does not move a container that is already running.
+services:
+  db:
+    networks:
+      default:
+        ipv4_address: 192.168.112.3
+
+  redis:
+    networks:
+      default:
+        ipv4_address: 192.168.112.2
+
+  api:
+    networks:
+      default:
+        ipv4_address: 192.168.112.5
+    # The api reaches Postgres and Redis by name. With these entries in
+    # /etc/hosts, glibc and musl resolve both names from the file and never
+    # ask the embedded DNS, so a dead dockerd cannot take the database and
+    # cache away from a running api.
+    extra_hosts:
+      - "db:192.168.112.3"
+      - "redis:192.168.112.2"
+
+  web:
+    networks:
+      default:
+        ipv4_address: 192.168.112.4
+    # nginx resolves the literal upstream name "api" from /etc/hosts at config
+    # load. That makes the upstream immune to a dead embedded DNS, and the
+    # address can only change if this file changes with it — which
+    # artifacts/api-server/src/lib/nginxUpstreamResolution.test.ts enforces.
+    extra_hosts:
+      - "api:192.168.112.5"
+
+  # The one-shot helpers that talk to Postgres by name.
+  db-patch-v2:
+    extra_hosts:
+      - "db:192.168.112.3"
+
+  schema-verify:
+    extra_hosts:
+      - "db:192.168.112.3"
+
+  migrate:
+    extra_hosts:
+      - "db:192.168.112.3"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 192.168.112.0/20
