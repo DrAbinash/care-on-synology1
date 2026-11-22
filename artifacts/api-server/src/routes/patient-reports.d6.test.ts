@@ -181,6 +181,24 @@ async function renderHtml() {
   return buildReportHtml(77, false);
 }
 
+/**
+ * The delivered document must carry the body it was signed on. Byte containment
+ * stopped being the right test when the impression began to be bolded: the
+ * renderer inserts ONE span pair inside the body to do it
+ * (`reportPresentation.impressionBold.test.ts`), so a body that came back
+ * byte-identical would be a body printed unbold.
+ *
+ * Removing exactly those spans and comparing every remaining byte is the stronger
+ * form, not the weaker one: it still fails if the presentation layer rewords a
+ * sentence, reorders a section, or — the case item 9 had to be proven against —
+ * swallows a line break that belongs to the signed text.
+ */
+function deliveredBodyCarries(html: string, body: string): void {
+  const m = /<div class="body">([\s\S]*?)<\/div>\s*(?:<div class="closing-statement">|<div class="sigs)/.exec(html);
+  expect(m, "the delivered document carries a .body block").not.toBeNull();
+  expect(m![1].replace(/<\/?strong(?:[^>]*)>/g, "")).toBe(body);
+}
+
 beforeEach(() => {
   flags = { ff_radiology_structured_read: true };
   readCalls = [];
@@ -313,7 +331,7 @@ describe("D6 — buildReportHtml (print / PDF / public+WhatsApp PDF / share / PA
 
   test("flag ON + usable render → HTML embeds the D4 render (display-only surface, no round-trip risk)", async () => {
     const html = await renderHtml();
-    expect(html).toContain(RENDERED_BODY);
+    deliveredBodyCarries(html, RENDERED_BODY);
     expect(readCalls).toHaveLength(1);
     expect(writeCalls).toHaveLength(0); // rendering a PDF never writes
   });
@@ -358,9 +376,10 @@ describe("owner's fixed closing statement — the frozen artifact on every surfa
     };
     const html = (await renderHtml())!;
     expect((html.match(SENTENCE) ?? []).length).toBe(1);
-    // The stored signed bytes are still embedded verbatim — the statement is added by
-    // presentation, so what was hashed and signed stays what the radiologist approved.
-    expect(html).toContain(RENDERED_BODY);
+    // The stored signed bytes are still embedded — the statement is added by
+    // presentation, so what was hashed and signed stays what the radiologist
+    // approved, span for span and line break for line break.
+    deliveredBodyCarries(html, RENDERED_BODY);
   });
 
   test("a radiologist who already wrote the sentence is not answered twice", async () => {
