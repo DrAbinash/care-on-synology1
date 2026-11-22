@@ -61,9 +61,13 @@
 #   directories are judged by their own preflight row rather than folded into
 #   `backup.metadata`.
 #
-# SETUP (the owner handover — one command per task, replacing the inline dump):
-#   Task 15 (care):  bash /volume1/docker/care-erp-github/scripts/synology-nightly-dumps.sh care
-#   Task 16 (hope):  bash /volume1/docker/care-erp-github/scripts/synology-nightly-dumps.sh hope
+# SETUP (the owner handover — one command per task, replacing the inline dump).
+#   The checkout lives one level BELOW the runtime scripts dir: on this NAS
+#   /volume1/docker/care-erp-github holds loose copies of deploy.sh and the
+#   probes, and /volume1/docker/care-erp-github/scripts does not exist (measured
+#   2026-11-22). Use the path under the checkout, which is where this file ships:
+#   Task 15 (care):  bash /volume1/docker/care-erp-github/care-on-synology1/scripts/synology-nightly-dumps.sh care
+#   Task 16 (hope):  bash /volume1/docker/care-erp-github/care-on-synology1/scripts/synology-nightly-dumps.sh hope
 #   Keep each task's existing retention leg after the call; this script deletes
 #   nothing. Run as root, as those tasks already do. No passphrase, no credential
 #   ever appears on a command line: pg_dump authenticates inside its own container

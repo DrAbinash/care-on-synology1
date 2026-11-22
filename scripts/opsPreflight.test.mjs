@@ -1579,14 +1579,26 @@ describe("L1–L6 — the DSM nightly dump lineages, each directory judged alone
     // The remediation has to name the mechanism, not just the symptom.
     expect(by["backup.dump_lineages"].remediation).toMatch(/\.part/);
     expect(by["backup.dump_lineages"].remediation).toMatch(/PGDMP/);
-    // And it has to name the producer that actually does it, at a path that
-    // really ships — a remediation pointing at a script that is not in the repo
-    // is an instruction the operator cannot follow.
-    const named = by["backup.dump_lineages"].remediation.match(
-      /\/volume1\/docker\/care-erp-github\/scripts\/([\w.-]+\.sh)/,
-    );
-    expect(named, "the remediation must name a shipped script").toBeTruthy();
-    expect(existsSync(new URL(named[1], import.meta.url)), named[1]).toBe(true);
+    // And it has to name the producer that actually does it, at a path the
+    // operator can type. PR #1416 shipped `…/care-erp-github/scripts/…`, but on
+    // this NAS that directory does not exist: `/volume1/docker/care-erp-github`
+    // holds loose runtime scripts and the checkout lives one level deeper, which
+    // is exactly what `deploy.sh`'s own `DEPLOY_DIR` default says. So the prefix
+    // is READ from deploy.sh instead of repeated here — a handover that drifts
+    // from the deploy root fails this test rather than failing the operator at
+    // 02:15 with "No such file or directory".
+    const deploySh = readFileSync(new URL("../deploy.sh", import.meta.url), "utf8");
+    const declared = deploySh.match(/^DEPLOY_DIR="\$\{DEPLOY_DIR:-([^}]+)\}"/m);
+    expect(declared, "deploy.sh declares no DEPLOY_DIR default to check against").toBeTruthy();
+    const named = by["backup.dump_lineages"].remediation.match(/bash (\/volume1[^\s`]+\.sh) care/);
+    expect(named, "the remediation must name an absolute NAS script to run").toBeTruthy();
+    expect(named[1], "handover path must be the deploy root plus the shipped script")
+      .toBe(`${declared[1]}/scripts/synology-nightly-dumps.sh`);
+    // …and the tail must be a file this repo actually ships, resolved through the
+    // same root the prefix claims, so neither half of the path can be invented.
+    const rel = named[1].slice(declared[1].length + 1);
+    expect(rel).toBe("scripts/synology-nightly-dumps.sh");
+    expect(existsSync(new URL(`../${rel}`, import.meta.url)), rel).toBe(true);
     // The producer never deletes; retention is the DSM task's own leg, so the
     // remediation must not let the operator replace it away.
     expect(by["backup.dump_lineages"].remediation).toMatch(/-mtime \+60 -delete/);

@@ -207,6 +207,22 @@ export const DEFAULT_DUMP_LINEAGE_ROOTS = [
   "/volume1/docker/backups/postgres/hope",
 ];
 
+/**
+ * Where the nightly dump producer actually lives on the NAS, because a remediation
+ * that names the wrong path is an instruction nobody can follow.
+ *
+ * Measured 2026-11-22: `/volume1/docker/care-erp-github` is the *runtime* directory —
+ * it holds `deploy.sh`, `docker-daemon-probe.sh` and `recover-after-daemon-restart.sh`
+ * as loose copies — and the git checkout sits one level below it, so the repo's own
+ * `scripts/` directory resolves under `care-on-synology1`. `ls` on the outer
+ * `…/care-erp-github/scripts` returned "No such file or directory"; `…/care-on-synology1/scripts`
+ * is a directory. The same default is what `deploy.sh` uses (`DEPLOY_DIR`), and
+ * scripts/opsPreflight.test.mjs reads that line rather than repeating this one, so
+ * moving the checkout fails a test instead of silently shipping a dead handover.
+ */
+export const NAS_DUMP_PRODUCER =
+  "/volume1/docker/care-erp-github/care-on-synology1/scripts/synology-nightly-dumps.sh";
+
 export const ARTIFACT_GLOBS = [
   /^caredeoghar_.*\.sql\.gz(\.enc)?$/,
   /^backup_.*\.sql(\.enc)?$/,
@@ -738,7 +754,7 @@ function checkBackups(ctx) {
         ? badLineages.map((l) => `${path.basename(l.root)}: ${l.problems.join("; ")}`).join(" · ")
         : lineages.map((l) => `${path.basename(l.root)}: newest ${l.newest} ${(l.newestBytes / 1024 / 1024).toFixed(1)} MB, ${l.ageHours}h ago${l.empties ? ` (${l.empties} older empty file(s) in the directory)` : ""}`).join(" · "),
     remediation: badLineages.length
-      ? "The job writes with `> file`, so the file exists the moment cron starts it, whether or not the daemon ever answers. Repoint the DSM task at `bash /volume1/docker/care-erp-github/scripts/synology-nightly-dumps.sh care` (`hope` for the other directory): it dumps to `<name>.part`, checks pg_dump's exit status and the `PGDMP` magic bytes, reads the archive's table of contents with `pg_restore --list`, and only then `mv`s it into place, so a failed dump publishes nothing. Keep the task's own `find … -mtime +60 -delete` leg — that script never deletes anything. An empty file dated today is worse than no file, because it looks like a backup."
+      ? `The job writes with \`> file\`, so the file exists the moment cron starts it, whether or not the daemon ever answers. Repoint the DSM task at \`bash ${NAS_DUMP_PRODUCER} care\` (\`hope\` for the other directory): it dumps to \`<name>.part\`, checks pg_dump's exit status and the \`PGDMP\` magic bytes, reads the archive's table of contents with \`pg_restore --list\`, and only then \`mv\`s it into place, so a failed dump publishes nothing. Keep the task's own \`find … -mtime +60 -delete\` leg — that script never deletes anything. An empty file dated today is worse than no file, because it looks like a backup.`
       : "",
   };
 
