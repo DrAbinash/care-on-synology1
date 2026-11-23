@@ -14,6 +14,11 @@ import {
   type OpsCheck, type OpsCheckDef, type OpsHealthReport, type OpsVersionInfo, type OpsRunTrigger,
 } from "./operationsHealth";
 import { classifyRestoreVerifyDashboardStatus } from "./restoreVerifyStatus";
+import {
+  RESTORE_VERIFY_SCHEDULE_DEFAULT,
+  normalizeRestoreVerifySchedule,
+  restoreVerifyStaleHours,
+} from "./restoreVerifySchedulePure";
 import { DEFAULT_ANNOUNCE_GRACE_MINUTES, summarizeDeskBillWitnesses } from "./deskBillAnnouncements";
 
 export interface ProbeResult {
@@ -1266,12 +1271,25 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
       const detail = latest.detail as { steps?: Array<{ name: string; ok: boolean; detail: string }> } | null;
       const stepCount = detail?.steps?.length ?? 0;
       const failedSteps = detail?.steps?.filter((s) => !s.ok).map((s) => s.name) ?? [];
+      // How old a proof may be before it stops counting as current is a property of the cadence the
+      // admin configured, not of a constant: a check that now runs every day must not stay PASS for
+      // a week after it stopped. Unreadable settings fall back to the shipped default cadence.
+      let cadence = RESTORE_VERIFY_SCHEDULE_DEFAULT;
+      try {
+        const [row] = await ctx.query(
+          `SELECT value FROM pacs_settings WHERE category = 'backup' AND key = 'restore_verify_schedule' LIMIT 1`,
+        );
+        cadence = normalizeRestoreVerifySchedule(row?.value);
+      } catch {
+        // Keep the default window rather than making the whole check UNKNOWN.
+      }
       return classifyRestoreVerifyDashboardStatus({
         status: String(latest.status ?? "unknown"),
         ranAt: new Date(latest.ran_at as string),
         now: ctx.now,
         failedSteps,
         stepCount,
+        staleHours: restoreVerifyStaleHours(cadence, ctx.now),
       });
     },
   },

@@ -24,6 +24,7 @@ import {
   type BackupOverviewEvidence,
 } from "../lib/backupJobEvidence";
 import { classifyRestoreVerifyDashboardStatus } from "../lib/restoreVerifyStatus";
+import { restoreVerifyCadenceState, restoreVerifyStaleHours } from "../lib/restoreVerifySchedule";
 import {
   DELETE_CONFIRM_PHRASE,
   formatBytes,
@@ -750,15 +751,25 @@ async function buildJobEvidence(now: Date) {
   return { entries, appDataDev };
 }
 
-/** The weekly restore-verification proof, or Unknown when it has never run or the table is not
- *  there. Reuses the same classifier the operations dashboard uses, so one proof has one meaning. */
+/** The restore-verification proof and the cadence it is supposed to arrive on. Reuses the same
+ *  classifier the operations dashboard uses, so one proof has one meaning. */
 async function restoreVerificationEvidence(): Promise<{
   status: string;
   message: string;
   ranAt: string | null;
   stepCount: number;
   failedSteps: string[];
+  schedule: string;
+  cadenceLabel: string;
+  nextRunAt: string | null;
+  scheduleOptions: { value: string; label: string }[];
 }> {
+  const cadence = {
+    ...(await restoreVerifyCadenceState()),
+    // Sent down rather than repeated in the browser: the presets and the words for them belong to
+    // the scheduler, and a select built from a second copy drifts from it silently.
+    scheduleOptions: RESTORE_VERIFY_SCHEDULE_OPTIONS.map((o) => ({ ...o })),
+  };
   try {
     const [row] = await db
       .select({
@@ -772,6 +783,7 @@ async function restoreVerificationEvidence(): Promise<{
       .limit(1);
     if (!row?.ranAt) {
       return {
+        ...cadence,
         status: "UNKNOWN",
         message: "No restore-verification has ever run, so nothing here has been shown to restore.",
         ranAt: null,
@@ -787,8 +799,10 @@ async function restoreVerificationEvidence(): Promise<{
       now: new Date(),
       stepCount: steps.length,
       failedSteps: steps.filter((s) => !s.ok).map((s) => s.name),
+      staleHours: restoreVerifyStaleHours(cadence.schedule),
     });
     return {
+      ...cadence,
       status: classified.status,
       message: classified.message,
       ranAt: new Date(row.ranAt).toISOString(),
@@ -797,6 +811,7 @@ async function restoreVerificationEvidence(): Promise<{
     };
   } catch {
     return {
+      ...cadence,
       status: "UNKNOWN",
       message: "radiology_ops_checks is not readable, so the restore-verification status is unknown.",
       ranAt: null,

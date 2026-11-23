@@ -233,7 +233,19 @@ interface BackupStatus {
     encryption?: { jobs: number; proven: number; unproven: number; retiredKey: number; notEncrypted: number; unknown: number };
     anyDueNow: boolean;
   };
-  restoreVerification: { status: EvidenceState | string; message: string; ranAt: string | null; stepCount: number; failedSteps: string[] };
+  restoreVerification: {
+    status: EvidenceState | string;
+    message: string;
+    ranAt: string | null;
+    stepCount: number;
+    failedSteps: string[];
+    /** The cadence in force, the words for it, when it next fires, and what the server will accept.
+     *  Absent on an older server, which is why the control below renders nothing without it. */
+    schedule?: string;
+    cadenceLabel?: string;
+    nextRunAt?: string | null;
+    scheduleOptions?: { value: string; label: string }[];
+  };
   /** Address of the off-NAS backup console (Duplicati), set in Settings → Clinic Info. Absent on
    *  an older server, empty when it has never been configured. */
   backupConsoleUrl?: string;
@@ -444,6 +456,23 @@ export default function BackupReplication() {
     onError: (e: Error) => toast({ title: "Run failed", description: e.message, variant: "destructive" }),
   });
 
+  // The cadence is a pacs_settings row, so this writes through the same admin-gated endpoint
+  // Radiology Settings uses — it records the old value, the new one and who changed it.
+  const cadenceMutation = useMutation({
+    mutationFn: (value: string) =>
+      api.post("/api/radiology/pacs-settings", {
+        key: "restore_verify_schedule",
+        category: "backup",
+        value,
+        reason: "Restore-proof cadence changed on the Backup & Replication page",
+      }),
+    onSuccess: () => {
+      toast({ title: "Restore-proof cadence saved" });
+      void queryClient.invalidateQueries({ queryKey: ["backup-status"] });
+    },
+    onError: (e: Error) => toast({ title: "Could not save the cadence", description: e.message, variant: "destructive" }),
+  });
+
   // Direct export mutations
   const exportDbMutation = useMutation({
     mutationFn: () => api.post<ExportResult>("/api/admin/backup-replication/export-db", {}),
@@ -603,7 +632,9 @@ export default function BackupReplication() {
           title="Restore verification"
           primary={status ? status.restoreVerification.message : "Checking…"}
           secondary={status?.restoreVerification.ranAt
-            ? `Last proof run ${fmtDateTime(new Date(status.restoreVerification.ranAt))}`
+            ? `Last proof run ${fmtDateTime(new Date(status.restoreVerification.ranAt))}${
+                status.restoreVerification.cadenceLabel ? ` · ${status.restoreVerification.cadenceLabel}` : ""
+              }`
             : "No proof has ever been run"}
           detail={status?.restoreVerification.failedSteps.length
             ? `Failed steps: ${status.restoreVerification.failedSteps.join(", ")}. Until this passes, "backup exists" is not the same as "backup restores".`
@@ -624,6 +655,47 @@ export default function BackupReplication() {
             : undefined}
         />
       </div>
+
+      {/* Restore-proof cadence. The verify used to run on a cron baked into the image, so asking
+          for it once a day instead of once a week needed a deploy. The server re-reads this row on
+          every tick, so a change takes effect without a restart. */}
+      {status?.restoreVerification.scheduleOptions?.length ? (
+        <div className="rounded-xl border bg-card p-4 flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="flex-1 min-w-0">
+            <h3 className="text-sm font-semibold">Restore-proof cadence</h3>
+            <p className="text-[11px] text-muted-foreground">
+              {status.restoreVerification.cadenceLabel ?? "Unknown"}
+              {status.restoreVerification.nextRunAt
+                ? ` · next ${fmtDateTime(new Date(status.restoreVerification.nextRunAt))}`
+                : ""}
+            </p>
+            <p className="text-[11px] text-muted-foreground mt-1">
+              A backup nobody has restored is only a file. This is how often CARE loads a dump into a
+              scratch database and counts the rows back. &ldquo;Verify Backup&rdquo; still runs one
+              immediately, whatever is set here.
+            </p>
+          </div>
+          <select
+            value={
+              status.restoreVerification.scheduleOptions.some((o) => o.value === status.restoreVerification.schedule)
+                ? status.restoreVerification.schedule
+                : "__custom"
+            }
+            disabled={cadenceMutation.isPending}
+            onChange={(e) => {
+              if (e.target.value !== "__custom") cadenceMutation.mutate(e.target.value);
+            }}
+            className="h-9 px-3 text-sm rounded-lg border bg-background shrink-0 sm:max-w-[17rem]"
+          >
+            {status.restoreVerification.scheduleOptions.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+            {!status.restoreVerification.scheduleOptions.some((o) => o.value === status.restoreVerification.schedule) && (
+              <option value="__custom" disabled>Custom — {status.restoreVerification.schedule}</option>
+            )}
+          </select>
+        </div>
+      ) : null}
 
       {/* Export / Import Actions */}
       <div className="rounded-xl border bg-card p-4 space-y-4">

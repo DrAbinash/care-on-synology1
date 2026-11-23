@@ -18,6 +18,10 @@ import { gte, and, lte, eq, inArray, isNull, or, lt, sql, ne } from "drizzle-orm
 import { encryptBackupFile, resolveBackupPassphrase, sha256File, verifyBackupRoundTrip } from "./lib/backupCrypto";
 import { formatBackupRunProof } from "./lib/backupJobEvidence";
 import { decideBackupRun, describeSchedule, formatLocalMinute } from "./lib/backupSchedule";
+import {
+  RESTORE_VERIFY_SCHEDULE_DEFAULT,
+  describeRestoreVerifyCadence,
+} from "./lib/restoreVerifySchedulePure";
 import { latestVerifiableBackupArtifact, describeBackupArtifactSource } from "./lib/backupArtifact";
 import { resolveClinicalArchiveDir } from "./lib/clinicalArchiveLocation";
 import {
@@ -456,27 +460,30 @@ function scheduleAutomatedBackups() {
 }
 
 // Restore-verification: prove backups are actually restorable, automatically.
-// The engine (lib/restoreVerification) restores a fresh pg_dump into a
+// The engine (lib/restoreVerification) restores a real backup artifact into a
 // throwaway DB and records the result to radiology_ops_checks. It existed but
 // was never scheduled and had no trigger, so backups were never proven.
-// Weekly, Monday 03:30 (after the nightly backup window).
+// HOW OFTEN it now runs is a setting — Settings → Backup, `restore_verify_schedule` — not a cron
+// expression baked into the image; see fireRestoreVerificationTick below.
 // Exported so it can be triggered externally via POST /api/internal/cron/
 // restore-verification. Production does not set ENABLE_SCHEDULERS (see the gate
 // in index.ts), so without an endpoint this safety job had NO reachable code
 // path at all and backups were never proven restorable.
 
 /**
- * The weekly restore check is not a row in `backup_jobs`, but its failures belong in the same alert
+ * The restore check is not a row in `backup_jobs`, but its failures belong in the same alert
  * thread as the backups it tests. It reports through the alert state machine (lib/backupAlerts) under
  * this reserved id so one incident produces one mail, a daily reminder while it stays broken, and a
  * recovery notice when a proof finally passes. `0` cannot collide: `backup_jobs.id` is an identity, so
  * it starts at 1.
  */
 const RESTORE_VERIFICATION_ALERT_JOB_ID = 0;
-const RESTORE_VERIFICATION_ALERT_JOB_NAME = "Weekly restore verification";
-const RESTORE_VERIFICATION_SCHEDULE_LABEL = "Weekly, Mon 03:30 (server time)";
+const RESTORE_VERIFICATION_ALERT_JOB_NAME = "Restore verification";
 
-export async function runRestoreVerificationJob(ranBy = "cron") {
+export async function runRestoreVerificationJob(
+  ranBy = "cron",
+  cadence?: { occurrence?: Date | null; schedule?: string },
+) {
   const { runRestoreVerification } = await import("./lib/restoreVerification");
 
   // Verify the artifact the scheduler ACTUALLY WROTE, not a fresh dump.
@@ -525,8 +532,8 @@ export async function runRestoreVerificationJob(ranBy = "cron") {
     outcome: r.ok ? "success" : "failure",
     detail: `${what}${stepText ? ` — ${stepText}` : ""}`,
     destination: artifact?.path ?? null,
-    scheduleLabel: RESTORE_VERIFICATION_SCHEDULE_LABEL,
-    occurrence: new Date(),
+    scheduleLabel: describeRestoreVerifyCadence(cadence?.schedule ?? RESTORE_VERIFY_SCHEDULE_DEFAULT),
+    occurrence: cadence?.occurrence ?? new Date(),
     now: new Date(),
     // The alert layer never costs a run: this job has already recorded its result by now, and a
     // broken mailbox must not look like a broken restore.
@@ -547,15 +554,48 @@ export async function runRestoreVerificationJob(ranBy = "cron") {
   return r;
 }
 
+/**
+ * The restore-proof tick: ask the setting which occurrence is owed, claim it, then prove it.
+ *
+ * The cursor is a CLAIM written before the run, not a completion recorded after it. A proof takes
+ * tens of minutes and `decideBackupRun` can only compare "last run" against the occurrence, so a
+ * cursor that moved only when a proof finished let every tick during a live run start ANOTHER
+ * restore beside it. That is the shape of the 2026-11-23 storm, where the reclaim window was
+ * shorter than the run and the re-claims piled up until the box was swapping.
+ *
+ * Returns the decision, so a trigger from /api/internal/cron can say WHY nothing ran ("off",
+ * "already-run", "outside-grace") instead of answering an empty 200.
+ */
+export async function fireRestoreVerificationTick(
+  now: Date = new Date(),
+  ranBy = "cron",
+): Promise<{ ran: boolean; reason: string; occurrence: string | null }> {
+  const { decideRestoreVerifyTick, claimRestoreVerifyOccurrence } =
+    await import("./lib/restoreVerifySchedule");
+  const tick = await decideRestoreVerifyTick(now);
+  if (!tick.due || !tick.occurrence) {
+    return {
+      ran: false,
+      reason: tick.reason,
+      occurrence: tick.occurrence ? formatLocalMinute(tick.occurrence) : null,
+    };
+  }
+  const occurrence = tick.occurrence;
+  await claimRestoreVerifyOccurrence(occurrence, ranBy);
+  await runRestoreVerificationJob(ranBy, { occurrence, schedule: tick.schedule });
+  return { ran: true, reason: "due", occurrence: formatLocalMinute(occurrence) };
+}
+
 function scheduleRestoreVerification() {
-  cron.schedule("30 3 * * 1", async () => {
+  cron.schedule("* * * * *", async () => {
     try {
-      await runRestoreVerificationJob("cron");
+      const result = await fireRestoreVerificationTick();
+      if (result.ran) console.log(`[cron] Restore-verification occurrence ${result.occurrence} claimed and run`);
     } catch (err) {
-      console.error("[cron] Restore verification failed to run:", err);
+      console.error("[cron] Restore-verification tick failed:", err);
     }
   });
-  console.log("[cron] Restore-verification scheduler started (weekly)");
+  console.log("[cron] Restore-verification scheduler started (checks every minute; cadence from Settings → Backup)");
 }
 
 // Dead-man switch: alert when there is NO recent successful backup — fires
