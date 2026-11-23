@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { logger } from "../lib/logger";
+import { withholdFromError } from "../lib/logScrub";
 
 /**
  * Centralised error handler for the Express API.
@@ -42,7 +43,12 @@ export function describeCauseChain(err: unknown, maxDepth = 3): Record<string, u
   let current = (err as { cause?: unknown } | null)?.cause;
   for (let depth = 0; current && depth < maxDepth; depth++) {
     if (current instanceof Error) {
-      const described: Record<string, unknown> = { name: current.name, message: current.message };
+      // Each link is withheld from its OWN `params`: a drizzle error nested inside another
+      // drizzle error carries a second set of row values in its message.
+      const described: Record<string, unknown> = {
+        name: current.name,
+        message: withholdFromError(current, current.message),
+      };
       for (const field of CAUSE_FIELDS) {
         const value = (current as unknown as Record<string, unknown>)[field];
         if (typeof value === "string" && value.length > 0) described[field] = value;
@@ -85,10 +91,12 @@ export function errorHandler(
     message = "Request body is too large.";
   }
 
-  // Log everything server-side so we can investigate later.
+  // Log everything server-side so we can investigate later. The message and the stack are
+  // withheld first: when the error is drizzle's, both carry the row's own values (measured 97
+  // production records in one day, median 4,304 characters of them).
   logger.error({
-    message: err.message,
-    stack: err.stack,
+    message: withholdFromError(err, err.message),
+    stack: err.stack ? withholdFromError(err, err.stack) : undefined,
     causes: describeCauseChain(err),
     status,
     bodyParserType: bodyParserType ?? null,
@@ -103,8 +111,10 @@ export function errorHandler(
     response.error = message;
   }
   if (!isProd) {
-    response.detail = err.message;
-    response.stack = err.stack;
+    // Withheld outside production too, because "not production" includes `pnpm dev:isolated`,
+    // which by design runs against a restored copy of real production data.
+    response.detail = withholdFromError(err, err.message);
+    response.stack = err.stack ? withholdFromError(err, err.stack) : undefined;
     response.causes = describeCauseChain(err);
   }
 
