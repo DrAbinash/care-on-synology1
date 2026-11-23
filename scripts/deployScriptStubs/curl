@@ -62,7 +62,24 @@ case "$url" in
     # It has to be this call and no other: "/api/healthz" matched above, so this
     # leg runs strictly after the readiness gate passed, exactly like the real one.
     if [ -n "${STUB_SLOW_AFTER_READINESS:-}" ]; then sleep "$STUB_SLOW_AFTER_READINESS"; fi
-    if [ -s "$STATE/health-body" ]; then body="$(cat "$STATE/health-body")"; else body='{"status":"ok","build":{"commit":"'"$(num post-sh '')"'","identitySource":"build-context-git","staleStampDetected":false}}'; fi
+    # "There is no answer at all" has to be expressible, and it is not the same
+    # thing as `health-body.rc`: a curl that cannot connect prints NOTHING on
+    # stdout and exits 7. Printing a body and then exiting non-zero — which is
+    # what a bare rc knob does — would let a caller that ignores the status still
+    # read a commit, and the script would look like it knew the running version.
+    if [ -n "${STUB_NO_HEALTH_BODY:-}" ]; then answer 7 000; fi
+    # deploy.sh reads this URL twice in one run now: step 2 asks the RUNNING
+    # containers what they serve, long before anything is built, and the
+    # post-cutover verification asks again afterwards. This stub answered both
+    # with `post-sh`, so the harness could not express "the containers are behind
+    # the checkout" at all — which is the shape deploy.sh was lying in, and the
+    # reason no scenario written before these three caught it. A scenario that
+    # wants the honest shape passes STUB_RUNNING_SHA=<the sha the containers report
+    # for the whole run>. It applies to every read on purpose: a real run that
+    # reaches the verification while the containers still report the old commit
+    # has to fail. With the knob unset, every scenario that exists today behaves
+    # unchanged.
+    if [ -s "$STATE/health-body" ]; then body="$(cat "$STATE/health-body")"; elif [ -n "${STUB_RUNNING_SHA:-}" ]; then body='{"status":"ok","build":{"commit":"'"$STUB_RUNNING_SHA"'","identitySource":"build-context-git","staleStampDetected":false}}'; else body='{"status":"ok","build":{"commit":"'"$(num post-sh '')"'","identitySource":"build-context-git","staleStampDetected":false}}'; fi
     answer "$(num health-body.rc 0)" 200 "$body"
     ;;
   *"/erp/"*)
