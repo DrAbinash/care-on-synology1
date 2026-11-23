@@ -283,6 +283,11 @@ REHEARSE=0
 TARGET_REF="origin/main"
 TARGET_GIVEN=0
 APPROVE_DESTRUCTIVE=""
+# What the containers, not Git, report as running. Step 2 fills it in; anything
+# that has to say "the clinic is still on X" before step 2 runs says this instead
+# of guessing from the checkout (`set -u` makes an unset reference fatal, so it is
+# given a value that is true wherever it is read).
+RUNNING_DESC="unknown (this run had not reached the question yet)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--dry-run|--rehearse) REHEARSE=1 ;;
@@ -559,7 +564,7 @@ static_addressing_preflight() {
       "The compose network ${net} (${subnet}) was allocated by Docker itself, and Docker refuses a pinned address on a network it allocated itself:" \
       "  ${refusal}" \
       "Compose stops and removes the running ${API_CONTAINER} and ${WEB_CONTAINER} BEFORE it creates the new ones, so this would leave the clinic with no ERP at all — not a failed deploy, a missing one." \
-      "Nothing has been deployed: the clinic still runs $(printf '%.12s' "$PRE_SHA")." \
+      "Nothing has been deployed: the clinic still runs ${RUNNING_DESC}." \
       "Recreate that network with an explicit subnet — docker-compose.override.yml declares the one to use — and run this script again. Removing a network needs the containers on it stopped first, so plan that for a quiet minute." \
       "Or take the pinned addresses out of docker-compose.override.yml and let the service names resolve through Docker's DNS again."
   fi
@@ -746,7 +751,31 @@ main() {
   PRE_API_IMAGE="$(docker inspect --format '{{.Image}}' "$API_CONTAINER" 2>/dev/null || echo "-")"
   PRE_DB_STATE="$(docker inspect --format '{{.Id}} {{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER" 2>/dev/null || echo "-")"
   HOST_PORT_NO="$(host_port)"
-  printf '     %-26s %s\n' "commit" "$PRE_SHA ($(git rev-parse --abbrev-ref HEAD))"
+  # The containers are asked what they run, because that is the only honest
+  # answer to the heading above. `git rev-parse HEAD` names the CHECKOUT, and the
+  # two separate by design inside this script's own life: step 3 fast-forwards the
+  # checkout before any image is rebuilt, and when that move rewrote this file the
+  # re-exec leg re-runs step 2 from the NEW checkout. Measured on the NAS in
+  # /volume1/docker/care-deploy-logs/deploy-20261123T044315Z.log, the "run 2 of 2"
+  # of a `--check` rehearsal of PR #1425: it printed `commit 35818265…` under
+  # "What is deployed now" while care-api was still serving fccc0248a747, and
+  # closed with "the clinic is still running the images from 35818265". The run
+  # that re-exec'd it had got the same line right, because its checkout had not
+  # moved yet. Believing the second one means waiting for code that is not live.
+  # Where the API cannot answer, say so — do not fall back to Git.
+  pre_health_body="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT_NO}/api/health" 2>/dev/null || true)"
+  RUNNING_SHA="$(json_str commit "$pre_health_body")"
+  if [ -n "$RUNNING_SHA" ]; then
+    RUNNING_DESC="${RUNNING_SHA} (asked of the containers, not read from Git)"
+    printf '     %-26s %s\n' "running commit" "${RUNNING_SHA}"
+  else
+    RUNNING_DESC="unknown — /api/health reported no commit, so this run cannot name the running commit from a container"
+    printf '     %-26s %s\n' "running commit" "unknown — /api/health reported no commit"
+  fi
+  printf '     %-26s %s\n' "checkout HEAD" "$PRE_SHA ($(git rev-parse --abbrev-ref HEAD))"
+  if [ -n "$RUNNING_SHA" ] && [ "${PRE_SHA:0:${#RUNNING_SHA}}" != "$RUNNING_SHA" ]; then
+    printf '     %-26s %s\n' "checkout vs running" "differ: Git holds $(git rev-parse --short "$PRE_SHA"), the API reports ${RUNNING_SHA}"
+  fi
   printf '     %-26s %s\n' "care-api image" "${PRE_API_IMAGE:0:19}"
   printf '     %-26s %s\n' "care-db identity" "${PRE_DB_STATE:0:60}"
   printf '     %-26s %s\n' "ERP port" "$HOST_PORT_NO"
@@ -982,7 +1011,7 @@ main() {
     ok "REHEARSAL COMPLETE — nothing was built, migrated, restarted or stopped"
     printf '  The checkout moved %s → %s so the migration files could be read.\n' \
       "$(git rev-parse --short "$PRE_SHA")" "$(git rev-parse --short "$POST_SHA")"
-    printf '  The clinic is still running the images from %s (that is what the containers hold, not Git).\n' "$(git rev-parse --short "$PRE_SHA")"
+    printf '  The clinic is still running %s\n' "$RUNNING_DESC"
     printf '  To deploy for real:  %s\n\n' "$0"
     return 0
   fi
@@ -1026,7 +1055,7 @@ main() {
   # step 3 is what updates it.
   if ! dc build api web schema-verify; then
     die "The build failed, so NOTHING was deployed and the ERP was never restarted." \
-      "The clinic is still serving $(printf '%.12s' "$PRE_SHA") — that is the container's image, not Git, so leave the checkout where it is." \
+      "The clinic is still serving ${RUNNING_DESC}. That is what the containers hold, not where Git points, so leave the checkout where it is." \
       "Fix the build and run this script again; it will pick up from the top."
   fi
   ok "Build complete"
@@ -1038,7 +1067,7 @@ main() {
   else
     info "Applying ${pending} migration(s)…"
     if ! dc run --rm --no-deps db-patch-v2; then
-      die "The migration failed. No container was restarted, so the clinic is still running $(printf '%.12s' "$PRE_SHA")." \
+      die "The migration failed. No container was restarted, so the clinic is still running ${RUNNING_DESC}." \
         "The checkout is at $(printf '%.12s' "$POST_SHA") and that is correct — Git is not what is serving the clinic, so leave it alone. Do NOT 'git reset --hard' to undo a migration: the database is not tracked by Git." \
         "Read the output above. care-db-patch-v2 stops BEFORE recording anything it could not apply, and it reverses a part-applied file on its own, so the database is left at a whole migration either way." \
         "The fix is forward: correct or replace the migration in a new commit and deploy again. Never reverse an applied migration by hand — docs/HOW_TO_ADD_DB_MIGRATIONS.md explains how."
