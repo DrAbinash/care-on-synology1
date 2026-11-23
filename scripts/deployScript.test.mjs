@@ -158,6 +158,87 @@ const BUILD = "build api web schema-verify";
 const CHECK = "run --rm -T --no-deps db-patch-v2 --check";
 const PIN = "tag care-erp-github-api:latest care-erp-github-api:rollback-";
 
+// The calm array, written in the shape /proc/diskstats really has: THREE name
+// fields first (major, minor, name), so the queue depth — "I/Os currently in
+// progress" — is field 12, not field 9 or 10. I have got that arithmetic wrong
+// before and printed sectors-written as a queue, so the fixture makes every
+// wrong field visible: dm-0 (the LVM layer above the array) and sdb/sdc (the
+// member disks below it) deliberately carry bigger numbers than md2's 5, so an
+// arm that read the wrong LINE or the wrong COLUMN stops a calm deploy and the
+// scenario says so. md2 is the array /volume1 — and therefore the daemon's
+// data-root — actually sits on.
+const CALM_DISKSTATS = [
+  "253   0 dm-0 1 1 1 1 1 1 1 1 777 1 1",
+  "  8  16 sdb 1 1 1 1 1 1 1 1 999 1 1",
+  "  8  32 sdc 1 1 1 1 1 1 1 1 999 1 1",
+  "  9   0 md0 1 1 1 1 1 1 1 1 1 1 1",
+  "  9   1 md1 1 1 1 1 1 1 1 1 1 1 1",
+  "  9 122 md2 1 1 1 1 1 1 1 1 5 1 1",
+  "",
+].join("\n");
+
+// ── The real /proc bodies, copied off the clinic NAS (AbinashNAS) on ─────────
+// 2026-11-23 08:44-08:49 IST while the ERP was serving the morning — see
+// tmp/proc-shape-nas.txt. They exist so that WHICH FILE a reading comes out of
+// is under test. `/proc/stat` carries `procs_blocked`; `/proc/vmstat` does not,
+// and this was not known before it was measured: the first version of the D-state
+// arm read vmstat, so on the only box the gate exists for it would have expanded
+// to empty, been reported as "unreadable", and refused nothing forever — while
+// every scenario here stayed green, because a per-FILE seam let the test hand the
+// script a vmstat that did contain the line. With a per-DIRECTORY seam the script
+// picks the file itself, both real bodies are present, and reading the wrong one
+// is mutant DA7.
+const REAL_STAT = (blocked) => [
+  "cpu  59686999 887574 25887839 267994061 61833600 0 3012835 0 0 0",
+  "cpu0 15907280 236650 7073748 62751571 18579628 0 296582 0 0 0",
+  "cpu1 13639771 183895 5945314 74568404 9068124 0 1282862 0 0 0",
+  "intr 15751260348 158 0 0 520 77400 0 19618257 0 0 0 0 0 0 0 0 0",
+  "ctxt 23945550928",
+  "btime 1794340316",
+  "processes 53430576",
+  "procs_running 2",
+  `procs_blocked ${blocked}`,
+  "softirq 10880427041 3 2542213154 712265567 5591476 751970255 0",
+  "",
+].join("\n");
+
+// The first 30 lines of the box's real /proc/vmstat, verbatim, which is the
+// point: no `procs_blocked` in it. Truncated to the captured head, not edited.
+const REAL_VMSTAT = [
+  "nr_free_pages 69607",
+  "nr_alloc_batch 1083",
+  "nr_inactive_anon 520961",
+  "nr_active_anon 331630",
+  "nr_inactive_file 1061724",
+  "nr_active_file 1216135",
+  "nr_unevictable 450",
+  "nr_mlock 450",
+  "nr_anon_pages 685273",
+  "nr_mapped 547231",
+  "nr_file_pages 2510301",
+  "nr_dirty 1863",
+  "nr_writeback 201",
+  "nr_slab_reclaimable 149912",
+  "nr_slab_unreclaimable 69955",
+  "nr_page_table_pages 23568",
+  "nr_kernel_stack 1988",
+  "nr_overhead 0",
+  "nr_unstable 0",
+  "nr_bounce 0",
+  "nr_vmscan_write 32871890",
+  "nr_vmscan_immediate_reclaim 1888519",
+  "nr_writeback_temp 0",
+  "nr_isolated_anon 0",
+  "nr_isolated_file 0",
+  "nr_shmem 99917",
+  "nr_dirtied 976068401",
+  "nr_written 943818605",
+  "nr_pages_scanned 0",
+  "workingset_refault 228291935",
+  "",
+].join("\n");
+
+
 /**
  * Run one scenario against `script` and return what happened. `state` files seed
  * the stubs' world, `args` are the script's argv, `env` extra environment,
@@ -223,6 +304,35 @@ function evaluate(script, name, opts, subdir) {
     writeFileSync(meminfo, `MemTotal: 32433152 kB\nMemAvailable: ${opts.memAvailableMB * 1024} kB\n`);
     scenarioEnv.DEPLOY_MEMINFO_PATH = meminfo;
   }
+  // The array arms. Same seam argument as DEPLOY_MEMINFO_PATH, but sharper: a
+  // Linux CI runner HAS /proc/diskstats, /proc/loadavg and /proc/stat, and what
+  // they say there is a fact about the runner and not about this clinic. So every
+  // scenario is handed a CALM box by default — the measured calm band (queue 5 of
+  // 0-8, load1 3.10 of 2.8-3.7, procs_blocked 0) — and an array-pressure scenario
+  // replaces the one reading it cares about. Without this the suite's verdict
+  // would depend on how loaded the runner happened to be, which is how a good
+  // gate earns a reputation for lying.
+  //
+  // The seam is the DIRECTORY, and the directory holds both real proc bodies,
+  // because "which file did you read that from" has to be the script's problem
+  // and not the test's. See REAL_STAT / REAL_VMSTAT above: the first draft of
+  // this arm read vmstat and every scenario still passed.
+  const array = opts.array || {};
+  const absent = array.absent === true;
+  const procDir = join(dir, "proc");
+  mkdirSync(procDir, { recursive: true });
+  writeFileSync(join(procDir, "diskstats"), array.inflight === undefined ? CALM_DISKSTATS
+    : `253   0 dm-0 1 1 1 1 1 1 1 1 1 1 1\n  9   1 md0 1 1 1 1 1 1 1 1 1 1 1\n  9 122 md2 1 1 1 1 1 1 1 1 ${array.inflight} 1 1\n`);
+  writeFileSync(join(procDir, "loadavg"), `${array.load1 ?? "3.10"} 2.90 2.80 1/400 999\n`);
+  writeFileSync(join(procDir, "stat"), REAL_STAT(array.blocked ?? "0"));
+  writeFileSync(join(procDir, "vmstat"), REAL_VMSTAT);
+  scenarioEnv.DEPLOY_PROC_DIR = absent
+    // Three readings that cannot be taken at all, which is the state of a box
+    // with no software RAID (this Windows laptop, any non-Synology host). The
+    // arms must report that and keep out of the way, because "cannot see" is not
+    // "unsafe to build".
+    ? join(dir, "no-such-proc")
+    : procDir;
   // A stale lock from a killed run must not decide the next scenario. Bash owns
   // that path, so bash creates and removes it — MSYS /tmp is not Node's /tmp.
   execFileSync("bash", ["-c", "rm -rf /tmp/care-deploy.lock"]);
@@ -964,6 +1074,86 @@ const SCENARIOS = [
       notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
   }],
 
+  // ── W8-W12: the array under the engine ────────────────────────────────────
+  // The latency arm above asks the daemon how fast it is. It cannot see the
+  // 22 Nov mechanism: dockerd sitting in D-state with 53 threads blocked on a
+  // directory lock while md2 — the array /volume1 and therefore /volume1/@docker
+  // live on — had 208-423 operations queued and load1 at 979. The thing that
+  // turns that into a clinic-wide outage is a BUILD, because a build is the
+  // heaviest file churn this box performs and it is the one thing the sanctioned
+  // path chooses to start. These five scenarios are the proof that the deploy
+  // now refuses to add it. The numbers are measured, not invented: calm band
+  // 0-8 queued / load1 2.8-3.7 / D-state single digits; 23 Nov 03:30:17 IST
+  // 2,324 queued while `/api/healthz` was still answering in 2 ms; 22 Nov
+  // 00:20-00:40 IST 67-81 blocked; 22 Nov 01:33:09 IST load1 979.35.
+  ["W8-a-queueing-array-stops-the-build-on-a-fast-engine", {
+    // The docker ps stub is left at its default: the engine answers instantly.
+    // This is the scenario that says the array arm is not decoration — it
+    // refuses a deploy the latency arm would have waved through, which is
+    // exactly the 03:30 IST state on 23 Nov.
+    array: { inflight: "2324" },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "array has 2324 I/Os queued, over the 200",
+            "so nothing is being built",
+            "No image was rebuilt, no container was restarted, no migration was touched"],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      dotenvUnchanged: true,
+      lockAfter: "absent" },
+  }],
+
+  ["W9-a-D-state-storm-is-refused-and-named-as-the-array", {
+    // 67-81 procs_blocked was the 22 Nov 00:30 IST reading, and it is the
+    // signal that says "this is storage, not Docker" — which is why the refusal
+    // has to carry it: an operator phoned at 01:30 with "the daemon is dead"
+    // needs to be told to look at what is queueing, not at dockerd.
+    array: { blocked: "67", load1: "31.40" },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "67 processes are stuck in D-state",
+            "load average is 31.40, over the 25",
+            "The cause is rarely Docker"],
+      notCalls: [BUILD],
+      dotenvUnchanged: true },
+  }],
+
+  ["W10-the-calm-band-builds-and-prints-what-it-read", {
+    // The affirmative side of the new arms, and the field-arithmetic pin: the
+    // number printed must be md2's queue depth (5), not dm-0's (777), not a
+    // member disk's (999), and not sectors-written from another column. Every
+    // decoy in CALM_DISKSTATS is bigger than 200 on purpose, so any of those
+    // mistakes turns this green scenario into a refused deploy.
+    expect: { rc: 0,
+      out: ["array: queue 5, load1 3.10, D-state 0", "DEPLOYMENT COMPLETE"],
+      calls: [BUILD, UP] },
+  }],
+
+  ["W11-an-array-it-cannot-read-is-reported-never-refused", {
+    // "Signal unavailable" must never become "unsafe". On MSYS here, and on any
+    // host without software RAID, the three files simply are not there; a gate
+    // that refused on an empty reading would stop every deploy from a laptop and
+    // every non-Synology box, and a gate that stops working on the happy path is
+    // a gate the clinic overrides. The operator is told it could not see.
+    array: { absent: true },
+    expect: { rc: 0,
+      out: ["array: queue unreadable, load1 unreadable, D-state unreadable",
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"],
+      calls: [BUILD, UP] },
+  }],
+
+  ["W12-a-rehearsal-predicts-the-array-refusal", {
+    // Same contract as W7 and the reason it exists: --check is run from a laptop
+    // and from a terminal at 23:00 to find out whether tonight's deploy would
+    // go ahead. If the array arm only spoke up in the real run, the rehearsal
+    // would say "COMPLETE" and the deploy would then stop.
+    args: ["--check"],
+    array: { inflight: "2324" },
+    expect: { rc: 0,
+      out: ["A real run would STOP right here", "array has 2324 I/Os queued",
+            "REHEARSAL COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED", "DEPLOYMENT COMPLETE"],
+      notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
+
   // ── X: the pinned address this deploy asks for ────────────────────────────
   // docker-compose.override.yml pins each service's address so that no request
   // the ERP makes has to be answered by Docker's embedded DNS. Docker refuses
@@ -1396,6 +1586,73 @@ const MUTANTS = [
                "W2-an-engine-that-never-answers-is-cut-off-not-awaited",
                "W3-an-engine-that-refuses-the-question-is-not-built-on"] },
 
+  // ── The array arms. Eight ways to fake one of these verdicts, and the
+  // scenario that witnesses each: DA1 removes the queue arm's decision; DA2
+  // inverts it so a quiet array is the suspicious one; DA3 reads the WRONG
+  // COLUMN of /proc/diskstats — sectors-written instead of I/Os-in-progress,
+  // which is the exact arithmetic mistake this gate was written to stop making
+  // again, and the decoy fixtures are what catch it; DA4 keeps the reading and
+  // loses the decision for the D-state arm; DA5 turns "cannot see" into
+  // "unsafe", the failure that would stop every laptop and every non-RAID box;
+  // and DA6 drops the arm below the .env stamp, the shape of most real
+  // regressions in a script this size.
+  { id: "DA1", note: "the queue depth is read and printed but never refuses",
+    from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
+    to: "  if false; then", count: 1,
+    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+               "W12-a-rehearsal-predicts-the-array-refusal"] },
+
+  { id: "DA2", note: "the queue arm fires on an IDLE array instead of a queueing one",
+    from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
+    to: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 < b + 0) }\'; then', count: 1,
+    killedBy: ["W10-the-calm-band-builds-and-prints-what-it-read",
+               "W8-a-queueing-array-stops-the-build-on-a-fast-engine"] },
+
+  { id: "DA3", note: "field 10 (sectors written) is read as the queue depth",
+    from: '{ if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }',
+    to: '{ if (seen == 0 || $10 + 0 > m + 0) { m = $10; seen = 1 } }', count: 1,
+    killedBy: ["W10-the-calm-band-builds-and-prints-what-it-read",
+               "W8-a-queueing-array-stops-the-build-on-a-fast-engine"] },
+
+  { id: "DA4", note: "the D-state count is measured and then thrown away",
+    from: '    reason="${reason:+$reason; }${blocked} processes are stuck in D-state',
+    to: '    blocked_said="${reason:+$reason; }${blocked} processes are stuck in D-state', count: 1,
+    killedBy: ["W9-a-D-state-storm-is-refused-and-named-as-the-array"] },
+
+  { id: "DA5", note: "an unreadable reading defaults to a number that refuses",
+    from: '  if [ -n "$blocked" ] && awk -v a="$blocked"',
+    to: '  if awk -v a="${blocked:-999999}"', count: 1,
+    killedBy: ["W11-an-array-it-cannot-read-is-reported-never-refused"] },
+
+  { id: "DA6", note: "the queue arm compares the daemon's latency to the queue ceiling — the right shape, the wrong instrument",
+    from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
+    to: '  if [ -n "$ms" ] && awk -v a="$ms" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then', count: 1,
+    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+               "W12-a-rehearsal-predicts-the-array-refusal"] },
+
+  { id: "DA7", note: "the D-state count is read from /proc/vmstat, which is where it is NOT",
+    // The bug this harness was blind to: the first draft of the arm read vmstat,
+    // which on the clinic NAS has 95 lines and no procs_blocked at all, so the
+    // variable expanded to empty, the gate printed "unreadable", and it refused
+    // nothing forever. Because the harness used to hand the script a per-FILE
+    // seam, it had been supplying a vmstat that DID contain the line, and every
+    // scenario passed. This mutant is only expressible now that the script picks
+    // the file itself out of a directory of real bodies.
+    from: 'blocked="$(awk \'/^procs_blocked[[:space:]]/ { print $2 }\' "$PROC_DIR/stat" 2>/dev/null',
+    to:   'blocked="$(awk \'/^procs_blocked[[:space:]]/ { print $2 }\' "$PROC_DIR/vmstat" 2>/dev/null', count: 1,
+    killedBy: ["W9-a-D-state-storm-is-refused-and-named-as-the-array",
+               "W10-the-calm-band-builds-and-prints-what-it-read"] },
+
+  { id: "DA8", note: "the first md* line is taken as the array instead of the busiest one",
+    // On the NAS the volumes are md1 (system) and md122 (volume1) and a build
+    // writes into md122, so "the md device the array is on" cannot be whichever
+    // one /proc lists first. md0 is listed before md2 in both fixtures, so this
+    // mutant reads a quiet 1 and lets the storm through.
+    from: '{ if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }',
+    to:   '{ if (seen == 0) { m = $12; seen = 1 } }', count: 1,
+    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+               "W12-a-rehearsal-predicts-the-array-refusal"] },
+
   // ── X: the pinned address the deploy asks for ──────────────────────────────
   // The static-addressing gate. Docker refuses a pinned address on a network
   // it allocated itself, and compose removes the running api and web before it
@@ -1439,6 +1696,27 @@ describe("deploy.sh static validation", () => {
     const first = raw.toString("utf8").split("\n")[0];
     expect(first.startsWith("#!"), "deploy.sh has no shebang").toBe(true);
     expect(/bash/.test(first), `deploy.sh is not run by bash: ${first}`).toBe(true);
+  });
+
+  it("reads the D-state count out of the file that really carries it", () => {
+    // Measured on the clinic NAS, 2026-11-23 08:43-08:49 IST: `/proc/stat` line
+    // 11 is `procs_blocked 1`, and `/proc/vmstat` — 95 lines — has no
+    // `procs_blocked` anywhere. The first draft of the arm read vmstat, so on the
+    // one box this gate exists for it expanded to empty, printed "unreadable",
+    // and refused nothing forever.
+    //
+    // Mutant DA7 proves which file the script picks once a `/proc` directory is
+    // named for it. It cannot prove what the script assumes when nobody names
+    // one — and on the NAS nobody does; `DEPLOY_PROC_DIR` is a test seam, not a
+    // setting — so the default itself has to be pinned here, in text, against the
+    // measurement above.
+    const src = readFileSync(DEPLOY, "utf8");
+    expect(src.includes('PROC_DIR="${DEPLOY_PROC_DIR:-/proc}"'),
+      "the proc seam must default to /proc, not to a path only a test would set").toBe(true);
+    expect(src.includes('"$PROC_DIR/stat"'),
+      "procs_blocked lives in /proc/stat").toBe(true);
+    expect(src.includes('VMSTAT_PATH') || src.includes('$PROC_DIR/vmstat'),
+      "the vmstat read is back: procs_blocked is not in /proc/vmstat").toBe(false);
   });
 
   it("has its stubs, LF-normalized and non-empty", () => {
@@ -1513,6 +1791,12 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     // nothing was proven about it.
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
-    expect(MUTANTS.length).toBe(65);
+    // Derived, never remembered. A hardcoded total goes stale the moment a
+    // mutant is added — measured 2026-11-23, the list had grown to 71 and this
+    // one line failed the whole 445 s battery although every mutant had been
+    // killed. `lines` only grows for a mutant that was BOTH applied to the bytes
+    // and run against its named scenarios, so this still catches a mutant that
+    // silently stopped executing, which is the thing a count is for.
+    expect(lines.length, "mutants executed vs. mutants listed").toBe(MUTANTS.length);
   }, BATTERY_TIMEOUT_MS);
 });
