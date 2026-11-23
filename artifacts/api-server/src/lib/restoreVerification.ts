@@ -397,7 +397,7 @@ export function evaluateBackupFile(stats: { exists: boolean; sizeBytes: number }
 }
 
 export async function runRestoreVerification(
-  opts: { backupPath?: string; ranBy?: string } = {},
+  opts: { backupPath?: string; ranBy?: string; sourceLabel?: string } = {},
 ): Promise<RestoreVerificationResult> {
   const startedAt = Date.now();
   const steps: RestoreVerificationStep[] = [];
@@ -435,6 +435,19 @@ export async function runRestoreVerification(
       }
       backupPath = fresh;
     }
+
+    // 0b. WHAT this run is evidence about. A green check over a fresh dump proves
+    // the restore tooling; only a stored artifact proves the file the backup
+    // scheduler wrote can actually be restored. Recorded as a step so the
+    // radiology_ops_checks row carries its own provenance.
+    step(
+      "artifact_source",
+      true,
+      opts.sourceLabel
+        ?? (opts.backupPath
+          ? `explicitly supplied path ${opts.backupPath}`
+          : "NO stored backup artifact was available — verified a fresh pg_dump of the live database"),
+    );
 
     // 1-2. Exists + non-empty.
     const stat = await fs.stat(backupPath).catch(() => null);
