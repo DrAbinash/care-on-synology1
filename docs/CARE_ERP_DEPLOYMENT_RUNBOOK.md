@@ -901,4 +901,80 @@ scenarios notice. ~60 s:
 node node_modules/vitest/vitest.mjs run scripts/dockerDaemonProbe.test.mjs --no-file-parallelism
 ```
 
+## 17. The freshness gate — what the "Backup Dumps" light reads
+
+My Daily Summary has a street light called **Backup Dumps**, in the backup group beside
+**Backup** and **Backup Verify**. It answers a question those two cannot: *is there a dump on
+this box at all, and is anybody still making it?*
+
+**Backup** (`backup.age`) reads CARE's own backup ledger — the table the job that fails is the
+job that writes. **Backup Verify** (`backup.restore_verified`) reads the last restore someone
+chose to run. Measured 2026-11-23: the host-side producer `erp-backup-runner` had sat
+`Exited(130)` since 19 Nov 17:23, and both of those stayed green the whole time, along with
+Duplicati's own `Errors: []` on both destinations and the runner's compose healthcheck — a
+stopped container is never health-checked. Duplicati faithfully shipped a four-day-old database
+to two off-box copies and reported success doing it. Every alert email on this box is refused
+by Gmail since 17 Nov, so nothing rang.
+
+The gate is therefore a **bystander in another container**: `erp-backup-freshness`, which holds
+no credentials, opens no database connection and mounts `/volume1/docker/ERP-BACKUPS`
+read-only. Every `FRESHNESS_INTERVAL_MINUTES` (compose default 30) it checks each app in
+`FRESHNESS_APPS` (default `care hope`) for a newest `*.dump` that is non-empty, younger than
+`FRESHNESS_MAX_AGE_HOURS` (default 26) and has its `.sha256` beside it. Its exit code is the
+verdict, so DSM Container Manager shows an **Unhealthy tile** — the only alert channel on this
+box that actually works.
+
+It then renames the same verdict into `/volume1/docker/care-deploy-logs/backup-freshness-state`
+as `key=value` lines. That is the directory §16 already describes and `care-api` already mounts
+**read-only**, so this ships with no compose change to CARE, no new secret, and no socket in
+the container — and CARE can read the verdict that judges its own backups but can never write
+it. The write is temp-file + `mv`, so the API never reads a half-written record, and a failed
+write never changes the exit code: the tile and the file cannot disagree.
+
+```
+at=1795409998
+rc=0
+limit_hours=26
+care=fresh
+care_age_hours=1
+hope=fresh
+hope_age_hours=1
+```
+
+`ops.backup_freshness` reads it the same way the Docker Daemon light reads its probe. The
+producer is deliberately **not** in this repository: it lives with the rest of the backup stack
+in `/volume1/docker/erp-backup-infrastructure`, on the box that holds the dumps, and the file
+above is the only contract between the two.
+
+| record | light | why |
+|---|---|---|
+| no deploy-logs directory at all | grey **SKIPPED** | a dev box or CI is not a clinic with dead backups |
+| directory mounted, no readable record | amber **UNKNOWN** | the gate never finished a pass, or its `/deploylogs` bind is missing |
+| no record newer than 90 min (3 × the 30-min interval) | red **FAIL** | a stopped *bystander* — the same silence as the 19 Nov cause |
+| `care=stale / no-dump / empty / no-hash / unreadable` | red **FAIL** | the producer broke; each verdict gets its own sentence and fix |
+| `care=fresh` but `rc=1` (another app breached) | amber **WARNING** | CARE's data is safe today; the box is not |
+| `care=fresh`, `rc=0` | green **PASS** | with the limit quoted and what it does not prove |
+
+Staleness outranks the verdicts, as it does for the guard and daemon lights: a record nobody
+refreshed is a claim about the past, and for this light the silence *is* the incident.
+
+**Check it by hand**, as `abinash` on the NAS:
+
+```sh
+cat /volume1/docker/care-deploy-logs/backup-freshness-state
+bash -l -c "docker ps -a --filter name=erp-backup-freshness --format '{{.Status}}'"
+bash -l -c "docker exec erp-backup-freshness sh /scripts/freshness.sh"; echo "gate-exit=$?"
+bash -l -c "docker exec -e BACKUP_ROOT=/backups erp-backup-runner sh -lc 'ls -1t /backups/care/database/intraday/*.dump | head -1 | xargs ls -l'"
+```
+
+The last two must agree; if the tile is Healthy but the file is old, the loop died inside the
+container and the healthcheck is not watching it.
+
+**Honest limit.** This light proves that a fresh, hashed dump *exists on the NAS*. It does not
+prove a copy left the box — the gate sees only the dump tree, and Duplicati's own job list is
+not readable from CARE (its API answers 401 to every attempt from here). The console link for
+that is on **Backup & Replication**, set in Settings → Clinic Info → Backup console URL.
+`-1` in `<app>_age_hours` means there was no file to time, which the parser keeps distinct from
+0: absence is not freshness.
+
 

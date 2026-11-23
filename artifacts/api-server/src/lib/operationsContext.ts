@@ -18,9 +18,11 @@ import {
   DEFAULT_THRESHOLDS,
   parseGuardState,
   parseDaemonState,
+  parseBackupFreshnessState,
   type OpsCtx,
   type OpsGuardState,
   type OpsDaemonState,
+  type OpsBackupFreshnessState,
   type ProbeFn,
   type ProbeResult,
   type QueryFn,
@@ -247,6 +249,31 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
       }
     : null;
 
+  // The bystander freshness gate's verdict, through the SAME read-only bind as
+  // the two records above — so this ships without a docker-compose.yml change.
+  // Its producer is a container, not a crontab line: the gate renames its
+  // record into the directory every pass, and CARE's side of the mount is
+  // read-only, which is what makes the light something the API cannot quietly
+  // rewrite when its own backup job is the thing that died.
+  // Separate directory test again, for the same reason as the daemon light.
+  const backupFreshnessFile =
+    env.CARE_BACKUP_FRESHNESS_STATE || "/volume1/docker/care-deploy-logs/backup-freshness-state";
+  let backupFreshnessDirPresent = false;
+  try {
+    backupFreshnessDirPresent = statSync(dirname(backupFreshnessFile)).isDirectory();
+  } catch {
+    backupFreshnessDirPresent = false;
+  }
+  const backupFreshness = backupFreshnessDirPresent
+    ? (): OpsBackupFreshnessState | null => {
+        try {
+          return parseBackupFreshnessState(readFileSync(backupFreshnessFile, "utf8"));
+        } catch {
+          return null;
+        }
+      }
+    : null;
+
   return {
     now: input.now,
     mode: input.mode,
@@ -273,6 +300,7 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
     diskFree,
     guardState,
     daemonState,
+    backupFreshness,
     thresholds: DEFAULT_THRESHOLDS,
   };
 }
