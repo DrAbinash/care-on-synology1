@@ -209,8 +209,13 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 #     stamps inside a row are 6, 7, 19 and 20 s apart, so read its MB columns as
 #     nominal; `in_flight` is a single read of a counter and is exact):
 #       highest value that stayed under the ceiling while the API was still
-#       answering 200: 147 — 23 Nov 07:30:41 IST, 689.1 MB read in the
-#       6 s window, `/api/healthz` 200 in 2 ms
+#       answering 200, counted to the same 23 Nov 15:15:00 IST instant every
+#       census below is cut at: 147 — 23 Nov 07:30:41 IST, 689.1 MB read in the
+#       6 s window, `/api/healthz` 200 in 2 ms. That instant is load-bearing
+#       here and not tidiness: the first row after it to beat that peak is 151
+#       at 23 Nov 16:30:21 IST, healthz still 200 in 2 ms, and a superlative
+#       over a file the sampler is still appending to rots without telling
+#       anyone that it has.
 #       storms: 203 (30 Oct 20:31:57 IST, healthz 200 in 89 ms), 221 (23 Nov
 #       04:30:28 IST, healthz 200 in 3 ms) and 2,324 (23 Nov 03:30:23 IST,
 #       466.8 MB written across its 7 s window, healthz 200 in 2 ms)
@@ -229,8 +234,9 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 #     sample wide, and the 53-second band above is what such a burst looks like.
 #     Set the instruments side by side, because the arithmetic is not
 #     comfortable. This census is cut at 23 Nov 15:15:00 IST — an instant later
-#     than every row this block names, the newest of them 15:01:15 IST, and
-#     named because two of these five files are still being written: a file
+#     than every row the counts below are taken from, the newest of them
+#     15:01:15 IST, and named because two of these five files are still being
+#     written: a file
 #     that is still growing can only be counted at a stated instant, and a
 #     ceiling defended by a count that silently rots is not defended. Cut that
 #     way, 908 rows across the five field-12 instruments carry a queue reading
@@ -454,8 +460,9 @@ DAEMON_PROCS_BLOCKED_MAX="${DEPLOY_PROCS_BLOCKED_MAX:-20}"
 # and a window as long as two of them, the 21 s from either run's first sample
 # to the one after its second, reads sustained pressure as a plain drain. The
 # shipped draft of this block guessed the same figure without any series
-# behind it ("a second reading ~10 s later", at the commit this branch sits
-# on), so the agreement is luck rather than corroboration; what changed is
+# behind it ("a second reading ~10 s later", in cb44e7441, the deploy.sh this
+# branch replaces), so the agreement is luck rather than corroboration; what
+# changed is
 # that the number is now read off tmp/field12-dense.csv's own step. It is
 # slept ONLY when the queue leg is the sole reason a deploy would stop: if the
 # load or D-state leg
