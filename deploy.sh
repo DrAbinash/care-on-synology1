@@ -164,23 +164,72 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 # The latency arm above measures the daemon's ANSWER. It cannot see the cause:
 # dockerd blocks in D-state on a directory lock while the storage underneath it
 # is queueing, and the thing that turns a queueing array into a daemon that does
-# not serve is a build. Three instantaneous readings separate the two states on
-# this box by 10x-100x, all measured from 1,034 five-minute samples plus the
-# 22-23 Nov overnight watch:
+# not serve is a build. Three readings separate the two states. Every band below
+# names the file and the instrument it came from, because two of these counters
+# have been quoted here from the wrong instrument, and a ceiling built on a
+# number that only ever grows is a ceiling nobody can defend.
 #
-#   queue depth on the RAID array (md*/stat field 9, = diskstats field 12):
-#     calm 0-8 · 23 Nov 03:30:17 IST write storm 2,324
-#   1-minute load average (4 CPUs):
-#     calm 2.8-3.7 · 22 Nov 01:33:09 IST 979.35 · a benign 23 Nov 04:30 spike 12.79
-#   procs_blocked (threads sitting in D-state):
-#     calm single digits · 22 Nov 00:20-00:40 IST 67-81, and the wedged dockerd
-#     itself held 53 flat threads
+# All three are read by daemon_probe() below. The clinic-hours band was captured
+# on the NAS with the SAME awk expression the gate uses, so it is this instrument
+# and not an approximation of it (15 samples 8 s apart, 23 Nov 09:04:30-09:06:22
+# IST, while a host-side `/erp/` probe answered 200 in 0.3-0.4 ms in every sample
+# but the first, which took 86 ms):
 #
-# The ceilings sit deliberately below the storms and far above the calm band:
-# 23 Nov 03:30 IST was healthy enough that `/api/healthz` answered in 2 ms, and
-# it is still a minute a build must not start in. `md2` util is NOT one of these
-# signals — it reads 97-100% in every sample including calm ones, so a gate
-# keyed on it is permanently red and teaches the operator to override gates.
+#   queue depth — `/proc/diskstats` field 12 ("I/Os currently in progress", NF is
+#   14 on this box's md lines), the busiest md* device, instantaneous:
+#     clinic hours today: 1,1,1,2,50,151,2,1,4,2,2,1,1,1,1 → peak 151
+#     30 Oct - 23 Nov, 50 six-second-window samples of the same field
+#     (tmp/nas-io-watch.csv; tmp/nas-io-sample.sh:44 emits s[2,12], which is
+#     field 12 of the md2 line, so the two instruments are the same one):
+#       highest ordinary value 147 — 23 Nov 07:30:41 IST, 689 MB read in the
+#       6 s window, `/api/healthz` 200 in 2 ms
+#       storms: 203 (30 Oct 20:31:57 IST, healthz 200 in 89 ms), 221 (23 Nov
+#       04:30:28 IST, healthz 200 in 3 ms) and 2,324 (23 Nov 03:30:23 IST,
+#       466.8 MB written in 6 s, healthz 200 in 2 ms)
+#       187 (30 Oct 21:01:10 IST) is the other half of the same fact: that
+#       minute was returning 502 in 5.3 s. High queue and a dead daemon are
+#       correlated but neither implies the other at a single instant, which is
+#       why the arm reads all three and names whichever it saw.
+#   1-minute load average — `/proc/loadavg` field 1, over 1,034 five-minute
+#   samples, 18-22 Nov (tmp/storm-20261122-0203.csv): median 3.47, 95th 14.84,
+#   99th 635.87, max 979.35 at 22 Nov 01:33:09 IST. Clinic hours today 2.92-5.61
+#   (5.61 at 09:17:52 IST, with `/erp/` answering in 0.36 ms).
+#   A high load on its own is not the stall, and the same file proves it: of the
+#   37 samples above the load ceiling, nine had `docker ps` answering in 19-69 ms
+#   — at 22 Nov 01:00 and 01:05 IST load1 was 83.08 and 87.64 while md2's
+#   interval-average queue sat at 48.93 and 76.86, both under that series' own
+#   95th percentile of 87.04. So the refusal names the reading that fired and
+#   never asserts a cause it did not measure.
+#   threads in D-state — `/proc/stat` line 11, `procs_blocked`: 0-3 across the
+#   clinic-hours samples above, 0-6 (max 6) across the 52 post-wedge night
+#   samples 22 Nov 02:03-06:35 IST (tmp/nas-samples-2211b.csv, whose own
+#   `procsBlocked` column is this same file). An earlier draft of this comment
+#   quoted "67-81" here: that column was `blockedRecs`, a cumulative
+#   `dmesg | grep -c 'blocked for more than'` count (tmp/probe-current.sh:103),
+#   which only ever grows and says nothing about the instant you deploy in.
+#
+# The margins, stated rather than claimed. 25 is above 997 of the 1,034 load
+# samples and sits in a real gap — the nearest ordinary values underneath it are
+# 20.01 and 20.97, and the 37 above it are the 21 and 22 Nov overnight storms,
+# not a band the box lives in. 20 for D-state is 3.3x the worst value this
+# counter has been seen to hold here. 200 for the queue is the tightest of the
+# three (against a routine peak of 151) and is the first thing to re-measure if
+# this ever refuses a deploy that looked healthy. All three are instantaneous, so
+# one noisy eight-second window can stop a build; the cost of that is a re-run
+# five minutes later, against the cost of the opposite mistake, which was the
+# 22 Nov outage.
+#
+# There is a better-separated form of the queue signal: the interval AVERAGE
+# (iostat's aqu_sz, = ms_doing_io delta over elapsed). Over the same 1,034
+# samples it is median 6.14, 95th 87.04, 99th 298.18, max 2,320.19 — and it
+# crosses 200 in 21 of them, so it is NOT automatically safer than the
+# instantaneous reading and its ceiling has to be chosen from that distribution
+# rather than copied from the 200 above. It needs two samples, so it is the next
+# iteration and not this one.
+#
+# `md2` %util is not one of these signals: over those 1,034 samples it is median
+# 98.4, 95th 100, max 100.2 — permanently red, including every calm minute, and a
+# permanently red gate is a gate the operator learns to override.
 DAEMON_MD_INFLIGHT_MAX="${DEPLOY_MD_INFLIGHT_MAX:-200}"
 DAEMON_LOAD1_MAX="${DEPLOY_LOAD1_MAX:-25}"
 DAEMON_PROCS_BLOCKED_MAX="${DEPLOY_PROCS_BLOCKED_MAX:-20}"

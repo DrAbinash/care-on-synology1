@@ -307,8 +307,10 @@ function evaluate(script, name, opts, subdir) {
   // The array arms. Same seam argument as DEPLOY_MEMINFO_PATH, but sharper: a
   // Linux CI runner HAS /proc/diskstats, /proc/loadavg and /proc/stat, and what
   // they say there is a fact about the runner and not about this clinic. So every
-  // scenario is handed a CALM box by default — the measured calm band (queue 5 of
-  // 0-8, load1 3.10 of 2.8-3.7, procs_blocked 0) — and an array-pressure scenario
+  // scenario is handed a CALM box by default — queue 5, load1 3.10, procs_blocked
+  // 0, each inside what was measured on the clinic NAS during clinic hours on
+  // 23 Nov with the gate's own awk (queue 1-151, load1 2.92-5.61, D-state 0-3,
+  // while `/erp/` answered 200 in under 0.5 ms) — and an array-pressure scenario
   // replaces the one reading it cares about. Without this the suite's verdict
   // would depend on how loaded the runner happened to be, which is how a good
   // gate earns a reputation for lying.
@@ -1076,16 +1078,18 @@ const SCENARIOS = [
 
   // ── W8-W12: the array under the engine ────────────────────────────────────
   // The latency arm above asks the daemon how fast it is. It cannot see the
-  // 22 Nov mechanism: dockerd sitting in D-state with 53 threads blocked on a
-  // directory lock while md2 — the array /volume1 and therefore /volume1/@docker
-  // live on — had 208-423 operations queued and load1 at 979. The thing that
-  // turns that into a clinic-wide outage is a BUILD, because a build is the
-  // heaviest file churn this box performs and it is the one thing the sanctioned
-  // path chooses to start. These five scenarios are the proof that the deploy
-  // now refuses to add it. The numbers are measured, not invented: calm band
-  // 0-8 queued / load1 2.8-3.7 / D-state single digits; 23 Nov 03:30:17 IST
-  // 2,324 queued while `/api/healthz` was still answering in 2 ms; 22 Nov
-  // 00:20-00:40 IST 67-81 blocked; 22 Nov 01:33:09 IST load1 979.35.
+  // 22 Nov mechanism: dockerd blocked on a directory lock while md2 — the array
+  // /volume1 and therefore /volume1/@docker live on — ran an interval-average
+  // queue depth of 53-424 and `docker ps` took 1,190-61,380 ms across 01:11-01:36
+  // IST, with load1 reaching 979.35 at 01:33:09 (tmp/storm-20261122-0203.csv).
+  // The thing that turns that into a clinic-wide outage is a BUILD, because a
+  // build is the heaviest file churn this box performs and it is the one thing
+  // the sanctioned path chooses to start. These five scenarios are the proof
+  // that the deploy now refuses to add it. The ceilings they straddle are the
+  // measured ones (deploy.sh names each band and the file it came from); a
+  // scenario's own reading is chosen to sit above or below a ceiling rather than
+  // transcribed from a minute, because the point of these five is what the
+  // script DOES with a reading, which has to be expressible at any value.
   ["W8-a-queueing-array-stops-the-build-on-a-fast-engine", {
     // The docker ps stub is left at its default: the engine answers instantly.
     // This is the scenario that says the array arm is not decoration — it
@@ -1102,10 +1106,15 @@ const SCENARIOS = [
   }],
 
   ["W9-a-D-state-storm-is-refused-and-named-as-the-array", {
-    // 67-81 procs_blocked was the 22 Nov 00:30 IST reading, and it is the
-    // signal that says "this is storage, not Docker" — which is why the refusal
-    // has to carry it: an operator phoned at 01:30 with "the daemon is dead"
-    // needs to be told to look at what is queueing, not at dockerd.
+    // 67 is a stress value, not a transcription: `/proc/stat` `procs_blocked`
+    // has only ever been seen at 0-3 in clinic hours here and 0-6 across the 52
+    // post-wedge night samples (tmp/nas-samples-2211b.csv, whose `procsBlocked`
+    // column is that same line — tmp/probe-current.sh:144). The "67-81" figure
+    // an earlier draft of this file quoted as a 22 Nov reading was `blockedRecs`,
+    // a cumulative `dmesg | grep -c` count that only grows. What this scenario
+    // actually pins is the refusal's WORDING, and that is the part an operator
+    // needs: phoned at 01:30 with "the daemon is dead", the log has to say the
+    // cause is rarely Docker and name what is queueing, not point at dockerd.
     array: { blocked: "67", load1: "31.40" },
     expect: { rc: 1,
       out: ["✗ DEPLOYMENT STOPPED", "67 processes are stuck in D-state",
