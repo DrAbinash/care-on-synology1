@@ -55,21 +55,29 @@ const STUB_SRC = join(HERE, "deployScriptStubs");
 const STUB_NAMES = ["git", "docker", "curl"];
 const SEP = process.platform === "win32" ? ";" : ":";
 
-// A scenario is 0.5–4.1 s and the whole file 218 s measured here on 2026-11-13
-// (134–168 s before the readiness gate existed; the difference is one deliberate
-// 60 s kill window on the deadline mutant, which cannot terminate any other way).
-// Both caps sit far above that so a loaded CI box cannot turn a green script into a
+// Measured here on 2026-11-23 (tmp/behav-run-2311h.log, 81 tests, 1,142 s for
+// the file): a scenario runs 0.8–8.2 s, and the one outlier is V1 at 25.0 s,
+// which injects a delay and then waits for the downtime figure to land. Both
+// caps sit far above that so a loaded CI box cannot turn a green script into a
 // timeout.
 const SCENARIO_TIMEOUT_MS = 90_000;
-// The 600 s below is the battery's own clock, and on 2026-11-23 it became the
-// failure it is supposed to prevent: with 79 mutants the loop had run 781 s here
-// without printing its ledger, so the file reported "Test timed out" while every
-// one of the 80 behaviour tests had passed. A cap that fires on a healthy suite is
-// worse than no cap, because nobody reads red CI as "green apart from the clock".
-// CI is cheaper per spawn — 445 s for 71 mutants on Linux, so roughly 500 s for 79
-// — and 500 s inside 600 s is 100 s of headroom on a list that grows whenever a
-// protection is added. 20 min buys that list room to grow and still sits under the
-// 35-minute Vitest step cap (ci.yml:216) that the whole suite shares.
+// The battery's own clock, and the old 600 s cap became precisely the failure a
+// cap is supposed to prevent. Measured 2026-11-23: 85 mutants took 780.6 s on
+// this box, so tmp/mutant-battery-116.log reported "Test timed out in 600000ms"
+// at line 2060 of a run whose own ledger had just printed every mutant killed —
+// the loop's spawns are synchronous, so the timeout could only be recorded after
+// the work finished, which is how a green suite came to look red.
+//
+// Cost per mutant is not one number, and that is what decides the headroom: the
+// same 85 mutants were killed in 696 s, 779 s and 786 s
+// (tmp/behav-run-2311f.log, tmp/behav-run-2311h.log, tmp/mutant-battery-116b.log)
+// ≈ 8-9 s each — and tmp/behav-run-2311g.log at 735 s is left out of that range
+// only because it ended red on a surviving mutant, not because it was cheaper.
+// Against 116 s for 60 mutants on CI's Linux runner (tmp/job-1420-tests.log)
+// ≈ 2 s each. So 20 min is ~1.5x the slowest healthy run on the box that can
+// make it fire, leaves room for about 45 more mutants at this box's rate, and is
+// nowhere near reachable on CI inside the 35-minute Vitest step cap (ci.yml:216)
+// that the whole suite shares.
 // Real hangs are caught a long way below this: every child deploy.sh process is
 // killed at SCENARIO_KILL_MS, which is the leg that fires when a sleep is left
 // unpinned, because execFileSync blocks the thread and a per-test timer cannot.
@@ -1372,6 +1380,33 @@ const SCENARIOS = [
       notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
   }],
 
+  ["W13-a-a-slow-but-legal-engine-must-not-put-words-in-the-queue-arm", {
+    // This scenario exists because the two that named mutant DA6 could only
+    // catch it by luck. DA6 keeps the queue arm's shape and swaps its
+    // instrument for `$ms`, the daemon's answer time, compared against the
+    // queue ceiling of 200. W8-a and W12-a leave the engine at its default —
+    // an instant answer — so whether the mutant fired depended on whether this
+    // box spent more than 200 ms spawning the stub. Measured: the 16:03-16:20
+    // IST battery killed DA6, the 16:21-16:39 IST battery (tmp/behav-run-2311g.log)
+    // reported it SURVIVED with an empty killed-by list, and the two runs'
+    // deploy.sh differ by one comment line and nothing else. A proof that
+    // depends on scheduler luck is not a proof.
+    //
+    // Pinned instead: `ps.sleep` 0.9 is comfortably over the 200 ms the queue
+    // ceiling turns into for the mutant, and comfortably under the 5,000 ms the
+    // latency arm refuses at, so the real script must reach the build and say
+    // nothing about a queue. The array is the calm fixture (md2 field 12 = 5),
+    // which means DA6 can only enter its arm, sleep the confirmation interval,
+    // and then print a sentence accusing an array of holding 5 I/Os — plus a
+    // "queue 5 then 5" reading it never earned. Those words are the failure.
+    state: { "ps.sleep": "0.9" },
+    expect: { rc: 0,
+      out: ["Docker engine answered", "array: queue 5,", "DEPLOYMENT COMPLETE"],
+      notOut: ["I/Os queued", "burst already draining", "queue 5 then",
+               "✗ DEPLOYMENT STOPPED"],
+      calls: [BUILD, VERIFY, UP] },
+  }],
+
   // ── X: the pinned address this deploy asks for ────────────────────────────
   // docker-compose.override.yml pins each service's address so that no request
   // the ERP makes has to be answered by Docker's embedded DNS. Docker refuses
@@ -1812,8 +1847,10 @@ const MUTANTS = [
   // again, and the decoy fixtures are what catch it; DA4 keeps the reading and
   // loses the decision for the D-state arm; DA5 turns "cannot see" into
   // "unsafe", the failure that would stop every laptop and every non-RAID box;
-  // and DA6 drops the arm below the .env stamp, the shape of most real
-  // regressions in a script this size.
+  // and DA6 reads the daemon's answer time where the array's queue depth lives
+  // — a swap that is invisible unless a scenario pins an engine that answers
+  // slowly over an idle array, which is W13-a (see the note there for why the
+  // two scenarios that used to name it could only catch it by scheduler luck).
   { id: "DA1", note: "the queue depth is read and printed but never refuses",
     from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
     to: "  if false; then", count: 1,
@@ -1845,7 +1882,10 @@ const MUTANTS = [
   { id: "DA6", note: "the queue arm compares the daemon's latency to the queue ceiling — the right shape, the wrong instrument",
     from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
     to: '  if [ -n "$ms" ] && awk -v a="$ms" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then', count: 1,
-    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+    // W13-a is the load-independent witness; W8-a/W12-a only fire when the
+    // default stub answers under 200 ms, which this box does not guarantee.
+    killedBy: ["W13-a-a-slow-but-legal-engine-must-not-put-words-in-the-queue-arm",
+               "W8-a-queueing-array-stops-the-build-on-a-fast-engine",
                "W12-a-rehearsal-predicts-the-array-refusal"] },
 
   { id: "DA7", note: "the D-state count is read from /proc/vmstat, which is where it is NOT",
@@ -2108,11 +2148,13 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
     // Derived, never remembered. A hardcoded total goes stale the moment a
-    // mutant is added — measured 2026-11-23, the list had grown to 71 and this
-    // one line failed the whole 445 s battery although every mutant had been
-    // killed. `lines` only grows for a mutant that was BOTH applied to the bytes
-    // and run against its named scenarios, so this still catches a mutant that
-    // silently stopped executing, which is the thing a count is for.
+    // mutant is added, and it already did: tmp/deploy-harness-array.log ends in
+    // "AssertionError: expected 71 to be 65" — the list had grown to 71 mutants
+    // while this line still said 65, so a 444.7 s battery that had killed every
+    // one of them reported red over its own count. `lines` only grows for a
+    // mutant that was BOTH applied to the bytes and run against its named
+    // scenarios, so this still catches a mutant that silently stopped executing,
+    // which is the thing a count is for.
     expect(lines.length, "mutants executed vs. mutants listed").toBe(MUTANTS.length);
   }, BATTERY_TIMEOUT_MS);
 });
