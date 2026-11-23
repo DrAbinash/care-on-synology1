@@ -286,7 +286,10 @@ suite("PR-I3 reconcileResults fair progress (real PostgreSQL)", () => {
       [`${MARKER}%`],
     );
     expect(dupes.rows).toEqual([]);
-  });
+    // 150 seeded referrals and three full passes: measured at 5045 ms locally against
+    // the default 5000 ms, and its abandonment is what left rows alive for R2/R3's
+    // clearAll to hit a foreign key.
+  }, 60_000);
 
   it("R2 — completed referrals do not occupy the window and starve a new one", async () => {
     // The clinic's real steady state: a large history of referrals that were
