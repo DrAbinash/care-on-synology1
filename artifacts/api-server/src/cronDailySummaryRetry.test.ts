@@ -54,8 +54,15 @@ describe("cron.ts daily-summary retry wiring", () => {
   });
 
   it("keeps the manual door ungated: runDailySummary never passes a slot, so no window applies", () => {
-    const manual = cronSource.slice(cronSource.indexOf("export async function runDailySummary"));
-    expect(manual.slice(0, 200)).toContain("scheduled: false");
-    expect(manual.slice(0, 200)).not.toContain("logFailure");
+    const start = cronSource.indexOf("export async function runDailySummary");
+    expect(start, "the manual door must exist in cron.ts").toBeGreaterThan(-1);
+    // The wrapper ends where fireDailySummary begins, so this is exactly the manual call — a fixed
+    // character window here would silently include or exclude its argument list.
+    const end = cronSource.indexOf("async function fireDailySummary", start);
+    expect(end).toBeGreaterThan(start);
+    const manual = cronSource.slice(start, end);
+    expect(manual).toContain("scheduled: false");
+    expect(manual).not.toContain("logFailure");
+    expect(manual).not.toContain("summaryAttemptGate");
   });
 });
