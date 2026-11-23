@@ -20,6 +20,43 @@ export interface ApiError extends Error {
   isValidation?: boolean;
 }
 
+/**
+ * The Postgres verdict worth keeping, and nothing that can carry a row's values:
+ * `detail`, `hint`, `where` and `internalQuery` quote actual data (a foreign-key
+ * failure names the offending key), and this repo's logs are a docker json-file on
+ * shared storage. `code` + `table` + `constraint` identify the fault without it.
+ */
+const CAUSE_FIELDS = ["severity", "code", "table", "constraint"] as const;
+
+/**
+ * Flatten the cause chain into plain objects.
+ *
+ * An `Error` has non-enumerable `message`/`stack`, so passing `err.cause` straight
+ * into a log field serialises to `{}` — pino only unwraps errors under the `err`
+ * key. Every 500 this handler logged between 08:00 and 18:00 IST on 23 Nov carried
+ * `"cause":{}`, which is why the array-stall outage could not be named from the API
+ * log alone. Depth is bounded so a pathological chain cannot make the line huge.
+ */
+export function describeCauseChain(err: unknown, maxDepth = 3): Record<string, unknown>[] {
+  const chain: Record<string, unknown>[] = [];
+  let current = (err as { cause?: unknown } | null)?.cause;
+  for (let depth = 0; current && depth < maxDepth; depth++) {
+    if (current instanceof Error) {
+      const described: Record<string, unknown> = { name: current.name, message: current.message };
+      for (const field of CAUSE_FIELDS) {
+        const value = (current as unknown as Record<string, unknown>)[field];
+        if (typeof value === "string" && value.length > 0) described[field] = value;
+      }
+      chain.push(described);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      chain.push({ name: null, message: typeof current === "string" ? current : null });
+      break;
+    }
+  }
+  return chain;
+}
+
 export function errorHandler(
   err: ApiError,
   _req: Request,
@@ -52,7 +89,7 @@ export function errorHandler(
   logger.error({
     message: err.message,
     stack: err.stack,
-    cause: (err as any).cause ?? null,
+    causes: describeCauseChain(err),
     status,
     bodyParserType: bodyParserType ?? null,
     url: _req.originalUrl,
@@ -68,7 +105,7 @@ export function errorHandler(
   if (!isProd) {
     response.detail = err.message;
     response.stack = err.stack;
-    response.cause = (err as any).cause?.message ?? (err as any).cause ?? null;
+    response.causes = describeCauseChain(err);
   }
 
   res.status(status).json(response);
