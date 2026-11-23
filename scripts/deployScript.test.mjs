@@ -38,7 +38,7 @@
 //   node node_modules/vitest/vitest.mjs run scripts/deployScript.test.mjs --no-file-parallelism
 // Two runs of this file must not overlap: the script's lock path is machine-global.
 // ============================================================================
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
   writeFileSync,
@@ -55,13 +55,33 @@ const STUB_SRC = join(HERE, "deployScriptStubs");
 const STUB_NAMES = ["git", "docker", "curl"];
 const SEP = process.platform === "win32" ? ";" : ":";
 
-// A scenario is 0.5–4.1 s and the whole file 218 s measured here on 2026-11-13
-// (134–168 s before the readiness gate existed; the difference is one deliberate
-// 60 s kill window on the deadline mutant, which cannot terminate any other way).
-// Both caps sit far above that so a loaded CI box cannot turn a green script into a
+// Measured here on 2026-11-23 (tmp/behav-run-2311h.log, 81 tests, 1,142 s for
+// the file): a scenario runs 0.8–8.2 s, and the one outlier is V1 at 25.0 s,
+// which injects a delay and then waits for the downtime figure to land. Both
+// caps sit far above that so a loaded CI box cannot turn a green script into a
 // timeout.
 const SCENARIO_TIMEOUT_MS = 90_000;
-const BATTERY_TIMEOUT_MS = 600_000;
+// The battery's own clock, and the old 600 s cap became precisely the failure a
+// cap is supposed to prevent. Measured 2026-11-23: 85 mutants took 780.6 s on
+// this box, so tmp/mutant-battery-116.log reported "Test timed out in 600000ms"
+// at line 2060 of a run whose own ledger had just printed every mutant killed —
+// the loop's spawns are synchronous, so the timeout could only be recorded after
+// the work finished, which is how a green suite came to look red.
+//
+// Cost per mutant is not one number, and that is what decides the headroom: the
+// same 85 mutants were killed in 696 s, 779 s and 786 s
+// (tmp/behav-run-2311f.log, tmp/behav-run-2311h.log, tmp/mutant-battery-116b.log)
+// ≈ 8-9 s each — and tmp/behav-run-2311g.log at 735 s is left out of that range
+// only because it ended red on a surviving mutant, not because it was cheaper.
+// Against 116 s for 60 mutants on CI's Linux runner (tmp/job-1420-tests.log)
+// ≈ 2 s each. So 20 min is ~1.5x the slowest healthy run on the box that can
+// make it fire, leaves room for about 45 more mutants at this box's rate, and is
+// nowhere near reachable on CI inside the 35-minute Vitest step cap (ci.yml:216)
+// that the whole suite shares.
+// Real hangs are caught a long way below this: every child deploy.sh process is
+// killed at SCENARIO_KILL_MS, which is the leg that fires when a sleep is left
+// unpinned, because execFileSync blocks the thread and a per-test timer cannot.
+const BATTERY_TIMEOUT_MS = 1_200_000;
 // Every wait inside deploy.sh is pinned to ~zero below, and this ceiling is what
 // makes that pin enforceable rather than a convention. execFileSync is synchronous,
 // so a wait someone forgets to pin does not fail its test — it blocks the worker
@@ -326,8 +346,52 @@ function evaluate(script, name, opts, subdir) {
   const absent = array.absent === true;
   const procDir = join(dir, "proc");
   mkdirSync(procDir, { recursive: true });
-  writeFileSync(join(procDir, "diskstats"), array.inflight === undefined ? CALM_DISKSTATS
-    : `253   0 dm-0 1 1 1 1 1 1 1 1 1 1 1\n  9   1 md0 1 1 1 1 1 1 1 1 1 1 1\n  9 122 md2 1 1 1 1 1 1 1 1 ${array.inflight} 1 1\n`);
+  // Field 12 of the md2 line is the number the queue arm reads, so a scenario's
+  // `inflight` lands there and nowhere else. It is a function because a burst
+  // scenario writes it twice, and the two writes must be the same shape of file
+  // or the second read is a different instrument.
+  const diskstatsBody = (v) =>
+    `253   0 dm-0 1 1 1 1 1 1 1 1 1 1 1\n  9   1 md0 1 1 1 1 1 1 1 1 1 1 1\n  9 122 md2 1 1 1 1 1 1 1 1 ${v} 1 1\n`;
+  writeFileSync(join(procDir, "diskstats"),
+    array.inflight === undefined ? CALM_DISKSTATS : diskstatsBody(array.inflight));
+  // `after: { seconds, inflight }` is how a scenario makes the two readings
+  // DISAGREE, which is the only state the confirmation exists for. Node writes
+  // the second body to a file next to the sandbox and a detached bash swaps it
+  // into place with `cp`, because paths go through the environment rather than
+  // through the command text: this box's temp dir is `C:\Users\…` and a
+  // backslashed path inside a quoted bash string is a thing the shell eats.
+  // The cp is what makes the swap atomic, so the gate can never observe a
+  // half-written diskstats and read the queue as unreadable by accident.
+  //
+  // `after: { seconds, raw }` writes an arbitrary body instead, and that is how
+  // a scenario makes the SECOND reading unreadable rather than merely low: an
+  // array the gate could see when it looked, and cannot see when it looks again
+  // (W8-d). `raw` is verbatim because unreadability is a property of which lines
+  // exist, not of a number in field 12.
+  //
+  // The wait is keyed to the `docker ps -q` the stub logs, NOT to a wall clock
+  // from scenario setup. Measured the hard way first: the first draft slept from
+  // setup time, and because the script does its fetch/lock/identity work before
+  // it ever reaches daemon_probe, the swap had landed long before the first
+  // reading — so the gate saw 1 both times, W8-b silently tested nothing, and
+  // W8-c/W8-d failed for reasons that looked like product bugs. `docker ps -q`
+  // is the last thing daemon_probe calls before it reads field 12 (deploy.sh's
+  // own order), so `seconds` now means "after the gate looked the first time",
+  // which is the only clock the confirmation is written against. Bounded at ~30 s
+  // so a scenario that never reaches the probe cannot leave a watcher running.
+  if (array.after !== undefined) {
+    const secs = String(array.after.seconds ?? 1);
+    if (!/^[0-9.]+$/.test(secs)) throw new Error(`array.after.seconds must be a number: ${secs}`);
+    const pending = join(st, "diskstats-after");
+    const dst = join(procDir, "diskstats");
+    writeFileSync(pending, array.after.raw ?? diskstatsBody(array.after.inflight));
+    spawn("bash", ["-c",
+      'n=0; until grep -q "docker ps -q" "$CM_CALLS" 2>/dev/null || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done; ' +
+      'sleep "$AW_SEC"; cp -f "$AW_FROM" "$AW_DST"'], {
+      env: { ...process.env, AW_SEC: secs, AW_FROM: pending, AW_DST: dst, CM_CALLS: calls },
+      stdio: "ignore", detached: true,
+    }).unref();
+  }
   writeFileSync(join(procDir, "loadavg"), `${array.load1 ?? "3.10"} 2.90 2.80 1/400 999\n`);
   writeFileSync(join(procDir, "stat"), REAL_STAT(array.blocked ?? "0"));
   writeFileSync(join(procDir, "vmstat"), REAL_VMSTAT);
@@ -362,6 +426,12 @@ function evaluate(script, name, opts, subdir) {
           DEPLOY_DIR: checkout, LOG_DIR: logs, STATE: st, CALLS: calls,
           DEPLOY_HEALTH_TIMEOUT_SECONDS: "0",
           DEPLOY_READINESS_TIMEOUT_SECONDS: "2", DEPLOY_READINESS_POLL_SECONDS: "1",
+          // The queue arm sleeps before it refuses, and a suite that slept the
+          // shipped DAEMON_MD_INFLIGHT_CONFIRM_SECONDS in every queue scenario
+          // would read as a hang rather than a gate. Two seconds keeps both of
+          // the arm's readings real and five times cheaper; what is under test
+          // is that a second reading gets taken at all, not how long the wait is.
+          DEPLOY_MD_INFLIGHT_CONFIRM_SECONDS: "2",
           ...scenarioEnv },
       }) };
     } catch (e) {
@@ -1159,11 +1229,73 @@ const SCENARIOS = [
     // This is the scenario that says the array arm is not decoration — it
     // refuses a deploy the latency arm would have waved through, which is
     // exactly the 03:30 IST state on 23 Nov.
+    //
+    // The same `inflight` is what BOTH readings see, because the fake /proc is
+    // a static file: this is the sustained case, the one the confirmation was
+    // not written to soften. The refusal has to quote the second reading, and
+    // quoting it is the only proof in this run that a second reading happened —
+    // a gate that slept zero times and refused on one sample would print
+    // exactly the same words minus that clause, which is why it is asserted.
     array: { inflight: "2324" },
     expect: { rc: 1,
       out: ["✗ DEPLOYMENT STOPPED", "array has 2324 I/Os queued, over the 200",
+            "and still 2324 after 2s",
             "so nothing is being built",
             "No image was rebuilt, no container was restarted, no migration was touched"],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      dotenvUnchanged: true,
+      lockAfter: "absent" },
+  }],
+
+  ["W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead", {
+    // The case the confirmation exists for: field 12 is a counter with no
+    // memory, so one sample cannot tell pressure from a burst that is already
+    // draining, and on the clinic's own bands every large excursion had drained
+    // by the next sample (deploy.sh names the 8 s, 10-11 s and 53 s rows). The
+    // diskstats file is rewritten 1 s in, so the first read says 2324 and the
+    // second, 2 s later, says 1 — and the deploy must proceed.
+    array: { inflight: "2324", after: { seconds: 1, inflight: "1" } },
+    expect: { rc: 0,
+      out: ["queued 2324 I/Os and then 1 2s later", "burst already draining",
+            "array: queue 2324 then 1, load1 3.10, D-state 0",
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED", "and still 2324"],
+      // The default state has nothing pending, so the migration container is
+      // deliberately NOT run here — A1 pins that, and a `calls: [MIG]` on this
+      // scenario is an assertion about a deploy the harness never asked for.
+      calls: [BUILD, VERIFY, UP],
+      lockAfter: "absent" },
+  }],
+
+  ["W8-c-second-arm-refusing-means-no-sleep-and-no-withdrawal", {
+    // The confirmation only buys time it can spend. When the D-state leg is
+    // already over its ceiling the outcome is a refusal whatever field 12 does
+    // next, so the gate must report the queue number UNCONFIRMED rather than
+    // sleep the confirmation interval to qualify it — and it must not let a queue-only
+    // clearance path near a refusal that another arm earned.
+    array: { inflight: "2324", after: { seconds: 1, inflight: "1" }, blocked: "67" },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "67 processes are stuck in D-state",
+            "array has 2324 I/Os queued"],
+      notOut: ["and still 2324", "burst already draining", "DEPLOYMENT COMPLETE"],
+      notCalls: [BUILD, MIG, VERIFY, UP],
+      dotenvUnchanged: true,
+      lockAfter: "absent" },
+  }],
+
+  ["W8-d-a-second-reading-that-cannot-be-taken-fails-closed", {
+    // The confirmation must not become a way to escape the arm it confirms. If
+    // the array was visible on the first look and is NOT on the second — the
+    // md rows gone, /proc/diskstats unreadable, whatever else happened — then
+    // "no number" is not evidence that the queue drained, and the deploy that
+    // would have been refused on one sample must still be refused on two. So
+    // the refusal here is the queue-only refusal, unconfirmed and unsoftened,
+    // with no sentence claiming a second figure the script never read.
+    array: { inflight: "2324", after: { seconds: 1, raw: "253   0 dm-0 1 1 1 1 1 1 1 1 1 1 1\n  8   0 sda 1 1 1 1 1 1 1 1 1 1 1 1\n" } },
+    expect: { rc: 1,
+      out: ["✗ DEPLOYMENT STOPPED", "array has 2324 I/Os queued, over the 200",
+            "so nothing is being built"],
+      notOut: ["burst already draining", "and still", "DEPLOYMENT COMPLETE"],
       notCalls: [BUILD, MIG, VERIFY, UP],
       dotenvUnchanged: true,
       lockAfter: "absent" },
@@ -1218,13 +1350,61 @@ const SCENARIOS = [
     // and from a terminal at 23:00 to find out whether tonight's deploy would
     // go ahead. If the array arm only spoke up in the real run, the rehearsal
     // would say "COMPLETE" and the deploy would then stop.
+    //
+    // The confirmation runs in rehearsal too, for the same reason in the other
+    // direction: a rehearsal that sleeps only in the real path predicts STOP for
+    // a box that would have been allowed to build, and the operator plans the
+    // night around a refusal that was never coming.
     args: ["--check"],
     array: { inflight: "2324" },
     expect: { rc: 0,
       out: ["A real run would STOP right here", "array has 2324 I/Os queued",
+            "and still 2324 after 2s",
             "REHEARSAL COMPLETE"],
       notOut: ["✗ DEPLOYMENT STOPPED", "DEPLOYMENT COMPLETE"],
       notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
+
+  ["W12-b-rehearsal-does-not-predict-a-stop-the-real-run-would-clear", {
+    // The other half of the same contract, and the half that would otherwise be
+    // a lie: on a burst that drains, --check must not announce a STOP that
+    // `--yes` would not perform. Both legs see the same two samples, so both
+    // legs reach the same verdict, and which one this scenario is proving is
+    // recorded in the output rather than assumed.
+    args: ["--check"],
+    array: { inflight: "2324", after: { seconds: 1, inflight: "1" } },
+    expect: { rc: 0,
+      out: ["queued 2324 I/Os and then 1 2s later", "REHEARSAL COMPLETE"],
+      notOut: ["A real run would STOP right here", "✗ DEPLOYMENT STOPPED",
+               "DEPLOYMENT COMPLETE"],
+      notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
+
+  ["W13-a-a-slow-but-legal-engine-must-not-put-words-in-the-queue-arm", {
+    // This scenario exists because the two that named mutant DA6 could only
+    // catch it by luck. DA6 keeps the queue arm's shape and swaps its
+    // instrument for `$ms`, the daemon's answer time, compared against the
+    // queue ceiling of 200. W8-a and W12-a leave the engine at its default —
+    // an instant answer — so whether the mutant fired depended on whether this
+    // box spent more than 200 ms spawning the stub. Measured: the 16:03-16:20
+    // IST battery killed DA6, the 16:21-16:39 IST battery (tmp/behav-run-2311g.log)
+    // reported it SURVIVED with an empty killed-by list, and the two runs'
+    // deploy.sh differ by one comment line and nothing else. A proof that
+    // depends on scheduler luck is not a proof.
+    //
+    // Pinned instead: `ps.sleep` 0.9 is comfortably over the 200 ms the queue
+    // ceiling turns into for the mutant, and comfortably under the 5,000 ms the
+    // latency arm refuses at, so the real script must reach the build and say
+    // nothing about a queue. The array is the calm fixture (md2 field 12 = 5),
+    // which means DA6 can only enter its arm, sleep the confirmation interval,
+    // and then print a sentence accusing an array of holding 5 I/Os — plus a
+    // "queue 5 then 5" reading it never earned. Those words are the failure.
+    state: { "ps.sleep": "0.9" },
+    expect: { rc: 0,
+      out: ["Docker engine answered", "array: queue 5,", "DEPLOYMENT COMPLETE"],
+      notOut: ["I/Os queued", "burst already draining", "queue 5 then",
+               "✗ DEPLOYMENT STOPPED"],
+      calls: [BUILD, VERIFY, UP] },
   }],
 
   // ── X: the pinned address this deploy asks for ────────────────────────────
@@ -1667,8 +1847,10 @@ const MUTANTS = [
   // again, and the decoy fixtures are what catch it; DA4 keeps the reading and
   // loses the decision for the D-state arm; DA5 turns "cannot see" into
   // "unsafe", the failure that would stop every laptop and every non-RAID box;
-  // and DA6 drops the arm below the .env stamp, the shape of most real
-  // regressions in a script this size.
+  // and DA6 reads the daemon's answer time where the array's queue depth lives
+  // — a swap that is invisible unless a scenario pins an engine that answers
+  // slowly over an idle array, which is W13-a (see the note there for why the
+  // two scenarios that used to name it could only catch it by scheduler luck).
   { id: "DA1", note: "the queue depth is read and printed but never refuses",
     from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
     to: "  if false; then", count: 1,
@@ -1700,7 +1882,10 @@ const MUTANTS = [
   { id: "DA6", note: "the queue arm compares the daemon's latency to the queue ceiling — the right shape, the wrong instrument",
     from: '  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
     to: '  if [ -n "$ms" ] && awk -v a="$ms" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then', count: 1,
-    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+    // W13-a is the load-independent witness; W8-a/W12-a only fire when the
+    // default stub answers under 200 ms, which this box does not guarantee.
+    killedBy: ["W13-a-a-slow-but-legal-engine-must-not-put-words-in-the-queue-arm",
+               "W8-a-queueing-array-stops-the-build-on-a-fast-engine",
                "W12-a-rehearsal-predicts-the-array-refusal"] },
 
   { id: "DA7", note: "the D-state count is read from /proc/vmstat, which is where it is NOT",
@@ -1723,6 +1908,74 @@ const MUTANTS = [
     // mutant reads a quiet 1 and lets the storm through.
     from: '{ if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }',
     to:   '{ if (seen == 0) { m = $12; seen = 1 } }', count: 1,
+    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+               "W12-a-rehearsal-predicts-the-array-refusal"] },
+
+  // ── DQ: the second sample. The arms above all decide on ONE reading; the
+  // queue arm now decides on two, because field 12 has no memory and the whole
+  // burst-vs-pressure distinction lives in the gap between them. Seven ways to
+  // fake that, and the scenarios that witness each: DQ1 keeps the re-read but
+  // pays no time for it, so it re-reads the SAME instant and a draining burst
+  // refuses; DQ2 compares the second sample the wrong way round, which inverts
+  // both halves of the contract at once; DQ3 never calls the instrument again
+  // and copies the first number — the most realistic failure here, because the
+  // verdict, the exit code and the sentence all still look right, and only a
+  // fixture that changes underneath the script between the two reads can show
+  // that it is not a measurement (W8-a alone cannot tell DQ3 from the shipped
+  // code; that is why W8-b exists); DQ4 sleeps even when another arm has
+  // already decided, and in doing so reassigns `reason` and deletes that arm's
+  // sentence, turning a refusal into a build; DQ5 lets an unreadable second
+  // sample count as a drain, which is the fail-open this arm was written to
+  // avoid and the one W8-d was added to witness; DQ6 keeps the decision and
+  // drops the second number from the printed line, so the log no longer shows
+  // why a deploy was allowed; and DQ7 makes a cleared burst a refusal, which is
+  // the false positive the whole change was measured to remove.
+  { id: "DQ1", note: "the confirmation re-reads immediately, so it re-reads the same instant",
+    from: '      sleep "${DAEMON_MD_INFLIGHT_CONFIRM_SECONDS}"',
+    to:   '      :', count: 1,
+    killedBy: ["W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead",
+               "W8-d-a-second-reading-that-cannot-be-taken-fails-closed",
+               "W12-b-rehearsal-does-not-predict-a-stop-the-real-run-would-clear"] },
+
+  { id: "DQ2", note: "the second reading is compared the wrong way round",
+    from: '      if [ -z "$inflight2" ] || awk -v a="$inflight2" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 > b + 0) }\'; then',
+    to:   '      if [ -z "$inflight2" ] || awk -v a="$inflight2" -v b="$DAEMON_MD_INFLIGHT_MAX" \'BEGIN { exit !(a + 0 < b + 0) }\'; then', count: 1,
+    killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
+               "W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead",
+               "W12-a-rehearsal-predicts-the-array-refusal",
+               "W12-b-rehearsal-does-not-predict-a-stop-the-real-run-would-clear"] },
+
+  { id: "DQ3", note: "the second sample is a copy of the first, not a re-read",
+    from: '      inflight2="$(md_inflight_peak)"',
+    to:   '      inflight2="$inflight"', count: 1,
+    killedBy: ["W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead",
+               "W8-d-a-second-reading-that-cannot-be-taken-fails-closed",
+               "W12-b-rehearsal-does-not-predict-a-stop-the-real-run-would-clear"] },
+
+  { id: "DQ4", note: "the sleep is taken even when another arm already refuses, and the reassignment erases that arm",
+    from: '    if [ -n "$reason" ]; then',
+    to:   '    if false; then', count: 1,
+    killedBy: ["W8-c-second-arm-refusing-means-no-sleep-and-no-withdrawal"] },
+
+  { id: "DQ5", note: "a second reading that cannot be taken is treated as a drain",
+    from: '      if [ -z "$inflight2" ] ||',
+    to:   '      if', count: 1,
+    killedBy: ["W8-d-a-second-reading-that-cannot-be-taken-fails-closed"] },
+
+  { id: "DQ6", note: "the printed readings show only the first sample, so the audit trail for the clearance is gone",
+    from: '  readings="queue ${inflight:-unreadable}${inflight2:+ then ${inflight2}}, load1',
+    to:   '  readings="queue ${inflight:-unreadable}, load1', count: 1,
+    killedBy: ["W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead"] },
+
+  { id: "DQ7", note: "a burst that drained is refused anyway — the false positive this change exists to remove",
+    from: '        warn "The array queued ${inflight} I/Os and then',
+    to:   '        die "The array queued ${inflight} I/Os and then', count: 1,
+    killedBy: ["W8-b-drained-burst-is-warned-about-and-the-build-goes-ahead",
+               "W12-b-rehearsal-does-not-predict-a-stop-the-real-run-would-clear"] },
+
+  { id: "DQ8", note: "the refusal quotes only the first sample, so nothing in the log proves a second one happened",
+    from: '        reason="${queued}${inflight2:+, and still ${inflight2} after ${DAEMON_MD_INFLIGHT_CONFIRM_SECONDS}s}"',
+    to:   '        reason="${queued}"', count: 1,
     killedBy: ["W8-a-queueing-array-stops-the-build-on-a-fast-engine",
                "W12-a-rehearsal-predicts-the-array-refusal"] },
 
@@ -1895,11 +2148,13 @@ describe("deploy.sh protections are load-bearing (mutation battery)", () => {
     expect(inapplicable, "mutants that did not apply:\n" + inapplicable.join("\n")).toEqual([]);
     expect(survivors, "surviving mutants:\n" + survivors.join("\n")).toEqual([]);
     // Derived, never remembered. A hardcoded total goes stale the moment a
-    // mutant is added — measured 2026-11-23, the list had grown to 71 and this
-    // one line failed the whole 445 s battery although every mutant had been
-    // killed. `lines` only grows for a mutant that was BOTH applied to the bytes
-    // and run against its named scenarios, so this still catches a mutant that
-    // silently stopped executing, which is the thing a count is for.
+    // mutant is added, and it already did: tmp/deploy-harness-array.log ends in
+    // "AssertionError: expected 71 to be 65" — the list had grown to 71 mutants
+    // while this line still said 65, so a 444.7 s battery that had killed every
+    // one of them reported red over its own count. `lines` only grows for a
+    // mutant that was BOTH applied to the bytes and run against its named
+    // scenarios, so this still catches a mutant that silently stopped executing,
+    // which is the thing a count is for.
     expect(lines.length, "mutants executed vs. mutants listed").toBe(MUTANTS.length);
   }, BATTERY_TIMEOUT_MS);
 });

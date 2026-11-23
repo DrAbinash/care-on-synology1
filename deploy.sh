@@ -209,8 +209,13 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 #     stamps inside a row are 6, 7, 19 and 20 s apart, so read its MB columns as
 #     nominal; `in_flight` is a single read of a counter and is exact):
 #       highest value that stayed under the ceiling while the API was still
-#       answering 200: 147 — 23 Nov 07:30:41 IST, 689.1 MB read in the
-#       6 s window, `/api/healthz` 200 in 2 ms
+#       answering 200, counted to the same 23 Nov 15:15:00 IST instant every
+#       census below is cut at: 147 — 23 Nov 07:30:41 IST, 689.1 MB read in the
+#       6 s window, `/api/healthz` 200 in 2 ms. That instant is load-bearing
+#       here and not tidiness: the first row after it to beat that peak is 151
+#       at 23 Nov 16:30:21 IST, healthz still 200 in 2 ms, and a superlative
+#       over a file the sampler is still appending to rots without telling
+#       anyone that it has.
 #       storms: 203 (30 Oct 20:31:57 IST, healthz 200 in 89 ms), 221 (23 Nov
 #       04:30:28 IST, healthz 200 in 3 ms) and 2,324 (23 Nov 03:30:23 IST,
 #       466.8 MB written across its 7 s window, healthz 200 in 2 ms)
@@ -227,29 +232,119 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 #     since been met twice inside one working hour, on a box serving patients,
 #     because a sampler whose rows sit tens of minutes apart cannot see a burst one
 #     sample wide, and the 53-second band above is what such a burst looks like.
-#     Set the two instruments side by side, because the arithmetic is not
-#     comfortable. Across every row of both files there are five readings over the
-#     ceiling — 2,324, 386, 299, 221 and 203 — and the ERP answered 200 on all
-#     five. There are exactly two rows in either file where it did not answer 200:
-#     30 Oct 21:01:10 IST, queue 187, a 502 in 5.316 s, load1 104.58; and
-#     30 Oct 21:30:23 IST, queue 0, no answer at all and instantly so (0.000 s).
-#     Both sat under the ceiling. So this arm has been offered five refusals on
-#     boxes that were serving and none on the one measured minute that was not —
-#     and the minute that was not is the LOAD arm's, at 104.58 against a ceiling of
-#     25, which is why daemon_probe() asks all three and names whichever fired.
+#     Set the instruments side by side, because the arithmetic is not
+#     comfortable. This census is cut at 23 Nov 15:15:00 IST — an instant later
+#     than every row the counts below are taken from, the newest of them
+#     15:01:15 IST, and named because two of these five files are still being
+#     written: a file
+#     that is still growing can only be counted at a stated instant, and a
+#     ceiling defended by a count that silently rots is not defended. Cut that
+#     way, 908 rows across the five field-12 instruments carry a queue reading
+#     and an ERP probe, seventeen sit over the ceiling, and `/api/healthz`
+#     answered 200 on all seventeen. Three of the seventeen are the minute-long
+#     io-watch rows — 2,324 (23 Nov 03:30:23 IST, in 2 ms), 221 (23 Nov
+#     04:30:28 IST, in 3 ms) and 203 (30 Oct 20:31:57 IST, in 89 ms) — and the
+#     other fourteen are the sample-wide bursts the next section names one at a
+#     time, each with the row after it, so they are not written twice. Exactly
+#     two of the 908 were not served, and both are 30 Oct minutes: 21:01:10,
+#     queue 187, a 502 in 5.316 s, load1 104.58; and 21:30:23, queue 0, no
+#     answer at all and instantly so (0.000 s). Both sat under the ceiling. So
+#     this arm has been offered seventeen refusals on boxes that were serving
+#     and none on the two measured minutes that were not — and the only one of
+#     those two carrying a queue is the LOAD arm's, at 104.58 against a ceiling
+#     of 25, which is why daemon_probe() asks all three and names whichever
+#     fired.
 #     Do not over-read the inversion either. The arm is prophylactic: it refuses
 #     before a build, so "the API was answering" is not by itself proof the refusal
 #     was wrong — a strained array behind a healthy daemon is exactly the state a
-#     build would break. What the two bursts prove is narrower and still decisive:
+#     build would break. What these bursts prove is narrower and still decisive:
 #     one number read once cannot separate a queue that is already draining from
 #     one that is still building, and on this instrument the clinic median is 1
-#     against a ceiling of 200. So the defect is the single sample, not the level —
-#     203 to 2,324 are the storms, 187 is the worst reading a failing minute has
-#     held here, and the number sits in a real gap. The fix is duration: a second
-#     reading ~10 s later has to agree before the arm fires. That changes when a
-#     deploy refuses, so it is its own PR with its own mutants rather than a line
-#     in a comment; until it lands, the clinic-hours answer to a queue-only refusal
-#     is to re-read the array, not to reach for the override.
+#     against a ceiling of 200. So the defect is the single sample, not the level.
+#     Three instruments bound how wide one sample is, all three read with the
+#     gate's own awk expression, and on all three the next sample is back in the
+#     ordinary single digits. Each pair is the burst row and the row after it:
+#       8 s, 23 Nov 09:05:10 IST (tmp/band-2311.log): 151, with load1 3.17,
+#         D-state 3 and `/erp/` 200 in 0.360 ms; the next sample reads 2.
+#       10 s (tmp/field12-dense.csv, whose sampler has since run to completion:
+#         540 samples, last one 14:50:24 IST on 23 Nov, so this file is finished
+#         and safe to count). Ten of its rows sit over the ceiling, and they
+#         split into six isolated samples and two runs of two. The six, each
+#         with the row after it: 248 at 13:35:17 IST reading 1 at 13:35:27, 205
+#         at 14:00:10 (D-state 4) reading 1 at 14:00:20, 351 at 14:27:14
+#         reading 1 at 14:27:24, 218 at 14:33:48 reading 1 at 14:33:59, 237 at
+#         14:41:49 reading 2 at 14:42:00, and 354 at 14:46:11 reading 3 at
+#         14:46:22. The two runs of two: 693 at 14:39:55 IST still reading 238
+#         at 14:40:06, and 401 at 14:45:08 reading 1,616 at 14:45:19 — eight
+#         times the ceiling, eleven seconds after a sample already over it.
+#         Both runs then end on the next sample, so nothing in the file is
+#         wider than two: the 238 at 14:40:06 reads 1 at 14:40:16 and the 1,616
+#         at 14:45:19 reads 2 at 14:45:29. The sub-ceiling bursts read like the
+#         six: 112 at 13:24:35 —
+#         load1 3.84, D-state 1, `docker ps` 30 ms, `/api/healthz` 200 in 10 ms
+#         — reading 1 at 13:24:46, and 137 at 13:30:26 reading 1 at 13:30:36.
+#       53 s (tmp/field12-band.csv, still being written, so these are named by
+#         their own stamps and not counted): 299 at 11:32:14 IST (load1 5.52,
+#         D-state 1) reading 1 at 11:33:07, 386 at 11:42:50 (load1 6.61, D-state
+#         3) reading 1 at 11:43:43, 217 at 14:07:04 (load1 6.62, D-state 3,
+#         `/api/healthz` 200 in 20 ms) reading 1 at 14:07:57, and 259 at
+#         15:00:21 (load1 4.16, D-state 0) reading 0 at 15:01:15.
+#     Every one of them was served while it lasted: all ten dense rows and all
+#     four band rows answered `/api/healthz` 200. So the window is not chosen by
+#     asking how long pressure can last — the storm series answers that, 21
+#     over-ceiling `md2aquSz` samples in 14 runs, the deepest four consecutive
+#     300 s samples, about 1,200 s, with load1 runs reaching 19 samples
+#     (tmp/storm-20261122-0203.csv). It is chosen by asking how short the wait
+#     can be and still tell the two shapes apart, and the finished series
+#     answers in one line: at ONE sample interval eight of the ten dense rows
+#     clear and two do not; at TWO intervals ten of ten clear. Nothing in this
+#     box's own queue record survives a wait as long as two of them, and that
+#     arithmetic is what decides the number: slept for the ~21 s between
+#     14:45:08 IST and the sample two after it, the arm reads the 2 that
+#     follows 1,616 and calls the widest pressure this file holds a drain. So
+#     DAEMON_MD_INFLIGHT_CONFIRM_SECONDS is one sample interval — 10 s, of the
+#     finest instrument that ran long enough to count — and not a window chosen
+#     in the middle between the burst widths and the storm run, because on this
+#     instrument a burst and a sustained event are one sample apart from each
+#     other, so the middle of that gap was never a safe place to put a gate.
+#     10 of those 14 storm
+#     runs are one sample long, which is the same shape as the six, and it is
+#     written here rather than smoothed over: a queue that appears and drains
+#     inside one sample interval is indistinguishable at ANY interval, so this
+#     arm claims only the pressure a second sample can still see.
+#     Both directions cost something, and both are measured. Start with what
+#     the fourteen rows above have in common: on every one of them the QUEUE leg
+#     is the sole arm that would have fired — load1 3.78-8.51 against 25,
+#     D-state 0-5 against 20, `docker ps` 20-229 ms against 5,000 ms — and the
+#     ERP answered 200 on all fourteen, in 10-39 ms. Twelve of the fourteen are
+#     back under the ceiling at their own file's next sample, and those twelve
+#     are the wrong refusals this change removes. The two instruments do not
+#     bound that twelve equally, and the difference is said rather than
+#     smoothed over: for the eight dense rows the next sample IS the
+#     confirmation interval, ten or eleven seconds later, so their clearance is
+#     measured at exactly the wait the arm sleeps; for the four band rows it
+#     comes 53 s later, which proves the burst drained without proving it had
+#     drained by ten seconds. The two that do NOT clear are minutes the ERP was
+#     also serving, and the arm stops them: a deploy begun at 14:45:08 IST
+#     sleeps ten seconds, finds 1,616 I/Os queued instead of 401, and refuses a
+#     box whose `/api/healthz` was answering in 39 ms. That is what this arm
+#     costs on a box that was serving, and it is stated rather than argued
+#     away. The defence is that the arm exists for the 22 Nov stall, not for
+#     the current request latency, and the corpus cannot close that question,
+#     because no field-12 sampler ran during the stall —
+#     tmp/storm-20261122-0203.csv has no field-12 column at all, so its
+#     silence is a missing instrument, not an answer. What the census DOES
+#     settle is the narrower question of whether asking for a second sample can
+#     hide a refusal. Cut at the same 15:15 IST instant, of the 908 rows only
+#     two did not get a 200, 30 Oct
+#     21:01:10 IST (queue 187, load1 104.58) and 30 Oct 21:30:23 IST (queue 0,
+#     no answer at all) — both already under this arm's ceiling, so the queue
+#     leg has never been the sole reason for refusing a minute the ERP did NOT
+#     answer, and confirming it cannot un-make a refusal it never made. The
+#     21:01 minute was the load arm's, at 104.58 against 25, and that arm is not
+#     confirmed: /proc/loadavg is a one-minute decay, so it is already a duration
+#     statistic. Neither is procs_blocked, which has no measured false positive
+#     to trade away — its worst recorded value here is 8 against a ceiling of 20.
 #   1-minute load average — `/proc/loadavg` field 1, over 1,034 five-minute
 #   samples, 18-22 Nov (tmp/storm-20261122-0203.csv). Percentiles in this block
 #   are nearest-rank (rank = ceil(p/100 x 1,034)) everywhere: median 3.46, 95th
@@ -305,18 +400,25 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 # samples and sits in a real gap — the nearest ordinary values underneath it are
 # 20.01 and 20.97 — and 35 of the 37 above it are storms in the three hours
 # after midnight, with the two exceptions named above rather than folded into
-# that sentence. 20 for D-state is 3.3x the worst value this counter has been
+# that sentence. 20 for D-state is 2.5x the worst value this counter has been
 # seen to hold here. 200 for the queue is the tightest of the
-# three, and the re-measure this block used to ask of it has been done: the clinic
-# peak it has to be defended against is not the 151 of one 112-second band but 386,
-# met twice over the ceiling inside a single Monday hour on a box that answered
-# every probe in 50 ms or less. That is the sample being wrong rather than the
-# level, and it becomes behaviour in its own PR rather than a number here. All
-# three arms read one instant, so a single noisy reading can stop a build, and on
-# the clinic-hours instrument that is no longer hypothetical: 2 of the 64 samples
-# in the 11:11-12:06 window would have refused one. The cost of that is a re-run
-# five minutes later, against the cost of the opposite mistake, which was the
-# 22 Nov outage.
+# three, and the re-measure this block used to ask of it has been done: the
+# clinic peak it has to be defended against is not the 151 of one 112-second
+# band but 1,616, and fourteen clinic-hour samples sit over the ceiling — ten
+# of them in the ten-second file, four in the 53-second one, between 11:32 and
+# 15:00 IST on the same Monday — on a box whose `/api/healthz` answered every
+# one of them in 39 ms or less. That is the sample being wrong rather than the
+# level, and it is behaviour now: this arm re-reads field 12 after
+# DAEMON_MD_INFLIGHT_CONFIRM_SECONDS and refuses only if the second reading
+# agrees, so the eight dense bursts measured at exactly this wait, and the four
+# band ones that drain within one 53 s sample, are a printed near-miss and a
+# build that goes ahead, while the two that keep climbing are stopped. Two of
+# the three arms still decide on one instant, and that is deliberate rather
+# than unfinished — /proc/loadavg is a one-minute decay, and procs_blocked has
+# no clinic-hours sample near its ceiling in any band in this block, while
+# field 12 has fourteen over its ceiling between 11:32 and 15:00 IST. The cost
+# of a wrong refusal is a re-run five minutes later, against the cost of the
+# opposite mistake, which was the 22 Nov outage.
 #
 # There is a better-separated form of the queue signal: the interval AVERAGE
 # (iostat's aqu_sz, = ms_doing_io delta over elapsed). Over the same 1,034
@@ -347,6 +449,28 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 DAEMON_MD_INFLIGHT_MAX="${DEPLOY_MD_INFLIGHT_MAX:-200}"
 DAEMON_LOAD1_MAX="${DEPLOY_LOAD1_MAX:-25}"
 DAEMON_PROCS_BLOCKED_MAX="${DEPLOY_PROCS_BLOCKED_MAX:-20}"
+# How long the queue arm waits before it believes itself. Field 12 has no
+# memory, so a burst that is already draining looks exactly like pressure that
+# is still building, and the number is settled by the finished 10 s series in
+# the block above rather than by an interval-averaging argument: of the
+# fourteen over-ceiling rows it names, twelve are back in single digits one
+# sample later and the only two that are not — 693 then 238, 401 then 1,616 —
+# are still over the ceiling at ONE interval and gone at TWO. One sample
+# interval is therefore the whole discriminative range this box has produced,
+# and a window as long as two of them, the 21 s from either run's first sample
+# to the one after its second, reads sustained pressure as a plain drain. The
+# shipped draft of this block guessed the same figure without any series
+# behind it ("a second reading ~10 s later", in cb44e7441, the deploy.sh this
+# branch replaces), so the agreement is luck rather than corroboration; what
+# changed is
+# that the number is now read off tmp/field12-dense.csv's own step. It is
+# slept ONLY when the queue leg is the sole reason a deploy would stop: if the
+# load or D-state leg
+# or the daemon's own answer is already refusing, the outcome cannot change and
+# the gate adds no time to a run it is going to stop anyway. Rehearsal takes
+# the same reading, because a rehearsal that says "a real run would STOP" when
+# the real run would confirm-and-clear is a rehearsal that lies.
+DAEMON_MD_INFLIGHT_CONFIRM_SECONDS="${DEPLOY_MD_INFLIGHT_CONFIRM_SECONDS:-10}"
 # The seam is the DIRECTORY, on purpose, and not the three file names: which
 # file each reading comes out of is exactly the kind of thing that is silently
 # wrong in production and green in a test. Measured on the clinic NAS, 2026-11-23
@@ -482,12 +606,23 @@ host_port() {
 # whole seconds.
 uptime_seconds() { cut -d ' ' -f1 /proc/uptime 2>/dev/null || true; }
 
+# Field 12 of the busiest md* device, which is "I/Os currently in progress" at
+# the instant the file is read. It is a function because the queue arm reads it
+# twice and the two readings have to be the same instrument: the bands quoted
+# above were captured on the NAS with this expression, and a second read that
+# disagreed about which device counts as busiest would be a different statistic
+# wearing the same name.
+md_inflight_peak() {
+  awk '$3 ~ /^md[0-9]+$/ { if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }
+       END { if (seen) printf "%d", m }' "$PROC_DIR/diskstats" 2>/dev/null || true
+}
+
 # Ask the engine one cheap question and time the answer. `mode=rehearse` reports
 # what a real run would do and stops nothing; otherwise a slow or silent engine
 # stops the deploy before the build, which is the heaviest I/O this box sees.
 daemon_probe() {
   local mode="$1" a="" b="" ms="" rc=0 mem="" reason="" wall
-  local inflight="" load1="" blocked="" readings=""
+  local inflight="" load1="" blocked="" readings="" queued="" inflight2=""
   mem="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$MEMINFO_PATH" 2>/dev/null || true)"
   a="$(uptime_seconds)"
   wall="$(date +%s)"
@@ -512,18 +647,17 @@ daemon_probe() {
     reason="answered only after ${ms} ms, over the ${DAEMON_MAX_MS} ms a build needs"
   fi
 
-  # The array arms, read once and instantaneously: no timer and no rate maths, so
-  # a box that is mid-storm cannot hide behind a quiet first sample. Field 12 of
-  # /proc/diskstats is "I/Os currently in progress" ($9 of the /sys/block file);
-  # the busiest md* device is the one the build would be writing into.
-  inflight="$(awk '$3 ~ /^md[0-9]+$/ { if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }
-               END { if (seen) printf "%d", m }' "$PROC_DIR/diskstats" 2>/dev/null || true)"
+  # The array arms. Field 12 of /proc/diskstats is "I/Os currently in progress"
+  # ($9 of the /sys/block file) and the busiest md* device is the one the build
+  # would be writing into. The load and D-state legs are one read each: one is a
+  # one-minute decay by construction, the other has no clinic-hours sample near
+  # its ceiling in this block's bands. The queue leg is read twice when it fires,
+  # because that counter has no memory at all and the burst-vs-pressure
+  # distinction is the whole reason it has — see DAEMON_MD_INFLIGHT_CONFIRM_SECONDS.
+  inflight="$(md_inflight_peak)"
   load1="$(awk 'NR == 1 { print $1 }' "$PROC_DIR/loadavg" 2>/dev/null || true)"
   blocked="$(awk '/^procs_blocked[[:space:]]/ { print $2 }' "$PROC_DIR/stat" 2>/dev/null || true)"
 
-  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
-    reason="${reason:+$reason; }array has ${inflight} I/Os queued, over the ${DAEMON_MD_INFLIGHT_MAX} a build may be added to"
-  fi
   if [ -n "$load1" ] && awk -v a="$load1" -v b="$DAEMON_LOAD1_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
     reason="${reason:+$reason; }load average is ${load1}, over the ${DAEMON_LOAD1_MAX} a build may be added to"
   fi
@@ -531,7 +665,27 @@ daemon_probe() {
     reason="${reason:+$reason; }${blocked} processes are stuck in D-state waiting for it, over the ${DAEMON_PROCS_BLOCKED_MAX} that means the array is the bottleneck"
   fi
 
-  readings="queue ${inflight:-unreadable}, load1 ${load1:-unreadable}, D-state ${blocked:-unreadable}"
+  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+    queued="array has ${inflight} I/Os queued, over the ${DAEMON_MD_INFLIGHT_MAX} a build may be added to"
+    if [ -n "$reason" ]; then
+      # Something else already refuses, so a second sample cannot change the
+      # decision and this gate does not spend the confirmation wait on a run it
+      # is stopping anyway. The queue number is still reported, unconfirmed.
+      reason="${reason}; ${queued}"
+    else
+      sleep "${DAEMON_MD_INFLIGHT_CONFIRM_SECONDS}"
+      inflight2="$(md_inflight_peak)"
+      if [ -z "$inflight2" ] || awk -v a="$inflight2" -v b="$DAEMON_MD_INFLIGHT_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+        # Unreadable fails closed: the absence of a second sample is not
+        # evidence that the array drained.
+        reason="${queued}${inflight2:+, and still ${inflight2} after ${DAEMON_MD_INFLIGHT_CONFIRM_SECONDS}s}"
+      else
+        warn "The array queued ${inflight} I/Os and then ${inflight2} ${DAEMON_MD_INFLIGHT_CONFIRM_SECONDS}s later: that first reading was a burst already draining, not pressure. Building."
+      fi
+    fi
+  fi
+
+  readings="queue ${inflight:-unreadable}${inflight2:+ then ${inflight2}}, load1 ${load1:-unreadable}, D-state ${blocked:-unreadable}"
 
   if [ -n "$mem" ] && [ "$mem" -lt "$DAEMON_MEM_WARN_MB" ]; then
     warn "MemAvailable is ${mem} MB (under ${DAEMON_MEM_WARN_MB} MB). That alone does not stop a deploy: measured 21 Nov, at this level the daemon answered 'docker ps' within 400 ms in 40 of 63 samples and within 5,000 ms in 54 of them. It is printed because a build starting now writes thousands of layers into an array that is already queueing."
