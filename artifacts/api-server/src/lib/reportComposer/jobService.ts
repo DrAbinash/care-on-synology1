@@ -1045,8 +1045,10 @@ async function failJob(
  * B5 — the lease a COMPOSING row holds before the consumer tick declares its
  * worker gone.
  *
- * Chosen against the two clocks that already exist: the queue requeues a stale
- * RUNNING row after 10 minutes (radiologyJobs.requeueStaleRunningJobs), and a
+ * Chosen against the two clocks that already exist: the queue requeues a RUNNING
+ * row whose lock stamp has gone quiet for 10 minutes — a live handler refreshes
+ * that stamp, so the window means silence, not runtime
+ * (radiologyJobs.requeueStaleRunningJobs) — and a
  * single compose run is bounded well below that by the engine's own model-call
  * timeouts (30–60 s per attempt, `runtime.timeoutMs`) plus bounded retries. A
  * COMPOSING row with no settle write for 15 minutes is therefore a worker that

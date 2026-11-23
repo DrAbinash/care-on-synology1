@@ -315,4 +315,181 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
 
     await db.delete(dicomRetryQueueTable).where(eqCol(dicomRetryQueueTable.operationType, holdOp));
   });
+
+  // 2026-11-23 production incident: one admin click enqueued a restore
+  // verification that legitimately runs ~33 min. The 10 min blanket reclaim did
+  // not know that, so every tick requeued the still-working row, and because the
+  // requeue path never consumes the retry budget the row stayed claimable
+  // indefinitely — ten concurrent restores, 7.1 GB of throwaway databases and
+  // 11 GB of decrypted dumps. The fixes are the heartbeat (a live attempt keeps
+  // its lock stamp fresh, so "stale" means silent, not slow) and the ownership
+  // check on write-back (an attempt that lost the row cannot restamp it).
+  test("a live handler keeps refreshing its lock, so reclaim never starts a second copy of it", async () => {
+    const { db } = await import("@workspace/db");
+    const { dicomRetryQueueTable } = await import("@workspace/db/schema");
+    const { runRadiologyJobTick, requeueStaleRunningJobs } = await import("./radiologyJobs");
+
+    const [row] = await db.insert(dicomRetryQueueTable).values({
+      operationType: op,
+      entityType: "study",
+      entityId: null,
+      payload: { marker: `${marker}-heartbeat` },
+      idempotencyKey: `vitest:${marker}-heartbeat`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+    }).returning({ id: dicomRetryQueueTable.id });
+    ids.push(row.id);
+
+    let requeuedWhileLive = 0;
+    let lockStamps = 0;
+    const tick = runRadiologyJobTick(
+      {
+        [op]: async () => {
+          for (let i = 0; i < 4; i++) {
+            await new Promise((r) => setTimeout(r, 120));
+            const [live] = await db
+              .select({ lockedAt: dicomRetryQueueTable.lockedAt })
+              .from(dicomRetryQueueTable)
+              .where(eq(dicomRetryQueueTable.id, row.id));
+            if (live?.lockedAt) lockStamps++;
+            // What the NEXT minute's tick would have done to this row, summed:
+            // once a reclaim fires the row leaves `running`, so only the count
+            // of requeues proves the attempt stayed unclaimed.
+            requeuedWhileLive += await requeueStaleRunningJobs([op], { staleMs: 300 });
+          }
+          return { ok: true, detail: "vitest-heartbeat-ok" };
+        },
+      },
+      { maxJobs: 1, jobId: row.id, workerId: `vitest-${marker}-heartbeat`, heartbeatMs: 60 },
+    );
+
+    const result = await tick;
+    // Stale window 300 ms, handler 480 ms long: with no heartbeat this is the
+    // requeue-into-duplication path that fired in production, so it must be 0.
+    expect(requeuedWhileLive).toBe(0);
+    expect(lockStamps).toBe(4);
+    expect(result.ran).toEqual([
+      expect.objectContaining({ id: row.id, operationType: op, outcome: "success" }),
+    ]);
+
+    const [after] = await db
+      .select({ status: dicomRetryQueueTable.status, lockedBy: dicomRetryQueueTable.lockedBy })
+      .from(dicomRetryQueueTable)
+      .where(eq(dicomRetryQueueTable.id, row.id));
+    expect(after.status).toBe("success");
+    expect(after.lockedBy).toBeNull();
+  }, 60_000);
+
+  test("an attempt whose row was taken over writes nothing back", async () => {
+    const { db } = await import("@workspace/db");
+    const { dicomRetryQueueTable } = await import("@workspace/db/schema");
+    const { runRadiologyJobTick } = await import("./radiologyJobs");
+
+    const [row] = await db.insert(dicomRetryQueueTable).values({
+      operationType: op,
+      entityType: "study",
+      entityId: null,
+      payload: { marker: `${marker}-takeover` },
+      idempotencyKey: `vitest:${marker}-takeover`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 1,
+    }).returning({ id: dicomRetryQueueTable.id });
+    ids.push(row.id);
+
+    const result = await runRadiologyJobTick(
+      {
+        [op]: async () => {
+          // Simulate the reclaim + re-claim that the stale window performs on a
+          // slow job: the row now belongs to someone else and is not running.
+          await db
+            .update(dicomRetryQueueTable)
+            .set({ status: "retrying", lockedBy: `vitest-other-${marker}`, lockedAt: new Date() })
+            .where(eq(dicomRetryQueueTable.id, row.id));
+          return { ok: true, detail: "late attempt" };
+        },
+      },
+      { maxJobs: 1, jobId: row.id, workerId: `vitest-${marker}-takeover` },
+    );
+
+    expect(result.ran).toEqual([
+      expect.objectContaining({ id: row.id, operationType: op, outcome: "stale_attempt" }),
+    ]);
+
+    const [after] = await db
+      .select({
+        status: dicomRetryQueueTable.status,
+        lockedBy: dicomRetryQueueTable.lockedBy,
+        retryCount: dicomRetryQueueTable.retryCount,
+      })
+      .from(dicomRetryQueueTable)
+      .where(eq(dicomRetryQueueTable.id, row.id));
+    // The new owner's claim is untouched: before these guards the late attempt
+    // overwrote it with "success" and cleared the lock.
+    expect(after.status).toBe("retrying");
+    expect(after.lockedBy).toBe(`vitest-other-${marker}`);
+    expect(after.retryCount).toBe(0);
+  }, 60_000);
+
+  test("the beat stops at the type's own window, so a wedged handler stays reclaimable", async () => {
+    const { db } = await import("@workspace/db");
+    const { dicomRetryQueueTable } = await import("@workspace/db/schema");
+    const { runRadiologyJobTick, requeueStaleRunningJobs } = await import("./radiologyJobs");
+
+    // Own operation type: this test counts requeues globally, so no other
+    // running row may be visible to the reclaim pass.
+    const wedgedOp = `${op}_wedged_${marker}`;
+    const [row] = await db.insert(dicomRetryQueueTable).values({
+      operationType: wedgedOp,
+      entityType: "study",
+      entityId: null,
+      payload: { marker: `${marker}-wedged` },
+      idempotencyKey: `vitest:${marker}-wedged`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+    }).returning({ id: dicomRetryQueueTable.id });
+    ids.push(row.id);
+
+    let requeues = 0;
+    const result = await runRadiologyJobTick(
+      {
+        [wedgedOp]: async () => {
+          // ~1200 ms of work against a 300 ms window: the beat protects the row
+          // until 300 ms, then freezes, so from ~600 ms the reclaim sees silence.
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            requeues += await requeueStaleRunningJobs([wedgedOp], { staleMs: 300 });
+          }
+          return { ok: true, detail: "vitest-wedged" };
+        },
+      },
+      {
+        maxJobs: 1,
+        jobId: row.id,
+        workerId: `vitest-${marker}-wedged`,
+        heartbeatMs: 50,
+        staleMs: 300,
+      },
+    );
+
+    expect(requeues).toBe(1);
+    expect(result.ran).toEqual([
+      expect.objectContaining({ id: row.id, operationType: wedgedOp, outcome: "stale_attempt" }),
+    ]);
+
+    const [after] = await db
+      .select({
+        status: dicomRetryQueueTable.status,
+        lockedBy: dicomRetryQueueTable.lockedBy,
+        retryCount: dicomRetryQueueTable.retryCount,
+      })
+      .from(dicomRetryQueueTable)
+      .where(eq(dicomRetryQueueTable.id, row.id));
+    // The reclaim's own state survives: the late attempt cannot re-stamp it.
+    expect(after.status).toBe("retrying");
+    expect(after.lockedBy).toBeNull();
+    expect(after.retryCount).toBe(0);
+  }, 60_000);
 });

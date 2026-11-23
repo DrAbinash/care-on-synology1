@@ -17,6 +17,40 @@ export const CLAIMABLE_STATUSES: ReadonlySet<RadiologyJobStatus> = new Set(["pen
 /** Dead-letter = abandoned: retries exhausted, visible, never auto-retried. */
 export const DEAD_LETTER_STATUS: RadiologyJobStatus = "abandoned";
 
+/** How long a RUNNING row may go without refreshing its lock stamp before the
+ *  runner treats it as belonging to a dead worker. A live attempt refreshes
+ *  `locked_at` while its handler runs (radiologyJobs.startJobHeartbeat), so this
+ *  window measures SILENCE, not job duration — which is what lets it stay short
+ *  without cutting long jobs off. */
+export const DEFAULT_STALE_RUNNING_MS = 10 * 60_000;
+
+/** Types measured to run longer than the default window, with the window each
+ *  one needs. Keep this HERE rather than at the call sites: three different
+ *  ticks drain `radiology_restore_verify` (the minute consumer, the ops-tick
+ *  endpoint and an explicit canary), and a policy any of them can forget to
+ *  pass is a policy that will be forgotten.
+ *
+ *  radiology_restore_verify — a full decrypt + restore of the ~1.1 GB dump.
+ *  Measured on the NAS 2026-11-23: 26–33 min uncontended, 118.8 min when the
+ *  box was already busy. With the 10 min window applied blindly the same row
+ *  was requeued every tick while its earlier attempt was still working, and
+ *  since reclaim does not consume the retry budget nothing bounded the copies:
+ *  one admin click became ten concurrent restores, 7.1 GB of throwaway
+ *  databases and 11 GB of decrypted dumps in the container's /tmp. */
+const LONG_RUNNING_JOB_STALE_MS: Record<string, number> = {
+  radiology_restore_verify: 4 * 60 * 60_000,
+};
+
+/** Resolve the stale window for one operation type: an explicit per-caller
+ *  override, then the measured long-runners, then the default. */
+export function resolveStaleRunningMs(
+  operationType: string,
+  byType: Record<string, number> = {},
+  fallback = DEFAULT_STALE_RUNNING_MS,
+): number {
+  return byType[operationType] ?? LONG_RUNNING_JOB_STALE_MS[operationType] ?? fallback;
+}
+
 /** Exponential backoff with a hard cap — never a tight retry loop. */
 export function computeBackoffMs(retryCount: number): number {
   const base = 60_000; // 1 minute
@@ -77,9 +111,10 @@ export function decideFailure(args: {
   };
 }
 
-/** A "running" job whose lock is older than the stale window belongs to a
- *  worker that died/restarted — requeue it. Handlers must therefore be
- *  idempotent; external-send handlers re-check their subject's state before
+/** A "running" job whose lock stamp has gone quiet for longer than the stale
+ *  window belongs to a worker that died/restarted — requeue it. A live handler
+ *  keeps its stamp fresh, so this never fires mid-job. Handlers must therefore
+ *  be idempotent; external-send handlers re-check their subject's state before
  *  acting (see radiologyJobHandlers), so a requeue never double-sends. */
 export function isStaleRunning(args: {
   status: RadiologyJobStatus;
@@ -89,7 +124,7 @@ export function isStaleRunning(args: {
 }): boolean {
   if (args.status !== "running") return false;
   if (!args.lockedAt) return true; // running without a lock stamp is corrupt → requeue
-  return args.now.getTime() - args.lockedAt.getTime() > (args.staleMs ?? 10 * 60_000);
+  return args.now.getTime() - args.lockedAt.getTime() > (args.staleMs ?? DEFAULT_STALE_RUNNING_MS);
 }
 
 /** Manual dead-letter retry (repair tool): abandoned → retrying, due now. */
