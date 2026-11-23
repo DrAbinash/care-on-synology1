@@ -9,7 +9,7 @@ import {
   Plus, Save, RefreshCw, Play, Trash2, X, CheckCircle2,
   AlertTriangle, Database, HardDrive, Cloud, Clock, Settings,
   ChevronDown, ChevronUp, Server, Info, Download, Upload, Archive,
-  FileUp, FileDown, ShieldAlert,
+  FileUp, FileDown, ShieldAlert, ExternalLink,
 } from "lucide-react";
 
 interface BackupJob {
@@ -234,6 +234,9 @@ interface BackupStatus {
     anyDueNow: boolean;
   };
   restoreVerification: { status: EvidenceState | string; message: string; ranAt: string | null; stepCount: number; failedSteps: string[] };
+  /** Address of the off-NAS backup console (Duplicati), set in Settings → Clinic Info. Absent on
+   *  an older server, empty when it has never been configured. */
+  backupConsoleUrl?: string;
   offNas: { state: EvidenceState; message: string; sameVolumeAsAppData: boolean | null };
 }
 
@@ -259,7 +262,14 @@ function formatBackupSize(n: number | null | undefined): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function EvidenceCard(props: { state: EvidenceState; title: string; primary: string; secondary?: string; detail?: string }) {
+function EvidenceCard(props: {
+  state: EvidenceState;
+  title: string;
+  primary: string;
+  secondary?: string;
+  detail?: string;
+  link?: { href: string; label: string };
+}) {
   return (
     <div className={`rounded-xl border bg-card p-4 ${props.state === "CRITICAL" ? "border-red-300" : props.state === "UNKNOWN" ? "border-dashed" : ""}`}>
       <div className="flex items-center gap-2 mb-1">
@@ -272,8 +282,34 @@ function EvidenceCard(props: { state: EvidenceState; title: string; primary: str
       <p className="text-xs text-muted-foreground">{props.primary}</p>
       {props.secondary && <p className="text-[10px] text-muted-foreground mt-0.5">{props.secondary}</p>}
       {props.detail && <p className="text-[10px] mt-1 leading-snug">{props.detail}</p>}
+      {props.link && (
+        <a
+          href={props.link.href}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-medium underline underline-offset-2"
+        >
+          <ExternalLink size={12} className="shrink-0" />
+          {props.link.label}
+        </a>
+      )}
     </div>
   );
+}
+
+/**
+ * The console address is typed into a settings box by hand, so it is untrusted text: only an
+ * http(s) URL becomes a link. Anything else — a half-remembered note, a `javascript:` payload —
+ * becomes no link at all.
+ */
+function safeConsoleHref(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 function formatBytes(n: number | null): string {
@@ -497,6 +533,7 @@ export default function BackupReplication() {
     queryFn: () => api.get("/api/admin/backup-replication/status"),
   });
   const overview = status?.overview ?? null;
+  const consoleHref = safeConsoleHref(status?.backupConsoleUrl);
   const fmtDateTime = useServerZoneFormatter(status?.serverTimezone, { dateStyle: "medium", timeStyle: "short" });
 
   return (
@@ -578,6 +615,12 @@ export default function BackupReplication() {
           primary={status ? status.offNas.message : "Checking…"}
           secondary={status?.offNas.sameVolumeAsAppData === true
             ? "RAID1 mirrors the same disks. A second folder on the same volume is the same copy, not a second one."
+            : undefined}
+          link={consoleHref
+            ? { href: consoleHref, label: "Open Duplicati and check the job that makes this copy" }
+            : undefined}
+          detail={status && !consoleHref
+            ? "No backup console address is saved, so there is nothing to link to. Set it in Settings → Clinic Info → Backup console URL."
             : undefined}
         />
       </div>

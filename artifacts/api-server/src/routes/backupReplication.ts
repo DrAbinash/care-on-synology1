@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { backupJobsTable, backupJobLogsTable } from "@workspace/db";
+import { backupJobsTable, backupJobLogsTable, clinicSettingsTable } from "@workspace/db";
 import { eq, desc } from "drizzle-orm";
 import { spawn } from "node:child_process";
 import { promises as fs, createWriteStream, createReadStream } from "node:fs";
@@ -823,6 +823,23 @@ backupReplicationRouter.get("/jobs", requireAdmin as any, async (req, res): Prom
 // One answer to "are we backed up", built from the same per-job evidence the job list shows, plus
 // the two things no job row can say: whether a restore has ever been proven, and whether a copy
 // exists that would survive this box. Both report Unknown when CARE cannot see them.
+
+/** Duplicati runs on the NAS host, outside this container and behind its own password, so CARE can
+ *  never read its job list. The link is the honest substitute: it points at the console an admin
+ *  can actually look in. Empty means the address was never configured in Settings. */
+async function readBackupConsoleUrl(): Promise<string> {
+  try {
+    const [row] = await db
+      .select({ backupConsoleUrl: clinicSettingsTable.backupConsoleUrl })
+      .from(clinicSettingsTable)
+      .limit(1);
+    return (row?.backupConsoleUrl ?? "").trim();
+  } catch {
+    // The column arrives with a migration; the status page must not go red because of it.
+    return "";
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 backupReplicationRouter.get("/status", requireAdmin as any, async (_req, res): Promise<void> => {
   try {
@@ -846,6 +863,7 @@ backupReplicationRouter.get("/status", requireAdmin as any, async (_req, res): P
       })),
       overview,
       restoreVerification: await restoreVerificationEvidence(),
+      backupConsoleUrl: await readBackupConsoleUrl(),
       offNas: offNasEvidence({
         destinationDev: measured?.destinationDev ?? null,
         appDataDev,

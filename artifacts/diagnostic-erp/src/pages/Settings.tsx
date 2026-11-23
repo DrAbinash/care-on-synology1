@@ -870,6 +870,9 @@ type ClinicSettings = {
   id?: number;
   name: string; tagline: string; address: string; registeredAddress: string; email: string; phone: string;
   website: string; gstin: string; logoDataUrl: string | null; footerNote: string;
+  /** Address of the off-NAS backup console (Duplicati). Optional: a server before this column
+   *  existed simply does not send it. */
+  backupConsoleUrl?: string;
   patientPhotoEnabled?: boolean;
   showTatOnBill?: boolean;
   billPrintCopies?: number;
@@ -1602,6 +1605,15 @@ function ClinicInfoTab() {
           <div>
             <Label>GSTIN / Tax No.</Label>
             <Input value={current.gstin} onChange={(e) => update("gstin", e.target.value)} className="mt-1" />
+          </div>
+          <div className="md:col-span-2">
+            <Label>Backup console URL</Label>
+            <Input value={current.backupConsoleUrl ?? ""} onChange={(e) => update("backupConsoleUrl", e.target.value)} className="mt-1" placeholder="http://192.168.1.137:8200" />
+            <p className="text-xs text-muted-foreground mt-1">
+              The Duplicati address on the NAS. Backup &amp; Replication links to it so the off-box copy can be
+              checked from here. CARE still cannot read Duplicati&rsquo;s jobs, and the console asks its own
+              password. Leave empty to remove the link.
+            </p>
           </div>
           <div className="md:col-span-2">
             <Label>Bill Footer Note</Label>
