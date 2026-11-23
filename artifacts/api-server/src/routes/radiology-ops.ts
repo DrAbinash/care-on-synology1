@@ -142,7 +142,11 @@ radiologyOpsRouter.post("/restore-verify", requireAdminRole, async (req: StaffAu
     idempotencyKey: `restore_verify:${Date.now()}`,
     maxRetries: 1, // expensive; never auto-retried
   });
-  res.status(202).json({ ok: true, jobId: job.id, note: "queued — result lands in radiology_ops_checks (health → restoreVerification)" });
+  res.status(202).json({
+    ok: true,
+    jobId: job.id,
+    note: "queued — verifies the newest stored DB/FULL backup artifact, or a fresh dump when none exists; result lands in radiology_ops_checks (health → restoreVerification)",
+  });
 });
 
 // ── Phase 10 — flag registry (admin) ─────────────────────────────────────────

@@ -313,13 +313,35 @@ export const RESTORE_VERIFY_JOB = "radiology_restore_verify";
 const restoreVerifyHandler: RadiologyJobHandler = async (job) => {
   const payload = (job.payload ?? {}) as { backupPath?: string | null; ranBy?: string };
   const { runRestoreVerification } = await import("./restoreVerification");
+  const { latestVerifiableBackupArtifact, describeBackupArtifactSource } = await import("./backupArtifact");
+
+  // The ops button posts an empty body, so a click used to mean "let the engine
+  // take its own fresh pg_dump": ~1.1 GB read off the LIVE database, and a green
+  // check that had never opened a backup file. Same rule as the scheduler now —
+  // an explicitly supplied path wins, otherwise verify the newest stored
+  // artifact that contains the database.
+  const explicitPath = typeof payload.backupPath === "string" && payload.backupPath.length > 0
+    ? payload.backupPath
+    : null;
+  const artifact = explicitPath ? null : await latestVerifiableBackupArtifact().catch(() => null);
+  const sourceLabel = explicitPath
+    ? `explicitly supplied path ${explicitPath}`
+    : describeBackupArtifactSource(artifact);
+
   const result = await runRestoreVerification({
-    backupPath: payload.backupPath ?? undefined,
+    backupPath: explicitPath ?? artifact?.path,
     ranBy: payload.ranBy ?? "job",
+    sourceLabel,
   });
   return result.ok
-    ? { ok: true, detail: `restore proven in ${result.durationMs}ms (${result.steps.length} steps)` }
-    : { ok: false, detail: result.steps.filter((s) => !s.ok).map((s) => `${s.name}: ${s.detail}`).join("; ").slice(0, 400) };
+    ? { ok: true, detail: `restore proven in ${result.durationMs}ms — ${sourceLabel}`.slice(0, 400) }
+    : {
+        ok: false,
+        detail: `${sourceLabel}: ${result.steps
+          .filter((s) => !s.ok)
+          .map((s) => `${s.name}: ${s.detail}`)
+          .join("; ")}`.slice(0, 400),
+      };
 };
 
 /** The handler registry the cron tick + ops tick endpoint run with. */

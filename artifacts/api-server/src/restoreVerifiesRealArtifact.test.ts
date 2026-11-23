@@ -23,10 +23,17 @@ let verificationResult = { ok: true, steps: [] as Array<{ ok: boolean; name: str
 const alerts: Array<{ subject: string; html: string }> = [];
 
 // Minimal Drizzle-shaped query builder returning `rows`.
+//
+// `innerJoin` is modelled because the artifact selector now joins
+// `backup_job_logs` to `backup_jobs` to filter by backup scope. The scope
+// predicate lives in the SQL WHERE clause, so these tests still exercise the
+// walk-back over `rows` rather than a second copy of the filter; the filter
+// itself is proved against a real database in lib/backupArtifact.request.test.ts.
 function selectChain() {
   const chain = {
     from: () => chain,
     where: () => chain,
+    innerJoin: () => chain,
     orderBy: () => chain,
     limit: () => Promise.resolve(rows),
   };
