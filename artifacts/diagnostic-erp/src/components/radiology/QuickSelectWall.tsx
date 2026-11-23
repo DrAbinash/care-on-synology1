@@ -77,7 +77,28 @@ export interface WallActions {
   toggleTab(tab: QuickStudyTab, isActive: boolean): void;
   /** Move boxes that name no study tab onto a real, switched-on one. */
   fileBoxes(boxes: QuickFinding[], tab: QuickStudyTab): void;
+  /**
+   * The Findings macro boxes the workspace shows above the editor. They are the
+   * second authored store on this page, so the wall lists them where the admin
+   * expects them — under the study they belong to — and hands the press back to
+   * the page that owns the editor.
+   */
+  newMacro(setKey: string, studyName: string): void;
+  editMacro(tile: WallMacroTile, setKey: string, studyName: string): void;
+  resetMacros(setKey: string, studyName: string): void;
 }
+
+export type WallMacroTile = {
+  id: string;
+  label: string;
+  text: string;
+  /** Written here rather than shipped. */
+  custom?: boolean;
+  /** One press writes several linked observations, so its text is a summary. */
+  bundle?: boolean;
+};
+
+export type WallMacroSet = { key: string; label: string; tiles: WallMacroTile[] };
 
 const PROVENANCE_STYLE: Record<string, string> = {
   "built-in": "border-muted-foreground/30 text-muted-foreground",
@@ -329,6 +350,45 @@ function MeasurementRow({ measurement, actions }: { measurement: QuickMeasuremen
 }
 
 /**
+ * One Findings macro box. Its text is what one press inserts at the cursor, so
+ * the row shows that text rather than a section sentence — and a bundle says so,
+ * because its text is only a summary of the linked observations.
+ */
+function MacroRow({ tile, setKey, studyName, actions }: {
+  tile: WallMacroTile;
+  setKey: string;
+  studyName: string;
+  actions: WallActions;
+}) {
+  return (
+    <div className="group flex items-start gap-2 py-1.5" data-testid={`qs-wall-macro-${tile.id}`}>
+      <span className="w-44 shrink-0 truncate text-sm font-medium" title={tile.label}>{tile.label}</span>
+      {tile.bundle && (
+        <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] text-muted-foreground" title="One press writes several linked observations, not this sentence.">
+          linked observations
+        </span>
+      )}
+      {tile.custom && (
+        <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] ${PROVENANCE_STYLE["your-box"]}`}>
+          written here
+        </span>
+      )}
+      <span className="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">{preview(tile.text)}</span>
+      <div className="flex shrink-0 items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+        <button
+          onClick={() => actions.editMacro(tile, setKey, studyName)}
+          className="text-muted-foreground hover:text-primary"
+          title="Edit this macro"
+          data-testid={`quick-macro-edit-${tile.id}`}
+        >
+          <Pencil size={12} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
  * One report section of one study. Technique is the exception to the "empty
  * sections do not render" rule for a study a report can reach: a study always
  * has a technique, and its header is where the section's wording starts from, so
@@ -394,7 +454,7 @@ function CardTitle({ group }: { group: WallGroup }) {
 }
 
 function GroupCard({
-  group, tabs, actions, open, onToggle, lockedOpen, searching,
+  group, tabs, actions, open, onToggle, lockedOpen, searching, macroSet,
 }: {
   group: WallGroup;
   tabs: QuickStudyTab[];
@@ -405,6 +465,8 @@ function GroupCard({
   lockedOpen?: boolean;
   /** A query is live, so a block with no match in it stays off the screen. */
   searching?: boolean;
+  /** The Findings macro boxes this study resolves to, if any. */
+  macroSet?: WallMacroSet | null;
 }) {
   const tab = group.tabId != null ? tabs.find((t) => t.id === group.tabId) ?? null : null;
   const reachable = group.status === "active" || group.status === "shared";
@@ -523,6 +585,33 @@ function GroupCard({
             />
           ))}
 
+          {/* The Findings macro boxes the workspace puts above the editor. They
+              are a second authored store, so the wall lists them under the study
+              they resolve to instead of leaving them in a panel of their own —
+              and says where they are saved, because that is the part an admin
+              cannot infer from the screen. */}
+          {macroSet && !searching && reachable && (
+            <div className="border-t pt-2" data-testid="qs-wall-section-macros">
+              <BlockHeader
+                title="Findings macros"
+                count={macroSet.tiles.length}
+                addLabel="New macro"
+                onAdd={() => actions.newMacro(macroSet.key, group.name)}
+                onRestore={() => actions.resetMacros(macroSet.key, group.name)}
+                restoreTitle="Discard this workstation's edits and show the built-in macro boxes again."
+              />
+              <p className="text-[11px] text-muted-foreground">
+                The coloured boxes at the top of Findings in the reporting workspace — one press inserts this text at
+                the cursor, with the first [bracket] selected for typing over. {tally(macroSet.tiles.length, "box")}{" "}
+                for {macroSet.label}. Saved in this browser, not on the server, so this is what this workstation
+                shows; the buttons above are the clinic's.
+              </p>
+              {macroSet.tiles.map((tile) => (
+                <MacroRow key={tile.id} tile={tile} setKey={macroSet.key} studyName={group.name} actions={actions} />
+              ))}
+            </div>
+          )}
+
           {(group.chips.length > 0 || (!searching && reachable)) && (
             <div className="border-t pt-2" data-testid="qs-wall-section-chips">
               <BlockHeader
@@ -557,11 +646,13 @@ function GroupCard({
 }
 
 export default function QuickSelectWallView({
-  wall, tabs, actions,
+  wall, tabs, actions, macros,
 }: {
   wall: QuickSelectWall;
   tabs: QuickStudyTab[];
   actions: WallActions;
+  /** The Findings macro boxes per study group, keyed by `group.key`. */
+  macros?: Record<string, WallMacroSet>;
 }) {
   const [query, setQuery] = useState("");
   // `undefined` = the admin has not chosen yet, so the first study is open and
@@ -585,6 +676,7 @@ export default function QuickSelectWallView({
       group={group}
       tabs={tabs}
       actions={actions}
+      macroSet={macros?.[group.key] ?? null}
       searching={searched}
       lockedOpen={lockedOpen}
       // While searching, every study the query hit is open: a result you have to

@@ -11,9 +11,13 @@ import { useToast } from "@/hooks/use-toast";
 import { ChevronDown, ChevronRight, Plus, Trash2, Pencil, X, Save } from "lucide-react";
 import type { QuickFinding, QuickStudyTab, QuickMeasurement, QuickProtocol, QuickClinicalHistoryChip } from "@/components/radiology/QuickFindingsPanel";
 import StructuredQuestionsEditor from "@/components/radiology/StructuredQuestionsEditor";
-import { ChocolateBoxSettingsPanel } from "@/components/radiology/zai-workspace/chocolate-box-macros";
-import QuickSelectWallView, { type WallActions } from "@/components/radiology/QuickSelectWall";
+import { MacroBoxEditor, type ChocolateEditorState } from "@/components/radiology/zai-workspace/chocolate-box-macros";
+import QuickSelectWallView, { type WallActions, type WallMacroSet } from "@/components/radiology/QuickSelectWall";
 import { buildQuickSelectWall, type WallSection } from "@/lib/quickSelectWall";
+import {
+  CHOCOLATE_BOX_CHANGED, chocolateBoxSetFor, loadChocolateTiles, resetChocolateTiles,
+} from "@/lib/findingsMacros";
+import { buildReportingStudyContext } from "@/lib/reportingStudyContext";
 import type { Modality } from "@/lib/zai-workspace/types";
 import {
   conflictGroupWordsMissingFromText,
@@ -80,6 +84,8 @@ export default function RadiologyQuickSelectSettings() {
   const [editingTab, setEditingTab] = useState<{ id: number; name: string; techniqueText: string; normalText: string } | null>(null);
   const [editingProtocol, setEditingProtocol] = useState<(typeof EMPTY_PROTOCOL & { id?: number; checklistText?: string }) | null>(null);
   const [editingChip, setEditingChip] = useState<(typeof EMPTY_CHIP & { id?: number }) | null>(null);
+  const [macroEditor, setMacroEditor] = useState<ChocolateEditorState | null>(null);
+  const [macroTick, setMacroTick] = useState(0);
   const trayRef = useRef<HTMLDivElement | null>(null);
 
   const { data, isLoading } = useQuery<QuickSelectData>({
@@ -257,10 +263,43 @@ export default function RadiologyQuickSelectSettings() {
   // An editor opens from a row that can be far down the wall, so the tray it
   // appears in is scrolled into view — otherwise the press looks like it did
   // nothing and the admin starts the search again.
-  const editorOpen = !!(editingFinding || editingMeasurement || editingTab || editingProtocol || editingChip);
+  const editorOpen = !!(editingFinding || editingMeasurement || editingTab || editingProtocol || editingChip || macroEditor);
   useEffect(() => {
     if (editorOpen) trayRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
-  }, [editingFinding, editingMeasurement, editingTab, editingProtocol, editingChip]);
+  }, [editingFinding, editingMeasurement, editingTab, editingProtocol, editingChip, macroEditor]);
+
+  // The macro boxes are the workspace's own library, which lives in this
+  // browser and announces every change on `care:chocolate-box-changed`, so the
+  // wall re-reads it rather than going stale under the editor.
+  useEffect(() => {
+    const sync = () => setMacroTick((n) => n + 1);
+    window.addEventListener(CHOCOLATE_BOX_CHANGED, sync);
+    return () => window.removeEventListener(CHOCOLATE_BOX_CHANGED, sync);
+  }, []);
+
+  // Which macro set each study card shows is resolved the same way the reporting
+  // workspace resolves it, so the wall cannot list a box the workspace will not
+  // offer — the mistake the separate panel made by listing every set at once.
+  const macros = useMemo(() => {
+    const byGroup: Record<string, WallMacroSet> = {};
+    for (const group of wall.groups) {
+      if (group.status !== "active" && group.status !== "shared") continue;
+      const set = chocolateBoxSetFor(buildReportingStudyContext({ regions: [group.name], source: "override" }));
+      if (!set) continue;
+      byGroup[group.key] = {
+        key: set.key,
+        label: set.label,
+        tiles: loadChocolateTiles(set.key).map((t) => ({
+          id: t.id,
+          label: t.label,
+          text: t.text,
+          custom: t.custom,
+          bundle: (t.observations?.length ?? 0) > 0,
+        })),
+      };
+    }
+    return byGroup;
+  }, [wall, macroTick]);
 
   const openFinding = (studyType: string, section?: WallSection) => setEditingFinding({
     ...EMPTY_FINDING,
@@ -329,6 +368,21 @@ export default function RadiologyQuickSelectSettings() {
           });
         })
         .catch(onErr);
+    },
+    newMacro: (setKey) => setMacroEditor({ key: setKey, tile: null }),
+    // The wall shows a summary of each box; the editor needs the real tile, with
+    // its linked observations and server id, so it is re-read from the library.
+    editMacro: (tile, setKey) => {
+      const full = loadChocolateTiles(setKey).find((t) => t.id === tile.id);
+      if (full) setMacroEditor({ key: setKey, tile: full });
+    },
+    resetMacros: (setKey, studyName) => {
+      if (!window.confirm(`Discard this workstation's edits to the ${studyName} macro boxes and show the built-in ones again?`)) return;
+      resetChocolateTiles(setKey);
+      toast({
+        title: `Built-in macro boxes restored for ${studyName}`,
+        description: "They were saved in this browser, so only this workstation changes.",
+      });
     },
   };
 
@@ -770,10 +824,12 @@ export default function RadiologyQuickSelectSettings() {
       {isLoading ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
       ) : (
-        <QuickSelectWallView wall={wall} tabs={tabs} actions={actions} />
+        <QuickSelectWallView wall={wall} tabs={tabs} actions={actions} macros={macros} />
       )}
 
-      <ChocolateBoxSettingsPanel />
+      {/* The macro boxes have no panel of their own any more: they are listed
+          inside the study that resolves to them, and this is their editor. */}
+      <MacroBoxEditor state={macroEditor} onClose={() => setMacroEditor(null)} />
     </div>
   );
 }

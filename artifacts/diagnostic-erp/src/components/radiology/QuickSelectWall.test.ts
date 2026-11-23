@@ -1,7 +1,7 @@
 import React, { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import QuickSelectWallView, { type WallActions } from "./QuickSelectWall";
+import QuickSelectWallView, { type WallActions, type WallMacroSet } from "./QuickSelectWall";
 import type {
   QuickClinicalHistoryChip,
   QuickFinding,
@@ -69,8 +69,8 @@ const wall = (over: Partial<WallInput> = {}) => buildQuickSelectWall(
   { tabs: [], findings: [], protocols: [], chips: [], measurements: [], ...over },
 );
 
-const markup = (over: Partial<WallInput> = {}) => renderToStaticMarkup(
-  createElement(QuickSelectWallView, { wall: wall(over), tabs: over.tabs ?? [], actions }),
+const markup = (over: Partial<WallInput> = {}, macros?: Record<string, WallMacroSet>) => renderToStaticMarkup(
+  createElement(QuickSelectWallView, { wall: wall(over), tabs: over.tabs ?? [], actions, macros }),
 );
 
 /** The offset of a rendered heading, so ordering can be asserted, or a hard fail. */
@@ -275,5 +275,82 @@ describe("a box that names no study tab is a decision, not a dead row", () => {
     expect(html).toContain('<option value="1">X-Ray Chest PA</option>');
     expect(html).toContain('<option value="2">X-Ray Chest AP</option>');
     expect(html).not.toContain('<option value="3">Brain</option>');
+  });
+});
+
+describe("the Findings macro boxes the workspace shows are listed inside their study", () => {
+  const brainStudy = () => ({
+    tabs: [tab(1, "Brain")],
+    findings: [box(20, { studyType: "Brain", studyTabId: 1, label: "Normal", findingText: "No acute infarct." })],
+  });
+  const brainMacros = (): Record<string, WallMacroSet> => ({
+    "tab:1": {
+      key: "brain",
+      label: "Brain",
+      tiles: [
+        { id: "infarct", label: "Infarct", text: "Restricted diffusion in the MCA territory." },
+        { id: "bundle", label: "Trauma bundle", text: " multifocal haemorrhages …", bundle: true },
+        { id: "local", label: "My clinic box", text: "Custom wording.", custom: true },
+      ],
+    },
+  });
+
+  it("puts the macro block after the report sections and before the chips", () => {
+    const html = markup(
+      { ...brainStudy(), chips: [chip(30, "Brain", "Headache")] },
+      brainMacros(),
+    );
+    expect(at(html, "Findings")).toBeLessThan(at(html, "Findings macros"));
+    expect(at(html, "Findings macros")).toBeLessThan(at(html, "Clinical history chips"));
+  });
+
+  it("shows each macro tile with its insert text, and flags a bundle", () => {
+    const html = markup(brainStudy(), brainMacros());
+    expect(html).toContain("qs-wall-macro-infarct");
+    expect(html).toContain("Restricted diffusion in the MCA territory.");
+    expect(html).toContain("qs-wall-macro-bundle");
+    // The bundle badge says one press writes several linked observations, so
+    // the row's text is not the whole story.
+    expect(html).toContain("linked observations");
+    // A custom box says so, and the wording is stated once.
+    expect(html).toContain("qs-wall-macro-local");
+    expect(html).toContain("written here");
+  });
+
+  it("says where the macros are saved, because the admin cannot infer it", () => {
+    const html = markup(brainStudy(), brainMacros());
+    expect(html).toContain("Saved in this browser, not on the server");
+    // The buttons above live on the server; the wording has to draw the line.
+    expect(html).toContain("the buttons above are the clinic");
+  });
+
+  it("does not render a macro block on a study that resolves to no set", () => {
+    // A thyroid study resolves to no built-in macro set, and the page passes
+    // no macro entry for its key. Hiding the block keeps the admin from seeing
+    // an empty "Findings macros" heading per study.
+    const html = markup({
+      tabs: [tab(2, "Thyroid")],
+      findings: [box(21, { studyType: "Thyroid", studyTabId: 2, label: "Colloid goitre", findingText: "Enlarged gland." })],
+    }, brainMacros());
+    expect(html).not.toContain("qs-wall-section-macros");
+  });
+
+  it("hides the macro block for a switched-off study — the workspace does not show its macros either", () => {
+    const html = markup({
+      tabs: [tab(1, "Brain"), tab(2, "Thyroid", { isActive: false })],
+      findings: [
+        box(20, { studyType: "Brain", studyTabId: 1, findingText: "No acute infarct." }),
+        box(21, { studyType: "Thyroid", studyTabId: 2, findingText: "Enlarged gland." }),
+      ],
+    }, {
+      "tab:1": { key: "brain", label: "Brain", tiles: [{ id: "infarct", label: "Infarct", text: "Restricted diffusion." }] },
+      "tab:2": { key: "thyroid", label: "Thyroid", tiles: [{ id: "nodule", label: "Nodule", text: "Dominant nodule." }] },
+    });
+    // Brain is on and open — its macro appears.
+    expect(html).toContain("qs-wall-macro-infarct");
+    // Thyroid is off and locked closed — neither its macro row nor the label
+    // is on screen: same rule as its buttons.
+    expect(html).not.toContain("qs-wall-macro-nodule");
+    expect(html).not.toContain("Dominant nodule.");
   });
 });

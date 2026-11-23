@@ -235,7 +235,13 @@ describe("Findings workspace — macros, hero editor, one drawer at a time", () 
     expect(workspace).toContain("<ChocolateBoxMacros");
     expect(box).toContain('data-testid="chocolate-box-add"');
     expect(box).toContain("upsertChocolateTile");
-    expect(settings).toContain("<ChocolateBoxSettingsPanel");
+    // The settings page used to host a separate `ChocolateBoxSettingsPanel`
+    // listing every macro set at once. That panel is gone: the wall now shows
+    // the set that resolves to each study, and the page renders the shared
+    // `MacroBoxEditor` when a row's edit / new is pressed. Pinning the new
+    // reality here keeps a re-add of the panel from silently resurrecting it.
+    expect(settings).not.toContain("<ChocolateBoxSettingsPanel");
+    expect(settings).toContain("<MacroBoxEditor");
   });
 
   it("keeps the editor as the hero: no strip of its own, one per section instead", () => {
