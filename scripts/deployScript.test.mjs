@@ -938,12 +938,73 @@ const SCENARIOS = [
     // checkout did to the script.
     expect: { rc: 0,
       out: ["REHEARSAL (no deploy)", "run 2 of 2", "REHEARSAL COMPLETE",
-            "still running the images from"],
+            "still running", "asked of the containers, not read from Git"],
       notOut: ["DEPLOYMENT COMPLETE", "Pinning rollback tags", "Stamping the build identity"],
       // Read as the SECOND run's behaviour: no tag, no build, no recreate.
       notCalls: [PIN, BUILD, UP],
       callCounts: { "git merge --ff-only": 2 } },
   }],
+
+  // ── "What is deployed now" must be the containers' answer ─────────────────
+  // Witnessed on the clinic's box, not invented: at 2026-11-23T04:43:15Z the
+  // re-executed rehearsal of PR #1425 printed
+  //     2/6  What is deployed now
+  //          commit   35818265686310f15abdca114aa167637399d101 (main)
+  // and closed with "The clinic is still running the images from 35818265". Both
+  // were Git. `care-api` was serving fccc0248a747 and said so on /api/health, and
+  // it still is: the rehearsal builds nothing. So the most-read section of the log
+  // named the wrong thing, and the three refusal messages that quote PRE_SHA
+  // ("the clinic is still serving X") would have told a panicked operator to wait
+  // for code that was never live. The harness could not express this at all until
+  // the curl stub could answer with a sha that is neither the checkout's nor the
+  // target's (STUB_RUNNING_SHA) — which is why the defect survived every scenario
+  // written before these three.
+  ["RI1-rehearsal-names-the-containers-not-the-checkout", {
+    selfCopy: true, args: ["--check"],
+    // The containers report 333… while the checkout moves 111… → 222…: the exact
+    // shape of 23 Nov (checkout ahead of production), and the only shape that
+    // separates "ask the API" from "read Git".
+    env: { STUB_RUNNING_SHA: "333333333333" },
+    expect: { rc: 0,
+      out: ["run 2 of 2", "REHEARSAL COMPLETE",
+            // The second process holds the new checkout and the old containers.
+            "differ: Git holds 2222222, the API reports 333333333333",
+            "still running 333333333333 (asked of the containers, not read from Git)"],
+      notOut: ["still running 222222222222", "still running 111111111111",
+               "still running the images from"],
+      notCalls: [PIN, BUILD, UP],
+      callCounts: { "git merge --ff-only": 2 } },
+  }],
+
+  ["RI2-a-failed-build-advises-the-commit-the-clinic-actually-serves", {
+    // The advice line is read at 01:30 by a person deciding whether to wait or
+    // roll back, and it currently quotes Git. Build fails after the checkout has
+    // moved, containers report 333….
+    env: { STUB_RUNNING_SHA: "333333333333" },
+    state: { "build.rc": "1" },
+    expect: { rc: 1,
+      out: ["The build failed",
+            "The clinic is still serving 333333333333 (asked of the containers, not read from Git). That is what the containers hold"],
+      notOut: ["The clinic is still serving 111111111111",
+               "The clinic is still serving 222222222222"],
+      notCalls: [UP] },
+  }],
+
+  ["RI3-an-unanswered-api-is-reported-as-unknown-not-as-git", {
+    // The fallback matters more than the happy path: a box whose API is down is
+    // exactly the box where quoting Git would be wrong, and it is the state this
+    // script is most often read in. /api/health must not be answered from the
+    // checkout when it does not answer.
+    args: ["--check"],
+    env: { STUB_NO_HEALTH_BODY: "1" },
+    expect: { rc: 0,
+      out: ["running commit", "unknown — /api/health reported no commit",
+            "still running unknown — /api/health reported no commit"],
+      notOut: ["differ: Git holds", "still running 111111111111",
+               "still running 222222222222", "still running the images from"],
+      notCalls: [PIN, BUILD, UP] },
+  }],
+
 
   ["V1-downtime-stops-where-the-clinic-comes-back", {
     // The 10s belongs to the /api/health read, which runs strictly AFTER the
@@ -1692,6 +1753,36 @@ const MUTANTS = [
     from: "{{range .Containers}}{{.IPv4Address}} {{end}}",
     to:   "{{range .NothingAtAll}}{{.IPv4Address}} {{end}}", count: 1,
     killedBy: ["X5-a-network-docker-allocated-itself-is-still-probed"] },
+
+  // ── RI: "what is deployed now" is the containers' answer, not Git's ───────
+  // The heading every operator reads first. Each mutant puts back one of the
+  // four ways the script used to name the CHECKOUT as if it were the running
+  // code, which is exactly what it did on the clinic's box at
+  // 2026-11-23T04:43:15Z (checkout 35818265…, care-api serving fccc0248a747).
+  { id: "RI1m", note: "the rehearsal's closing line reads the running commit off Git again",
+    from: "    printf '  The clinic is still running %s\\n' \"$RUNNING_DESC\"",
+    to:   "    printf '  The clinic is still running the images from %s (that is what the containers hold, not Git).\\n' \"$(git rev-parse --short \"$PRE_SHA\")\"",
+    count: 1,
+    killedBy: ["RI1-rehearsal-names-the-containers-not-the-checkout",
+               "RI3-an-unanswered-api-is-reported-as-unknown-not-as-git",
+               "R4-a-rehearsal-that-moves-the-script-still-rehearses"] },
+
+  { id: "RI2m", note: "the failed-build advice names the commit Git holds, not the one serving",
+    from: "      \"The clinic is still serving ${RUNNING_DESC}. That is what the containers hold, not where Git points, so leave the checkout where it is.\" \\",
+    to:   "      \"The clinic is still serving $(printf '%.12s' \"$PRE_SHA\"). That is what the containers hold, not where Git points, so leave the checkout where it is.\" \\",
+    count: 1,
+    killedBy: ["RI2-a-failed-build-advises-the-commit-the-clinic-actually-serves"] },
+
+  { id: "RI3m", note: "when /api/health cannot answer, the script quotes Git as if it had",
+    from: "    RUNNING_DESC=\"unknown — /api/health reported no commit, so this run cannot name the running commit from a container\"",
+    to:   "    RUNNING_DESC=\"$(printf '%.12s' \"$PRE_SHA\")\"",
+    count: 1,
+    killedBy: ["RI3-an-unanswered-api-is-reported-as-unknown-not-as-git"] },
+
+  { id: "RI4m", note: "the checkout-vs-running divergence is never reported",
+    from: "  if [ -n \"$RUNNING_SHA\" ] && [ \"${PRE_SHA:0:${#RUNNING_SHA}}\" != \"$RUNNING_SHA\" ]; then",
+    to:   "  if false; then", count: 1,
+    killedBy: ["RI1-rehearsal-names-the-containers-not-the-checkout"] },
 ];
 
 // ── Static validation (Task 6: "perform static validation") ──────────────────
