@@ -493,7 +493,9 @@ maybe("interactive image egress — real routes, real gate, stored settings (HTT
 
     await setGlobal({ aiSecurityMode: "clinical" });
     await saveOvernightOpsControls({ deepseekCloudVisionAllowed: false });
-  });
+    // This hook boots the app and a real loopback model server; at the 10s default it
+    // intermittently dies in CI's sequential shared-DB suite with all 58 tests skipped.
+  }, 60_000);
 
   afterEach(() => {
     tagsModels.length = 0;
