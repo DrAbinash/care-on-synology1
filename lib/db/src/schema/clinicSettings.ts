@@ -23,6 +23,9 @@ export const clinicSettingsTable = pgTable("clinic_settings", {
   email: text("email").notNull().default(""),
   phone: text("phone").notNull().default(""),
   website: text("website").notNull().default(""),
+  // The off-NAS backup console (Duplicati). Empty = not configured, and the
+  // backup page then reports that rather than linking nowhere.
+  backupConsoleUrl: text("backup_console_url").notNull().default(""),
   // Nullable: NULL means "GSTIN not configured yet". The app relies on this
   // (see the GSTIN_NOT_SET placeholder cleanup at startup) so this column
   // must NOT be NOT NULL — see migrations/fix_gstin_razorpay_nullable.sql
