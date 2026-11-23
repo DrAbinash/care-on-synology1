@@ -24,7 +24,11 @@ import {
   type BackupOverviewEvidence,
 } from "../lib/backupJobEvidence";
 import { classifyRestoreVerifyDashboardStatus } from "../lib/restoreVerifyStatus";
-import { restoreVerifyCadenceState, restoreVerifyStaleHours } from "../lib/restoreVerifySchedule";
+import {
+  RESTORE_VERIFY_SCHEDULE_OPTIONS,
+  restoreVerifyCadenceState,
+  restoreVerifyStaleHours,
+} from "../lib/restoreVerifySchedule";
 import {
   DELETE_CONFIRM_PHRASE,
   formatBytes,
