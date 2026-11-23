@@ -21,6 +21,7 @@ import { dicomRetryQueueTable } from "@workspace/db/schema";
 import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import {
   CLAIMABLE_STATUSES, decideFailure, decideDeadLetterRetry, isStaleRunning,
+  resolveStaleRunningMs, DEFAULT_STALE_RUNNING_MS,
   type RadiologyJobStatus,
 } from "./radiologyJobRules";
 
@@ -55,6 +56,12 @@ export interface RadiologyTickOpts {
    * created_at >= holdBefore OR id in releasedJobIds. Explicit jobId bypasses.
    */
   legacyHold?: { holdBefore: string; releasedJobIds: number[] } | null;
+  /** Per-operation-type stale windows for the reclaim pass (see DEFAULT_STALE_RUNNING_MS). */
+  staleMsByType?: Record<string, number>;
+  /** Fallback stale window for types not listed in staleMsByType. */
+  staleMs?: number;
+  /** How often a live handler refreshes its lock stamp. Tests shorten it. */
+  heartbeatMs?: number;
 }
 
 /** Idempotent enqueue: the same idempotency key never creates a second job.
@@ -90,15 +97,33 @@ export async function enqueueRadiologyJob(args: {
   return { id: existing?.id ?? -1, created: false };
 }
 
-/** Requeue running jobs whose lock went stale (worker died/restarted). */
-export async function requeueStaleRunningJobs(handledTypes: string[], staleMs = 10 * 60_000): Promise<number> {
+/** Requeue running jobs whose lock went stale (worker died/restarted).
+ *  A live handler refreshes its lock stamp (startJobHeartbeat), so a long job
+ *  is never reclaimed merely for taking a long time; `staleMsByType` only
+ *  widens the window for types that may legitimately go quiet. */
+export async function requeueStaleRunningJobs(
+  handledTypes: string[],
+  opts: { staleMsByType?: Record<string, number>; staleMs?: number } = {},
+): Promise<number> {
   const now = new Date();
+  const byType = opts.staleMsByType ?? {};
+  const fallback = opts.staleMs ?? DEFAULT_STALE_RUNNING_MS;
   const rows = await db
-    .select({ id: dicomRetryQueueTable.id, lockedAt: dicomRetryQueueTable.lockedAt, status: dicomRetryQueueTable.status })
+    .select({
+      id: dicomRetryQueueTable.id,
+      lockedAt: dicomRetryQueueTable.lockedAt,
+      status: dicomRetryQueueTable.status,
+      operationType: dicomRetryQueueTable.operationType,
+    })
     .from(dicomRetryQueueTable)
     .where(and(eq(dicomRetryQueueTable.status, "running"), inArray(dicomRetryQueueTable.operationType, handledTypes)));
   const stale = rows.filter((r) =>
-    isStaleRunning({ status: r.status as RadiologyJobStatus, lockedAt: r.lockedAt, now, staleMs }));
+    isStaleRunning({
+      status: r.status as RadiologyJobStatus,
+      lockedAt: r.lockedAt,
+      now,
+      staleMs: resolveStaleRunningMs(r.operationType, byType, fallback),
+    }));
   if (stale.length === 0) return 0;
   await db
     .update(dicomRetryQueueTable)
@@ -220,22 +245,89 @@ async function claimNextJob(
   });
 }
 
-async function completeJob(id: number, detail?: string): Promise<void> {
+/** Keep a claimed row's lock stamp fresh while its handler runs.
+ *
+ *  The stale-reclaim pass decides whether a worker is dead by looking at how
+ *  long `locked_at` has gone unrefreshed. Without a heartbeat that window is
+ *  effectively a maximum RUNTIME, and reclaiming a row whose attempt is still
+ *  executing starts a second copy of the same work — while the requeue path
+ *  never consumes the retry budget, so nothing bounds how many copies appear.
+ *  Measured on the NAS 2026-11-23: one restore-verification click (a ~33 min
+ *  job) was requeued every 10 min and became ten concurrent restores.
+ *
+ *  Scoped to this worker's own RUNNING row, so a claim that has already been
+ *  taken over is never re-locked by the attempt that lost it.
+ *
+ *  `maxAgeMs` bounds the lease: past that age the beat stops, so a handler wedged
+ *  inside a process that is still alive becomes reclaimable again instead of
+ *  holding its row until restart. Callers pass the type's own stale window,
+ *  which is the ceiling that already applied before the heartbeat existed. */
+function startJobHeartbeat(
+  id: number,
+  workerId: string,
+  intervalMs: number,
+  maxAgeMs: number,
+): () => void {
+  const deadline = Date.now() + maxAgeMs;
+  const timer = setInterval(() => {
+    if (Date.now() >= deadline) {
+      stop();
+      return;
+    }
+    void (async () => {
+      try {
+        await db
+          .update(dicomRetryQueueTable)
+          .set({ lockedAt: new Date() })
+          .where(and(
+            eq(dicomRetryQueueTable.id, id),
+            eq(dicomRetryQueueTable.lockedBy, workerId),
+            eq(dicomRetryQueueTable.status, "running"),
+          ));
+      } catch {
+        // A missed beat only shortens how long the next reclaim waits to notice;
+        // it must never fault the job that is busy working.
+      }
+    })();
+  }, intervalMs);
+  timer.unref?.();
+  const stop = () => clearInterval(timer);
+  return stop;
+}
+
+/** Write the terminal SUCCESS state, but only if this worker still owns the
+ *  row. Returns false when the row had already been requeued or completed by
+ *  another attempt — an attempt that finished late must not re-stamp a row it
+ *  no longer holds. */
+async function completeJob(id: number, workerId: string, detail?: string): Promise<boolean> {
   const now = new Date();
-  await db
+  const updated = await db
     .update(dicomRetryQueueTable)
     .set({
       status: "success", completedAt: now, resolvedAt: now,
       lockedBy: null, lockedAt: null, updatedAt: now,
       ...(detail ? { errorDetailsJson: null, failureReason: detail.slice(0, 500) } : {}),
     })
-    .where(eq(dicomRetryQueueTable.id, id));
+    .where(and(
+      eq(dicomRetryQueueTable.id, id),
+      eq(dicomRetryQueueTable.lockedBy, workerId),
+      eq(dicomRetryQueueTable.status, "running"),
+    ))
+    .returning({ id: dicomRetryQueueTable.id });
+  return updated.length > 0;
 }
 
-async function failJob(job: RadiologyJobRow, error: string): Promise<RadiologyJobStatus> {
+/** Write the failure decision, but only if this worker still owns the row.
+ *  `job.retryCount` is the count read at claim time; a late attempt therefore
+ *  cannot reset a row another attempt already advanced or terminated. */
+async function failJob(
+  job: RadiologyJobRow,
+  workerId: string,
+  error: string,
+): Promise<{ status: RadiologyJobStatus; wrote: boolean }> {
   const now = new Date();
   const next = decideFailure({ retryCount: job.retryCount, maxRetries: job.maxRetries, now, error });
-  await db
+  const updated = await db
     .update(dicomRetryQueueTable)
     .set({
       status: next.status,
@@ -244,8 +336,13 @@ async function failJob(job: RadiologyJobRow, error: string): Promise<RadiologyJo
       failureReason: error.slice(0, 500),
       lockedBy: null, lockedAt: null, updatedAt: now,
     })
-    .where(eq(dicomRetryQueueTable.id, job.id));
-  return next.status;
+    .where(and(
+      eq(dicomRetryQueueTable.id, job.id),
+      eq(dicomRetryQueueTable.lockedBy, workerId),
+      eq(dicomRetryQueueTable.status, "running"),
+    ))
+    .returning({ id: dicomRetryQueueTable.id });
+  return { status: next.status, wrote: updated.length > 0 };
 }
 
 /** One worker tick: requeue stale claims, then run up to maxJobs due jobs.
@@ -263,7 +360,10 @@ export async function runRadiologyJobTick(
   const handledTypes = Object.keys(handlers);
   if (handledTypes.length === 0) return { requeuedStale: 0, ran: [] };
   const workerId = opts.workerId ?? `api-${process.pid}`;
-  const requeuedStale = await requeueStaleRunningJobs(handledTypes);
+  const requeuedStale = await requeueStaleRunningJobs(handledTypes, {
+    staleMsByType: opts.staleMsByType,
+    staleMs: opts.staleMs,
+  });
   const ran: Array<{ id: number; operationType: string; outcome: string }> = [];
   const maxJobs = opts.maxJobs ?? 5;
   const concurrencyByType = opts.concurrencyByType ?? {};
@@ -333,17 +433,36 @@ export async function runRadiologyJobTick(
     }
 
     try {
-      const result = await handlers[job.operationType](job);
-      if (result.ok) {
-        await completeJob(job.id, result.detail);
-        ran.push({ id: job.id, operationType: job.operationType, outcome: "success" });
-      } else {
-        const status = await failJob(job, result.detail ?? "handler reported failure");
-        ran.push({ id: job.id, operationType: job.operationType, outcome: status });
+      const staleWindowMs = resolveStaleRunningMs(
+        job.operationType,
+        opts.staleMsByType ?? {},
+        opts.staleMs ?? DEFAULT_STALE_RUNNING_MS,
+      );
+      const stopHeartbeat = startJobHeartbeat(
+        job.id,
+        workerId,
+        opts.heartbeatMs ?? 60_000,
+        staleWindowMs,
+      );
+      try {
+        const result = await handlers[job.operationType](job);
+        if (result.ok) {
+          const wrote = await completeJob(job.id, workerId, result.detail);
+          ran.push({ id: job.id, operationType: job.operationType, outcome: wrote ? "success" : "stale_attempt" });
+        } else {
+          const failed = await failJob(job, workerId, result.detail ?? "handler reported failure");
+          ran.push({
+            id: job.id,
+            operationType: job.operationType,
+            outcome: failed.wrote ? failed.status : "stale_attempt",
+          });
+        }
+      } finally {
+        stopHeartbeat();
       }
     } catch (err) {
-      const status = await failJob(job, err instanceof Error ? err.message : String(err));
-      ran.push({ id: job.id, operationType: job.operationType, outcome: status });
+      const failed = await failJob(job, workerId, err instanceof Error ? err.message : String(err));
+      ran.push({ id: job.id, operationType: job.operationType, outcome: failed.wrote ? failed.status : "stale_attempt" });
     }
   }
   return { requeuedStale, ran };
