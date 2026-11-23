@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   CHECK_DEFS, buildOperationsReport, DEFAULT_THRESHOLDS, parseDaemonState, parseGuardState,
-  type OpsCtx, type OpsDaemonState, type OpsGuardState, type ProbeResult,
+  parseBackupFreshnessState,
+  type OpsCtx, type OpsDaemonState, type OpsGuardState, type OpsBackupFreshnessState,
+  type ProbeResult,
 } from "./operationsChecks";
 import { runOneCheck, type OpsCheck } from "./operationsHealth";
 
@@ -36,6 +38,7 @@ function ctx(overrides: Partial<OpsCtx> = {}): OpsCtx {
     diskFree: null,
     guardState: null,
     daemonState: null,
+    backupFreshness: null,
     thresholds: DEFAULT_THRESHOLDS,
     ...overrides,
   };
@@ -1091,5 +1094,170 @@ describe("billing.unreplayed_desk_bills", () => {
     }));
     expect(c.status).toBe("PASS");
     expect(seen).toContain("3 * INTERVAL '1 minute'");
+  });
+});
+
+/**
+ * The exact shape /volume1/docker/care-deploy-logs/backup-freshness-state holds
+ * once the gate renames its temp into place: the record's own metadata first,
+ * then a `<app>=<verdict>` line followed by its `<app>_age_hours` partner — one
+ * pair per app in FRESHNESS_APPS, and the literal -1 wherever the gate could not
+ * compute an age because there was no file to time. Written by BusyBox sh inside
+ * a postgres:16-alpine container, read by node in another one.
+ */
+function freshnessSample(over: Record<string, string | number> = {}): string {
+  const f: Record<string, string | number> = {
+    at: SAMPLE_AT,
+    rc: 0,
+    limit_hours: 26,
+    care: "fresh",
+    care_age_hours: 1,
+    hope: "fresh",
+    hope_age_hours: 1,
+    ...over,
+  };
+  return Object.entries(f).map(([k, v]) => `${k}=${v}\n`).join("");
+}
+
+describe("ops.backup_freshness — did the bystander gate actually look at the dumps?", () => {
+  const gate = (over: Record<string, string | number> = {}): OpsCtx =>
+    ctx({ backupFreshness: (): OpsBackupFreshnessState | null => parseBackupFreshnessState(freshnessSample(over)) });
+
+  it("no gate record on this host → SKIPPED (a dev box is not a clinic with dead backups)", async () => {
+    const c = await run("ops.backup_freshness", ctx({ backupFreshness: null }));
+    expect(c.status).toBe("SKIPPED");
+    expect(c.message).toMatch(/this light is for the NAS deploy/);
+  });
+
+  it("directory mounted but no readable record → UNKNOWN naming the container", async () => {
+    const c = await run("ops.backup_freshness", ctx({ backupFreshness: () => null }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.recommendedAction).toContain("erp-backup-freshness");
+  });
+
+  it("the gate's own OK line → PASS quoting the limit, and refusing to claim a copy left the box", async () => {
+    const c = await run("ops.backup_freshness", gate());
+    expect(c.status).toBe("PASS");
+    expect(c.message).toMatch(/CARE's newest dump is 1 h old \(limit 26 h\), non-empty and hashed/);
+    expect(c.message).toMatch(/not that a copy left it/);
+    expect(c.message).toMatch(/Duplicati/);
+    expect(c.metadata).toMatchObject({ ageMinutes: 0, stale: false, gateRc: 0, limitHours: 26 });
+    expect(c.metadata?.apps).toEqual({ care: "fresh:1h", hope: "fresh:1h" });
+  });
+
+  // This is the reading that stayed unavailable 19→23 Nov: dumps four days old,
+  // every in-app ledger green, Duplicati copying them out and reporting success.
+  it("a dump older than the gate's limit → FAIL quoting both numbers", async () => {
+    const c = await run("ops.backup_freshness", gate({ care: "stale", care_age_hours: 30, rc: 1 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/is stale — 30 h old against the gate's own 26 h limit/);
+    expect(c.recommendedAction).toContain("erp-backup-runner");
+  });
+
+  it("no dump at all is absence, not a zero-hour-old backup", async () => {
+    const c = await run("ops.backup_freshness", gate({ care: "no-dump", care_age_hours: -1, rc: 1 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/is not there at all/);
+    expect(c.message).not.toMatch(/null h|0 h old/);
+    expect(c.metadata?.apps).toMatchObject({ care: "no-dump" });
+  });
+
+  it("a dump whose hash sidecar is missing FAILs — an unhashed file is not restore evidence", async () => {
+    const c = await run("ops.backup_freshness", gate({ care: "no-hash", rc: 1 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/no \.sha256 beside it/);
+  });
+
+  // The message must not overstate: CARE's data was fine on a morning the
+  // producer died for another app only, and a red CARE light would be a lie.
+  it("CARE fresh while another app breached → WARNING that names CARE as safe", async () => {
+    const c = await run("ops.backup_freshness", gate({ hope: "stale", hope_age_hours: 30, rc: 1 }));
+    expect(c.status).toBe("WARNING");
+    expect(c.message).toBe("care=fresh (1 h old, limit 26 h) but the gate exited 1; hope=stale (30 h) also breached");
+  });
+
+  // Same ordering as the guard and daemon lights, and the same reason: a record
+  // nobody refreshed cannot describe the dump tree now, however good it looks
+  // inside. Here the silence is worse — the gate outlives the producer, so a
+  // stopped gate is precisely the 19 Nov failure.
+  it("staleness outranks a fresh verdict — an old green must not read as current health", async () => {
+    const c = await run("ops.backup_freshness", gate({ at: SAMPLE_AT - 91 * 60 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/has not written a record in 1h 31m/);
+    expect(c.message).toMatch(/erp-backup-freshness is stopped or its loop died/);
+    expect(c.message).not.toMatch(/CARE's newest dump is 1 h old/);
+  });
+
+  it("the threshold is the boundary, not decoration: backupFreshnessStaleMinutes is still current", async () => {
+    const c = await run("ops.backup_freshness", gate({ at: SAMPLE_AT - DEFAULT_THRESHOLDS.backupFreshnessStaleMinutes * 60 }));
+    expect(c.status).toBe("PASS");
+  });
+
+  // FRESHNESS_APPS is configuration; a record that stopped naming care proves
+  // nothing about CARE and must not borrow hope's verdict.
+  it("a record with no care app → UNKNOWN, never a green built on an absent key", async () => {
+    const c = await run("ops.backup_freshness", ctx({
+      backupFreshness: () => ({
+        atSeconds: SAMPLE_AT, rc: 0, limitHours: 26,
+        apps: { hope: { verdict: "fresh", ageHours: 1 } },
+      }),
+    }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/names no "care" app \(it checked hope\)/);
+    expect(c.recommendedAction).toContain("FRESHNESS_APPS");
+  });
+});
+
+describe("parseBackupFreshnessState — only the gate's own record counts as a check", () => {
+  it("accepts the file the gate renames into place", () => {
+    expect(parseBackupFreshnessState(freshnessSample())).toMatchObject({
+      atSeconds: SAMPLE_AT,
+      rc: 0,
+      limitHours: 26,
+      apps: {
+        care: { verdict: "fresh", ageHours: 1 },
+        hope: { verdict: "fresh", ageHours: 1 },
+      },
+    });
+  });
+
+  // at/rc/limit_hours are load-bearing: without them the record cannot be dated,
+  // cannot say whether the gate passed, and cannot quote the limit it applied.
+  // A truncated rename must surface as UNKNOWN, never as a green light.
+  it("rejects a record that is missing or lies about any load-bearing field", () => {
+    for (const bad of [
+      "",
+      "at=1795409398\nrc=0\nlimit_hours=26",                        // no app at all
+      "at=1795409398\nrc=0\nlimit_hours=26\ncare_age_hours=1",       // an age with no verdict
+      "rc=0\nlimit_hours=26\ncare=fresh\ncare_age_hours=1",          // undateable
+      "at=0\nrc=0\nlimit_hours=26\ncare=fresh\ncare_age_hours=1",    // 1970 is not a sample
+      "at=abc\nrc=0\nlimit_hours=26\ncare=fresh\ncare_age_hours=1",
+      "at=1795409398\nlimit_hours=26\ncare=fresh\ncare_age_hours=1", // did it pass?
+      "at=1795409398\nrc=2\nlimit_hours=26\ncare=fresh\ncare_age_hours=1", // not an exit code
+      "at=1795409398\nrc=0\ncare=fresh\ncare_age_hours=1",           // no limit to quote
+      "at=1795409398\nrc=0\nlimit_hours=-1\ncare=fresh\ncare_age_hours=1",
+    ]) {
+      expect(parseBackupFreshnessState(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("a verdict word this version does not know loses the record rather than being guessed", () => {
+    expect(parseBackupFreshnessState(freshnessSample({ care: "sort-of-fresh" }))).toBeNull();
+  });
+
+  it("reads the gate's -1 age sentinel as 'no file to time', not as born this second", () => {
+    const s = parseBackupFreshnessState(freshnessSample({ care: "no-dump", care_age_hours: -1, rc: 1 }));
+    expect(s?.apps.care).toEqual({ verdict: "no-dump", ageHours: null });
+    expect(s?.apps.hope.ageHours).toBe(1);
+  });
+
+  it("takes its app list from the file, so a third FRESHNESS_APPS entry is read", () => {
+    const s = parseBackupFreshnessState(freshnessSample({ telrad: "stale", telrad_age_hours: 40 }));
+    expect(Object.keys(s?.apps ?? {})).toEqual(["care", "hope", "telrad"]);
+    expect(s?.apps.telrad).toEqual({ verdict: "stale", ageHours: 40 });
+  });
+
+  it("tolerates CRLF, because the record is written by sh and read in a container", () => {
+    expect(parseBackupFreshnessState(freshnessSample({ rc: 1 }).replace(/\n/g, "\r\n"))?.rc).toBe(1);
   });
 });

@@ -59,6 +59,16 @@ export interface OpsThresholds {
    */
   daemonStaleMinutes: number;
   /**
+   * How long the bystander freshness gate may go without writing a record.
+   * Unlike the two lights above it, this one is NOT a 5-minute crontab: it is a
+   * container loop that re-checks every FRESHNESS_INTERVAL_MINUTES (compose
+   * default 30, measured 2026-11-23), so 90 min is the same "three missed ticks"
+   * that makes guardStaleMinutes and daemonStaleMinutes 15. If that interval is
+   * ever changed in compose, this must change with it — the same coupling
+   * guardLockStuckTicks has to recover-guard.sh's LOCK_STUCK_AFTER.
+   */
+  backupFreshnessStaleMinutes: number;
+  /**
    * How long a recorded daemon incident stays on the page. Every incident on
    * record landed after clinic close — 21:03, 21:37, 02:21, 00:04, 01:42 IST —
    * so the person who has to act on it arrives 6-11 hours later. 24 h covers
@@ -94,6 +104,7 @@ export const DEFAULT_THRESHOLDS: OpsThresholds = {
   guardStaleMinutes: 15,
   guardLockStuckTicks: 6,
   daemonStaleMinutes: 15,
+  backupFreshnessStaleMinutes: 90,
   daemonIncidentNoticeHours: 24,
   deskBillGraceMinutes: DEFAULT_ANNOUNCE_GRACE_MINUTES,
   deskBillFailAfterMinutes: 240,
@@ -257,6 +268,80 @@ export function parseDaemonState(text: string): OpsDaemonState | null {
   };
 }
 
+/**
+ * One verdict per app in a backup-freshness record. `ageHours` is null when the
+ * writer could not identify a dump file at all, which is NOT the same as 0 hours:
+ * the file is missing, not new.
+ */
+export interface OpsDumpVerdict {
+  verdict:
+    | "fresh"
+    | "stale"
+    | "no-dump"
+    | "no-hash"
+    | "empty"
+    | "unreadable";
+  ageHours: number | null;
+}
+
+export interface OpsBackupFreshnessState {
+  /** Unix seconds of this sample, stamped by the gate itself. */
+  atSeconds: number;
+  /** The gate's own exit code: 0 = every app passed, 1 = at least one breached. */
+  rc: number;
+  /** The limit the gate applied, so the page can quote the number that was in force. */
+  limitHours: number;
+  /** Keyed by app name as the gate wrote it — not a hardcoded list. */
+  apps: Record<string, OpsDumpVerdict>;
+}
+
+/**
+ * The `key=value` record the bystander freshness gate renames into the deploy-log
+ * directory every time it runs. That container holds no credentials and mounts the
+ * dump tree read-only, and CARE's own side of this mount is read-only too, so the
+ * ERP can read the verdict that decides whether its backups left the box but
+ * cannot write it.
+ *
+ * The app names are read FROM the file rather than hardcoded, because the gate's
+ * own list is configuration (`FRESHNESS_APPS`); a record that adds a third app must
+ * not silently stop being read here. `at`, `rc` and `limit_hours` are required and
+ * strictly shaped, for the reason parseDaemonState gives: the failure this light
+ * exists to prevent is a confident green over dumps nobody actually checked, so a
+ * truncated or hand-edited file is unparsable and surfaces as UNKNOWN, not PASS.
+ */
+export function parseBackupFreshnessState(text: string): OpsBackupFreshnessState | null {
+  const fields = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) fields.set(line.slice(0, eq), line.slice(eq + 1));
+  }
+
+  const at = fields.get("at");
+  if (at === undefined || !/^\d+$/.test(at) || Number(at) <= 0) return null;
+  const rc = fields.get("rc");
+  if (rc === undefined || !/^[01]$/.test(rc)) return null;
+  const limit = fields.get("limit_hours");
+  if (limit === undefined || !/^\d+$/.test(limit)) return null;
+
+  const VERDICTS = ["fresh", "stale", "no-dump", "no-hash", "empty", "unreadable"] as const;
+  const isWord = (v: string): v is OpsDumpVerdict["verdict"] =>
+    (VERDICTS as readonly string[]).includes(v);
+
+  const apps: Record<string, OpsDumpVerdict> = {};
+  for (const [key, value] of fields) {
+    // `<app>_age_hours` is the second half of a verdict, not a verdict of its own,
+    // and at/rc/limit_hours are the record's own metadata.
+    if (key === "at" || key === "rc" || key === "limit_hours" || key.endsWith("_age_hours")) continue;
+    if (!isWord(value)) return null;
+    const rawAge = fields.get(`${key}_age_hours`);
+    const age = rawAge !== undefined && /^\d+$/.test(rawAge) ? Number(rawAge) : null;
+    apps[key] = { verdict: value, ageHours: age };
+  }
+  if (Object.keys(apps).length === 0) return null;
+
+  return { atSeconds: Number(at), rc: Number(rc), limitHours: Number(limit), apps };
+}
+
 export interface OpsCtx {
   now: Date;
   mode: "server" | "cli";
@@ -306,6 +391,14 @@ export interface OpsCtx {
    * "cannot tell" on a developer's laptop.
    */
   daemonState: (() => OpsDaemonState | null) | null;
+  /**
+   * Reads the bystander freshness gate's own record, or null when this host has no
+   * mounted deploy-log directory at all (local dev, CI) — which is SKIPPED, not an
+   * alarm about the clinic's backups. Unlike the two lights above this one is
+   * written by a container, not a crontab line, so its silence means a stopped
+   * container rather than a deleted schedule; the check's wording says which.
+   */
+  backupFreshness: (() => OpsBackupFreshnessState | null) | null;
   thresholds: OpsThresholds;
 }
 
@@ -1180,6 +1273,130 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
         failedSteps,
         stepCount,
       });
+    },
+  },
+
+  // ── BACKUP DUMP FRESHNESS (bystander gate record; still section H) ─────────
+  // backup.age reads CARE's own backup ledger — the table the producer writes.
+  // Measured 2026-11-23: the host-side producer sat Exited(130) from 19 Nov
+  // 17:23 while that ledger stayed green, Duplicati reported "Errors: []" on
+  // both destinations, and the runner's own compose healthcheck never fired
+  // because a dead container is never health-checked. Duplicati faithfully
+  // shipped a 4-day-old database to two off-box copies and called it success.
+  //
+  // The gate that caught it is a separate container holding no credentials, no
+  // database connection and a read-only view of the dump tree, and it writes
+  // its verdict into the deploy-log directory care-api already mounts
+  // read-only. So this light is the only backup signal on the page that
+  // outlives the thing it watches.
+  //
+  // Its claim stays deliberately narrow: a fresh, non-empty dump with its
+  // .sha256 sidecar EXISTS IN THE DIRECTORY. It does not prove a copy left the
+  // box — that is still Duplicati's console, linked from Backup & Replication.
+  {
+    id: "ops.backup_freshness", name: "Backup dump freshness", category: "storage_backup", required: false,
+    run: async (ctx) => {
+      if (!ctx.backupFreshness) {
+        return { status: "SKIPPED", message: "no backup-freshness gate record on this host (this light is for the NAS deploy)" };
+      }
+      const s = ctx.backupFreshness();
+      if (!s) {
+        return {
+          status: "UNKNOWN",
+          message: "the deploy-log directory is mounted but holds no readable backup-freshness record — erp-backup-freshness has never finished a pass, or its /deploylogs bind is not in the compose file",
+          recommendedAction: "As abinash on the NAS: docker ps -a --filter name=erp-backup-freshness --format '{{.Status}}', then cat /volume1/docker/care-deploy-logs/backup-freshness-state. A stopped tile here is the failure this light exists to catch, so start it and read the line the gate prints.",
+        };
+      }
+
+      const nowS = Math.round(ctx.now.getTime() / 1000);
+      const ageMinutes = Math.max(0, Math.round((nowS - s.atSeconds) / 60));
+      const breached = Object.entries(s.apps)
+        .filter(([, v]) => v.verdict !== "fresh")
+        .map(([k, v]) => `${k}=${v.verdict}${v.ageHours === null ? "" : ` (${v.ageHours} h)`}`);
+      const metadata = {
+        ageMinutes,
+        // Carried for the daily summary, same reason as the daemon light: only
+        // this check knows its own staleness threshold, and a 3-day-old
+        // "fresh" verdict must not be shown as a current green.
+        stale: ageMinutes > ctx.thresholds.backupFreshnessStaleMinutes,
+        gateRc: s.rc,
+        limitHours: s.limitHours,
+        apps: Object.fromEntries(
+          Object.entries(s.apps).map(([k, v]) => [k, v.ageHours === null ? v.verdict : `${v.verdict}:${v.ageHours}h`]),
+        ),
+      };
+
+      // Staleness FIRST: an old record is a claim about the past, and for this
+      // light the silence IS the incident — the 19→23 Nov breach is exactly a
+      // gate that stopped being sampled, not a dump that stopped being written.
+      // A loop container, not a crontab line, so the wording names the tile an
+      // operator has to look at rather than /etc/crontab.
+      if (ageMinutes > ctx.thresholds.backupFreshnessStaleMinutes) {
+        return {
+          status: "FAIL",
+          message: `the freshness gate has not written a record in ${humanAge(ageMinutes)}, so nothing here describes the dump tree any more — erp-backup-freshness is stopped or its loop died (restart: unless-stopped does not resurrect a container DSM stopped; that is how the 19 Nov breach stayed invisible)`,
+          recommendedAction: "As abinash on the NAS: docker ps -a --filter name=erp-backup-freshness --format '{{.Status}} {{.Names}}', then bash -l -c \"docker start erp-backup-freshness\" if it is Exited, then cat /volume1/docker/care-deploy-logs/backup-freshness-state. Proof it is honest: docker exec erp-backup-freshness sh /scripts/freshness.sh prints the same verdict the file now holds.",
+          metadata,
+        };
+      }
+
+      // The gate's own list is configuration (FRESHNESS_APPS), so a record that
+      // does not name care proves nothing about CARE. Say that rather than
+      // falling through to a green built on an absent key.
+      const care = s.apps["care"];
+      if (!care) {
+        return {
+          status: "UNKNOWN",
+          message: `the gate sampled ${humanAge(ageMinutes)} ago but its record names no "care" app (it checked ${Object.keys(s.apps).join(", ") || "nothing"}), so CARE's dumps were not examined`,
+          recommendedAction: "As abinash on the NAS: grep FRESHNESS_APPS /volume1/docker/erp-backup-infrastructure/compose.yaml — care must be listed, and the dump dir must be /backups/care/database/intraday.",
+          metadata,
+        };
+      }
+
+      const othersBreached = breached.filter((b) => !b.startsWith("care="));
+      const otherClause = othersBreached.length ? `; ${othersBreached.join(", ")} also breached` : "";
+
+      if (care.verdict !== "fresh") {
+        // Each verdict the gate can write is a different fault with a different
+        // fix, so each gets its own sentence — "is stale" and "is no-dump"
+        // would otherwise read as the same backup job being a bit late.
+        const WHY: Record<Exclude<OpsDumpVerdict["verdict"], "fresh">, string> = {
+          "no-dump": "There is no *.dump in the intraday directory at all, so the job that writes it has not run since that tree existed — not since the last hour.",
+          unreadable: "The gate could not even stat the newest file, so the dump tree's permissions changed underneath it.",
+          empty: "A zero-byte dump is a producer that started and could not finish: pg_dump wrote its header and lost the connection.",
+          "no-hash": "A dump with no .sha256 beside it is not restore evidence — the producer wrote the file and died before its sidecar, or the two are not from the same run.",
+          stale: "The job that writes this file has stopped, which is the 19→23 Nov failure this light was built for.",
+        };
+        return {
+          status: "FAIL",
+          message: `CARE's newest backup dump is ${care.verdict === "no-dump" ? "not there at all" : care.verdict}${
+            care.verdict === "stale" ? ` — ${care.ageHours} h old against the gate's own ${s.limitHours} h limit` : ""
+          }${otherClause}. ${WHY[care.verdict]}`,
+          recommendedAction: "As abinash on the NAS: bash -l -c \"docker ps -a --filter name=erp-backup-runner --format '{{.Status}}'\" — Exited(130) is the 19 Nov cause, and a start is not a fix until the reason it died is read. Then ls -lt /volume1/docker/ERP-BACKUPS/care/database/intraday | head -5.",
+          metadata,
+        };
+      }
+
+      // CARE's own dumps are fine but the gate failed: the producer is healthy
+      // for one app and broken for another, which is a real fault on the box
+      // even though the clinic's data is currently safe.
+      if (s.rc !== 0) {
+        return {
+          status: "WARNING",
+          message: `care=fresh (${care.ageHours ?? "?"} h old, limit ${s.limitHours} h) but the gate exited 1${otherClause}`,
+          recommendedAction: `Read the newest line of the gate's own log: bash -l -c "docker logs --tail 5 erp-backup-freshness".${othersBreached.length ? "" : " The record says a breach with no app named, which means the file was hand-edited or written by an older version of the script."}`,
+          metadata,
+        };
+      }
+
+      const appList = Object.entries(s.apps)
+        .map(([k, v]) => `${k}=${v.ageHours === null ? v.verdict : `${v.verdict} ${v.ageHours}h`}`)
+        .join(", ");
+      return {
+        status: "PASS",
+        message: `the independent gate checked the dump tree ${humanAge(ageMinutes)} ago and CARE's newest dump is ${care.ageHours} h old (limit ${s.limitHours} h), non-empty and hashed; ${appList}. This proves the dumps exist on the box — not that a copy left it, which is Duplicati's own console.`,
+        metadata,
+      };
     },
   },
 

@@ -51,6 +51,16 @@ export const INFRASTRUCTURE_PULSE_ITEMS: PulseItemConfig[] = [
     detailsHref: "/radiology/operational-health",
   },
   {
+    key: "backup_freshness",
+    label: "Backup Dumps",
+    // Written by a container outside CARE that holds no credentials and mounts
+    // the dump tree read-only. backup.age above reads CARE's own ledger, which
+    // the failing job is the thing that writes: 19-23 Nov stayed green there
+    // while this gate was the only signal that went red.
+    checkIds: ["ops.backup_freshness"],
+    detailsHref: "/radiology/operational-health",
+  },
+  {
     key: "docker_daemon",
     label: "Docker Daemon",
     // dockerd rather than the containers: it is the one layer whose failures

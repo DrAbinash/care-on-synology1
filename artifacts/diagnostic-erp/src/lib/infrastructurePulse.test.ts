@@ -149,4 +149,33 @@ describe("infrastructurePulse", () => {
     expect(keys.indexOf("care_db")).toBeLessThan(keys.indexOf("desk_bills"));
     expect(keys.indexOf("desk_bills")).toBeLessThan(keys.indexOf("orthanc"));
   });
+
+  // 19→23 Nov: the backup producer sat Exited(130) for four days and backup.age
+  // stayed green, because that light reads the ledger the dead job itself writes.
+  // The only thing that saw it was a bystander container outside CARE — so its
+  // verdict has to be on the strip, not one page further down.
+  it("Backup Dumps pill: gate agrees green, other app amber, no record grey, silence red", () => {
+    const pill = (status: "PASS" | "WARNING" | "FAIL" | "SKIPPED" | "UNKNOWN") =>
+      buildInfrastructurePulse([
+        { id: "ops.backup_freshness", status, message: "CARE's newest dump is 1 h old" },
+      ]).find((p) => p.key === "backup_freshness");
+
+    expect(pill("PASS")?.tone).toBe("green");
+    expect(pill("WARNING")?.tone).toBe("amber");
+    expect(pill("UNKNOWN")?.tone).toBe("amber");
+    expect(pill("SKIPPED")?.tone).toBe("grey");
+    const dead = pill("FAIL");
+    expect(dead?.tone).toBe("red");
+    expect(dead?.shouldBlink).toBe(true);
+    expect(dead?.label).toBe("Backup Dumps");
+    expect(dead?.detailsHref).toBe("/radiology/operational-health");
+  });
+
+  // Read in the order the evidence arrives: the dumps on the box, then whether
+  // a copy left it, then the daemon that could stop both.
+  it("Backup Dumps sits with the backup lights, before Docker Daemon", () => {
+    const keys = buildInfrastructurePulse([]).map((p) => p.key);
+    expect(keys.indexOf("backup")).toBeLessThan(keys.indexOf("backup_freshness"));
+    expect(keys.indexOf("backup_freshness")).toBeLessThan(keys.indexOf("docker_daemon"));
+  });
 });
