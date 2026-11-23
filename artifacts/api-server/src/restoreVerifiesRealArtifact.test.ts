@@ -82,7 +82,7 @@ async function loadJob() {
   return mod.runRestoreVerificationJob;
 }
 
-describe("the weekly restore test verifies a REAL backup artifact", () => {
+describe("the restore check verifies a REAL backup artifact", () => {
   let dir: string;
 
   beforeEach(() => {
@@ -163,7 +163,7 @@ describe("the weekly restore test verifies a REAL backup artifact", () => {
   });
 });
 
-describe("the weekly restore check reports through the existing backup alert path", () => {
+describe("the restore check reports through the existing backup alert path", () => {
   // P10 requirement 6, on the read side. A backup run that fails its encryption round-trip mails
   // through PR #1137's state machine (see cron.test.ts). The check that catches an artifact which
   // only goes bad AFTER it was written — at-rest corruption, a rotated passphrase — used to mail
@@ -206,10 +206,13 @@ describe("the weekly restore check reports through the existing backup alert pat
     expect(alertReports).toHaveLength(1);
     const report = alertReports[0]!;
     expect(report.jobId).toBe(0);
-    expect(report.jobName).toBe("Weekly restore verification");
+    expect(report.jobName).toBe("Restore verification");
     expect(report.outcome).toBe("failure");
     expect(report.destination).toBe(artifact);
-    expect(String(report.scheduleLabel)).toMatch(/Weekly/i);
+    // The cadence is a setting now, so the mail labels itself with whatever the scheduler resolved.
+    // Called with no cadence argument here, it must fall back to the shipped default rather than
+    // claim a weekly slot this job no longer owns.
+    expect(String(report.scheduleLabel)).toBe("Daily at 04:30");
     // The detail carries both what was tested and which step refused, because that is the whole
     // content of the mail an operator reads.
     expect(String(report.detail)).toContain(artifact);
@@ -225,7 +228,7 @@ describe("the weekly restore check reports through the existing backup alert pat
     await (await loadJob())("test");
 
     expect(alerts).toHaveLength(1);
-    expect(alerts[0]!.subject).toContain("CARE backup failed — Weekly restore verification");
+    expect(alerts[0]!.subject).toContain("CARE backup failed — Restore verification");
     expect(alerts[0]!.html).toContain("FAILED decrypt");
     rmSync(dir, { recursive: true, force: true });
   });

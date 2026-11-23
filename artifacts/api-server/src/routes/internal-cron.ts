@@ -8,10 +8,12 @@ import {
   runWhatsappDuesReminders,
   fireScheduledBackups,
   runRestoreVerificationJob,
+  fireRestoreVerificationTick,
   runBackupDeadManCheck,
   runMonthlyReferralSummaryNow,
   fireRadiologyJobTick,
 } from "../cron";
+import { resolveRestoreVerifySchedule } from "../lib/restoreVerifySchedule";
 import { logger } from "../lib/logger";
 
 const router = Router();
@@ -117,9 +119,19 @@ router.post("/scheduled-backups", async (_req, res) => {
   }
 });
 
-router.post("/restore-verification", async (_req, res) => {
+router.post("/restore-verification", async (req, res) => {
   try {
-    const result = await runRestoreVerificationJob("internal-cron");
+    // `?due=1` honours the cadence in Settings → Backup instead of forcing a proof. That is how a
+    // NAS Task Scheduler entry drives the automatic check on a box that does not arm the in-process
+    // cron. A plain POST stays "run it now", which is what an operator's curl expects.
+    if (req.query["due"] === "1" || req.query["due"] === "true") {
+      const tick = await fireRestoreVerificationTick(new Date(), "internal-cron");
+      res.json({ ok: true, fired: "restore-verification", ...tick, at: new Date().toISOString() });
+      return;
+    }
+    const result = await runRestoreVerificationJob("internal-cron", {
+      schedule: await resolveRestoreVerifySchedule(),
+    });
     // Report the verification verdict without failing the trigger itself: a
     // restore that could not be proven is a real result, not a 500.
     res.json({ ok: true, fired: "restore-verification", verified: result.ok, result, at: new Date().toISOString() });

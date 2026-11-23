@@ -32,15 +32,21 @@ describe("backup/DR jobs are externally triggerable", () => {
   test("the runners are exported from cron.ts", () => {
     expect(cronSrc).toContain("export async function runRestoreVerificationJob");
     expect(cronSrc).toContain("export async function runBackupDeadManCheck");
+    // The cadence-aware tick is exported too: an api container that does not arm the in-process
+    // cron still has to be able to ask it whether an occurrence is owed.
+    expect(cronSrc).toContain("export async function fireRestoreVerificationTick");
     // fireScheduledBackups was already exported; assert it stayed that way.
     expect(cronSrc).toContain("export async function fireScheduledBackups");
   });
 
   test("the schedulers still delegate to those runners (no behaviour lost)", () => {
-    expect(cronSrc).toContain("await runRestoreVerificationJob(\"cron\")");
+    expect(cronSrc).toContain("await runRestoreVerificationJob(ranBy, { occurrence, schedule: tick.schedule })");
     expect(cronSrc).toContain("await runBackupDeadManCheck()");
-    // Both cron.schedule cadences preserved: weekly Mon 03:30, every 6h.
-    expect(cronSrc).toContain('cron.schedule("30 3 * * 1"');
+    // The verify cadence is a setting now (lib/restoreVerifySchedule), so the scheduler asks every
+    // minute WHICH occurrence is owed instead of sitting on one baked-in expression.
+    expect(cronSrc).toContain("await fireRestoreVerificationTick()");
+    expect(cronSrc).not.toContain('cron.schedule("30 3 * * 1"');
+    // The backup runner's every-6h dead-man cadence preserved.
     expect(cronSrc).toContain('cron.schedule("7 */6 * * *"');
   });
 
@@ -61,6 +67,14 @@ describe("backup/DR jobs are externally triggerable", () => {
     // The 503 body now names the specific weakness (lib/secretStrength.ts);
     // assert the fail-closed behaviour, not the exact wording.
     expect(internalCronSrc).toMatch(/res\.status\(503\)[\s\S]{0,120}CRON_SECRET/);
+  });
+
+  test("the trigger can either force a proof or honour the configured cadence", () => {
+    // `?due=1` is how a box that does not arm the in-process cron still runs the automatic daily
+    // check; a plain POST must stay "run it now" or the button and an operator's curl break.
+    expect(internalCronSrc).toContain('req.query["due"]');
+    expect(internalCronSrc).toContain("fireRestoreVerificationTick(");
+    expect(internalCronSrc).toContain("runRestoreVerificationJob(\"internal-cron\"");
   });
 
   test("a restore that cannot be proven is reported, not swallowed as success", () => {

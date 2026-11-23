@@ -134,12 +134,34 @@ describe("historical / stale restore result classification", () => {
     expect(r.message).toMatch(/no newer run/i);
   });
 
+  it("measures currency against the cadence the admin chose, not a constant", () => {
+    // The point of the setting reaching the dashboard: a proof that runs every night is not
+    // "current" two days later, and a 40-hour-old proof on a weekly cadence is still fine.
+    const now = new Date("2026-09-03T00:00:00Z");
+    const ranAt = new Date(now.getTime() - 40 * 3600 * 1000);
+    const daily = classifyRestoreVerifyDashboardStatus({
+      status: "pass", ranAt, now, stepCount: 5, staleHours: 36,
+    });
+    expect(daily.status).toBe("WARNING");
+    expect(daily.message).toContain("(> 36h)");
+    expect(daily.metadata.staleHours).toBe(36);
+
+    const weekly = classifyRestoreVerifyDashboardStatus({
+      status: "pass", ranAt, now, stepCount: 5, staleHours: 7 * 24,
+    });
+    expect(weekly.status).toBe("PASS");
+  });
+
   it("backup.restore_verified check uses the pure classifier (no heavy dynamic import)", () => {
     const def = CHECK_DEFS.find((d) => d.id === "backup.restore_verified");
     expect(def).toBeTruthy();
     const src = readFileSync(join(__dirname, "operationsChecks.ts"), "utf8");
     expect(src).toContain('from "./restoreVerifyStatus"');
     expect(src).toContain("classifyRestoreVerifyDashboardStatus");
+    // Its stale window comes from the same setting the scheduler reads, so the dashboard cannot
+    // call a nightly proof current for a week.
+    expect(src).toContain("restoreVerifyStaleHours");
+    expect(src).toContain("key = 'restore_verify_schedule'");
     expect(src).not.toMatch(/await import\("\.\/restoreVerification"\)/);
   });
 });
