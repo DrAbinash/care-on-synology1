@@ -57,6 +57,14 @@
 #      than DAEMON_MAX_MS, or never returns, stops the deploy before it can do
 #      that — the threshold is measured from the daemon probe's own log, not
 #      guessed (see Configuration below).
+#   6b. The STORAGE under the engine is asked the same question, because the
+#      latency arm alone cannot see the 22 Nov mechanism: dockerd was healthy
+#      and slow-looking while the array underneath it had 2,324 I/Os queued and
+#      53 of its threads sitting in D-state. Array queue depth, 1-minute load
+#      and procs_blocked are read instantaneously; any of them over its ceiling
+#      stops the deploy before the build is added to the queue. All three are
+#      measured bands (see Configuration below), and `md2` %util is deliberately
+#      NOT one of them because it reads ~100% in every calm sample too.
 #
 #   scripts/ops-preflight.mjs is the fuller read-only gate (identity, restore
 #   evidence, credentials, disk) when an operator wants more than these.
@@ -152,6 +160,89 @@ DAEMON_MEM_WARN_MB="${DEPLOY_DAEMON_MEM_WARN_MB:-2000}"
 # The seam that lets scripts/deployScript.test.mjs drive the line above: MSYS
 # here has no /proc/meminfo, so the read is a path rather than a constant.
 MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
+# ── The array arms, which is what the 22 Nov stalls actually looked like ──────
+# The latency arm above measures the daemon's ANSWER. It cannot see the cause:
+# dockerd blocks in D-state on a directory lock while the storage underneath it
+# is queueing, and the thing that turns a queueing array into a daemon that does
+# not serve is a build. Three readings separate the two states. Every band below
+# names the file and the instrument it came from, because two of these counters
+# have been quoted here from the wrong instrument, and a ceiling built on a
+# number that only ever grows is a ceiling nobody can defend.
+#
+# All three are read by daemon_probe() below. The clinic-hours band was captured
+# on the NAS with the SAME awk expression the gate uses, so it is this instrument
+# and not an approximation of it (15 samples 8 s apart, 23 Nov 09:04:30-09:06:22
+# IST, while a host-side `/erp/` probe answered 200 in 0.3-0.4 ms in every sample
+# but the first, which took 86 ms):
+#
+#   queue depth — `/proc/diskstats` field 12 ("I/Os currently in progress", NF is
+#   14 on this box's md lines), the busiest md* device, instantaneous:
+#     clinic hours today: 1,1,1,2,50,151,2,1,4,2,2,1,1,1,1 → peak 151
+#     30 Oct - 23 Nov, 50 six-second-window samples of the same field
+#     (tmp/nas-io-watch.csv; tmp/nas-io-sample.sh:44 emits s[2,12], which is
+#     field 12 of the md2 line, so the two instruments are the same one):
+#       highest ordinary value 147 — 23 Nov 07:30:41 IST, 689 MB read in the
+#       6 s window, `/api/healthz` 200 in 2 ms
+#       storms: 203 (30 Oct 20:31:57 IST, healthz 200 in 89 ms), 221 (23 Nov
+#       04:30:28 IST, healthz 200 in 3 ms) and 2,324 (23 Nov 03:30:23 IST,
+#       466.8 MB written in 6 s, healthz 200 in 2 ms)
+#       187 (30 Oct 21:01:10 IST) is the other half of the same fact: that
+#       minute was returning 502 in 5.3 s. High queue and a dead daemon are
+#       correlated but neither implies the other at a single instant, which is
+#       why the arm reads all three and names whichever it saw.
+#   1-minute load average — `/proc/loadavg` field 1, over 1,034 five-minute
+#   samples, 18-22 Nov (tmp/storm-20261122-0203.csv): median 3.47, 95th 14.84,
+#   99th 635.87, max 979.35 at 22 Nov 01:33:09 IST. Clinic hours today 2.92-5.61
+#   (5.61 at 09:17:52 IST, with `/erp/` answering in 0.36 ms).
+#   A high load on its own is not the stall, and the same file proves it: of the
+#   37 samples above the load ceiling, nine had `docker ps` answering in 19-69 ms
+#   — at 22 Nov 01:00 and 01:05 IST load1 was 83.08 and 87.64 while md2's
+#   interval-average queue sat at 48.93 and 76.86, both under that series' own
+#   95th percentile of 87.04. So the refusal names the reading that fired and
+#   never asserts a cause it did not measure.
+#   threads in D-state — `/proc/stat` line 11, `procs_blocked`: 0-3 across the
+#   clinic-hours samples above, 0-6 (max 6) across the 52 post-wedge night
+#   samples 22 Nov 02:03-06:35 IST (tmp/nas-samples-2211b.csv, whose own
+#   `procsBlocked` column is this same file). An earlier draft of this comment
+#   quoted "67-81" here: that column was `blockedRecs`, a cumulative
+#   `dmesg | grep -c 'blocked for more than'` count (tmp/probe-current.sh:103),
+#   which only ever grows and says nothing about the instant you deploy in.
+#
+# The margins, stated rather than claimed. 25 is above 997 of the 1,034 load
+# samples and sits in a real gap — the nearest ordinary values underneath it are
+# 20.01 and 20.97, and the 37 above it are the 21 and 22 Nov overnight storms,
+# not a band the box lives in. 20 for D-state is 3.3x the worst value this
+# counter has been seen to hold here. 200 for the queue is the tightest of the
+# three (against a routine peak of 151) and is the first thing to re-measure if
+# this ever refuses a deploy that looked healthy. All three are instantaneous, so
+# one noisy eight-second window can stop a build; the cost of that is a re-run
+# five minutes later, against the cost of the opposite mistake, which was the
+# 22 Nov outage.
+#
+# There is a better-separated form of the queue signal: the interval AVERAGE
+# (iostat's aqu_sz, = ms_doing_io delta over elapsed). Over the same 1,034
+# samples it is median 6.14, 95th 87.04, 99th 298.18, max 2,320.19 — and it
+# crosses 200 in 21 of them, so it is NOT automatically safer than the
+# instantaneous reading and its ceiling has to be chosen from that distribution
+# rather than copied from the 200 above. It needs two samples, so it is the next
+# iteration and not this one.
+#
+# `md2` %util is not one of these signals: over those 1,034 samples it is median
+# 98.4, 95th 100, max 100.2 — permanently red, including every calm minute, and a
+# permanently red gate is a gate the operator learns to override.
+DAEMON_MD_INFLIGHT_MAX="${DEPLOY_MD_INFLIGHT_MAX:-200}"
+DAEMON_LOAD1_MAX="${DEPLOY_LOAD1_MAX:-25}"
+DAEMON_PROCS_BLOCKED_MAX="${DEPLOY_PROCS_BLOCKED_MAX:-20}"
+# The seam is the DIRECTORY, on purpose, and not the three file names: which
+# file each reading comes out of is exactly the kind of thing that is silently
+# wrong in production and green in a test. Measured on the clinic NAS, 2026-11-23
+# 08:43-08:49 IST: `/proc/stat` line 11 is `procs_blocked 1`, and `/proc/vmstat`
+# (95 lines) has no `procs_blocked` anywhere in it — so a D-state arm written
+# against vmstat reads nothing, expands to empty, and stays permanently inert on
+# the one box it was built for. scripts/deployScript.test.mjs is therefore handed
+# a directory holding BOTH real bodies, so pointing at the wrong file is a caught
+# bug rather than a passing test.
+PROC_DIR="${DEPLOY_PROC_DIR:-/proc}"
 
 BOLD=$'\033[1m'; RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; NC=$'\033[0m'
 info() { printf '%s▶%s %s\n' "$BOLD" "$NC" "$*"; }
@@ -277,6 +368,7 @@ uptime_seconds() { cut -d ' ' -f1 /proc/uptime 2>/dev/null || true; }
 # stops the deploy before the build, which is the heaviest I/O this box sees.
 daemon_probe() {
   local mode="$1" a="" b="" ms="" rc=0 mem="" reason="" wall
+  local inflight="" load1="" blocked="" readings=""
   mem="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$MEMINFO_PATH" 2>/dev/null || true)"
   a="$(uptime_seconds)"
   wall="$(date +%s)"
@@ -301,12 +393,33 @@ daemon_probe() {
     reason="answered only after ${ms} ms, over the ${DAEMON_MAX_MS} ms a build needs"
   fi
 
+  # The array arms, read once and instantaneously: no timer and no rate maths, so
+  # a box that is mid-storm cannot hide behind a quiet first sample. Field 12 of
+  # /proc/diskstats is "I/Os currently in progress" ($9 of the /sys/block file);
+  # the busiest md* device is the one the build would be writing into.
+  inflight="$(awk '$3 ~ /^md[0-9]+$/ { if (seen == 0 || $12 + 0 > m + 0) { m = $12; seen = 1 } }
+               END { if (seen) printf "%d", m }' "$PROC_DIR/diskstats" 2>/dev/null || true)"
+  load1="$(awk 'NR == 1 { print $1 }' "$PROC_DIR/loadavg" 2>/dev/null || true)"
+  blocked="$(awk '/^procs_blocked[[:space:]]/ { print $2 }' "$PROC_DIR/stat" 2>/dev/null || true)"
+
+  if [ -n "$inflight" ] && awk -v a="$inflight" -v b="$DAEMON_MD_INFLIGHT_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+    reason="${reason:+$reason; }array has ${inflight} I/Os queued, over the ${DAEMON_MD_INFLIGHT_MAX} a build may be added to"
+  fi
+  if [ -n "$load1" ] && awk -v a="$load1" -v b="$DAEMON_LOAD1_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+    reason="${reason:+$reason; }load average is ${load1}, over the ${DAEMON_LOAD1_MAX} a build may be added to"
+  fi
+  if [ -n "$blocked" ] && awk -v a="$blocked" -v b="$DAEMON_PROCS_BLOCKED_MAX" 'BEGIN { exit !(a + 0 > b + 0) }'; then
+    reason="${reason:+$reason; }${blocked} processes are stuck in D-state waiting for it, over the ${DAEMON_PROCS_BLOCKED_MAX} that means the array is the bottleneck"
+  fi
+
+  readings="queue ${inflight:-unreadable}, load1 ${load1:-unreadable}, D-state ${blocked:-unreadable}"
+
   if [ -n "$mem" ] && [ "$mem" -lt "$DAEMON_MEM_WARN_MB" ]; then
     warn "MemAvailable is ${mem} MB (under ${DAEMON_MEM_WARN_MB} MB). That alone does not stop a deploy: measured 21 Nov, at this level the daemon answered 'docker ps' within 400 ms in 40 of 63 samples and within 5,000 ms in 54 of them. It is printed because a build starting now writes thousands of layers into an array that is already queueing."
   fi
 
   if [ -z "$reason" ]; then
-    ok "Docker engine answered 'docker ps' in ${ms} ms${mem:+, MemAvailable ${mem} MB}"
+    ok "Docker engine answered 'docker ps' in ${ms} ms${mem:+, MemAvailable ${mem} MB}; array: ${readings}"
     return 0
   fi
   if [ "${DEPLOY_SKIP_DAEMON_GATE:-0}" = 1 ]; then
@@ -321,7 +434,8 @@ daemon_probe() {
     "No image was rebuilt, no container was restarted, no migration was touched: the clinic keeps running exactly what it runs now." \
     "Do not start a build into that. On 2026-11-18 an image build began on an engine already this slow, dockerd stopped serving, and every container on the NAS went down with it — that cost the clinic far more than waiting costs." \
     "Re-check, read-only:  docker ps        (and the instrument the Docker Daemon light uses:  sh docker-daemon-probe.sh)" \
-    "When it answers in milliseconds again, run this script again — it starts from the top." \
+    "The cause is rarely Docker. On 22-23 Nov the queue and the D-state count were owned by DSM's own background work — Synology media indexing, cloud-vmtouchd and the Duplicati backup — and a build added to that is what wedged the daemon. Find it with:  ps -eo pid,etimes,rss,comm --sort=-rss | head -20" \
+    "When it answers in milliseconds and the queue is empty again, run this script again — it starts from the top." \
     "Only if you have decided the engine is fine:  DEPLOY_SKIP_DAEMON_GATE=1 $0"
 }
 
