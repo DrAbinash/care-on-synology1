@@ -90,7 +90,10 @@ interface EditorState {
   studyInstanceUID?: string | null;
 }
 
-function MacroBoxEditor({
+export type { EditorState as ChocolateEditorState };
+
+/** Shared with the Quick Select wall, which now owns the macro list. */
+export function MacroBoxEditor({
   state,
   onClose,
   report,
