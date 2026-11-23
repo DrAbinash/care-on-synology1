@@ -19,6 +19,14 @@ import { encryptBackupFile, resolveBackupPassphrase, sha256File, verifyBackupRou
 import { formatBackupRunProof } from "./lib/backupJobEvidence";
 import { decideBackupRun, describeSchedule, formatLocalMinute } from "./lib/backupSchedule";
 import {
+  NEVER_ATTEMPTED,
+  afterSummaryFailure,
+  retryDelayMs,
+  suppressedSinceLastLog,
+  summaryAttemptGate,
+  type SlotBackoff,
+} from "./lib/dailySummaryBackoffPure";
+import {
   RESTORE_VERIFY_SCHEDULE_DEFAULT,
   describeRestoreVerifyCadence,
 } from "./lib/restoreVerifySchedulePure";
@@ -1395,6 +1403,12 @@ async function fireDicomAutoPull() {
 // server process's own local time (which defaults to UTC in this
 // container), since comparing in server-local time was the reason the
 // scheduled send silently fired 5.5 hours off from what admins configured.
+// Per-slot retry windows for the scheduled path only. See
+// lib/dailySummaryBackoffPure.ts for the rule and the production numbers behind it; in-memory on
+// purpose, so a container restart — the case the persisted stamp exists for — still attempts on the
+// very next tick instead of waiting out a window the old process opened.
+const summaryBackoffs = new Map<string, SlotBackoff>();
+
 function scheduleDaily() {
   cron.schedule("* * * * *", async () => {
     try {
@@ -1424,7 +1438,32 @@ function scheduleDaily() {
           nowHour > hour || (nowHour === hour && nowMinute >= minute);
 
         if (scheduledTimePassed && lastSentSlots[time] !== todayStr) {
-          await fireDailySummary({ scheduled: true, slot: time });
+          const state = summaryBackoffs.get(time) ?? NEVER_ATTEMPTED;
+          const gate = summaryAttemptGate(state, Date.now());
+          // Inside the window: do not aggregate the day, do not open a TLS connection, do not log.
+          if (!gate.run) continue;
+          const sent = await fireDailySummary({
+            scheduled: true,
+            slot: time,
+            logFailure: gate.logThisAttempt,
+          });
+          if (sent) {
+            summaryBackoffs.delete(time);
+            if (state.failures > 0) {
+              console.log(`[cron] Daily summary slot ${time} sent after ${state.failures} failed attempts`);
+            }
+          } else {
+            const backed = afterSummaryFailure(state, Date.now());
+            summaryBackoffs.set(time, backed);
+            if (gate.logThisAttempt) {
+              const suppressed = suppressedSinceLastLog(gate.attemptNumber);
+              console.error(
+                `[cron] Daily summary slot ${time}: attempt ${gate.attemptNumber} failed, ` +
+                `retrying in ${Math.round(retryDelayMs(backed.failures) / 60_000)} min` +
+                (suppressed ? ` (${suppressed} earlier failures not logged separately)` : ""),
+              );
+            }
+          }
         }
       }
     } catch (err) {
@@ -1432,7 +1471,7 @@ function scheduleDaily() {
     }
   });
 
-  console.log("[cron] Daily summary scheduler started (checks every minute, catch-up safe, IST-based, up to 3 sends/day)");
+  console.log("[cron] Daily summary scheduler started (checks every minute, catch-up safe, IST-based, up to 3 sends/day, backed off while a send keeps failing)");
 }
 
 // Films that arrive before their bill are unlinkable at intake — the matching
@@ -1951,7 +1990,13 @@ export async function runDailySummary(force = false) {
   return fireDailySummary({ scheduled: false, force });
 }
 
-async function fireDailySummary(opts: { scheduled: boolean; force?: boolean; slot?: string }) {
+async function fireDailySummary(opts: {
+  scheduled: boolean;
+  force?: boolean;
+  slot?: string;
+  /** Scheduled path only: false when the retry rule says this failure is one of the repeats. */
+  logFailure?: boolean;
+}): Promise<boolean> {
   try {
     const now = new Date();
     // IST calendar day — same bounds as Daily Summary / My Daily Summary
@@ -2107,6 +2152,10 @@ async function fireDailySummary(opts: { scheduled: boolean; force?: boolean; slo
       discountDetails,
     }, { force: opts.force });
 
+    // A manual send that succeeds proves the transport works, so every slot's window is dropped and
+    // the next scheduled tick attempts immediately rather than waiting out a stale backoff.
+    if (!opts.scheduled) summaryBackoffs.clear();
+
     if (opts.scheduled && opts.slot) {
       const [settingsRow] = await db
         .select({ id: emailSettingsTable.id, dailySummaryLastSentSlots: emailSettingsTable.dailySummaryLastSentSlots })
@@ -2127,8 +2176,12 @@ async function fireDailySummary(opts: { scheduled: boolean; force?: boolean; slo
     }
 
     console.log(`[cron] Daily summary sent for ${today}`);
+    return true;
   } catch (err) {
-    console.error("[cron] Failed to send daily summary:", err);
+    // The scheduled caller owns the retry window, so it decides whether this is one of the
+    // repetitions. A manual send always prints, because the admin is waiting on the reason.
+    if (opts.logFailure !== false) console.error("[cron] Failed to send daily summary:", err);
+    return false;
   }
 }
 
