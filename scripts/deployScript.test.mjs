@@ -309,8 +309,11 @@ function evaluate(script, name, opts, subdir) {
   // they say there is a fact about the runner and not about this clinic. So every
   // scenario is handed a CALM box by default — queue 5, load1 3.10, procs_blocked
   // 0, each inside what was measured on the clinic NAS during clinic hours on
-  // 23 Nov with the gate's own awk (queue 1-151, load1 2.92-5.61, D-state 0-3,
-  // while `/erp/` answered 200 in under 0.5 ms) — and an array-pressure scenario
+  // 23 Nov with the gate's own awk (tmp/band-2311.log: queue 1-151, load1
+  // 2.92-4.01, D-state 0-3, `/erp/` 200 in 0.312-0.430 ms in every sample but
+  // the first, which took 86 ms; tmp/queueband-2311.csv at 09:58:49-10:00:45
+  // IST: queue 1-9, load1 3.87-4.85, D-state 0-2, `/erp/` 200 in
+  // 0.274-0.391 ms) — and an array-pressure scenario
   // replaces the one reading it cares about. Without this the suite's verdict
   // would depend on how loaded the runner happened to be, which is how a good
   // gate earns a reputation for lying.

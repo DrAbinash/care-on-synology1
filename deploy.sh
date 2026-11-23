@@ -148,7 +148,9 @@ DAEMON_MAX_MS="${DEPLOY_DAEMON_MAX_MS:-5000}"
 DAEMON_PROBE_SECONDS="${DEPLOY_DAEMON_PROBE_SECONDS:-25}"
 # Reported, deliberately never enforced. MemAvailable was under 2,000 MB in 63
 # samples on 21 Nov (1,546-1,982 MB, in five runs between 01:57 and 22:11 —
-# about 5.6 h of wall clock). In 40 of those samples the daemon answered
+# 01:57-02:22, 15:30-15:35, 16:40, 17:15-21:05, 21:20-22:11, about 5.2 h of
+# clock time inside them, a run being consecutive samples bridged across gaps of
+# up to 10 minutes). In 40 of those samples the daemon answered
 # `docker ps` within 400 ms, and in 54 within this gate's own 5,000 ms ceiling:
 # the ERP was fine. A refusal there would have stopped legitimate deploys for
 # an evening and taught the operator to reach for the override, which is how a
@@ -165,71 +167,183 @@ MEMINFO_PATH="${DEPLOY_MEMINFO_PATH:-/proc/meminfo}"
 # dockerd blocks in D-state on a directory lock while the storage underneath it
 # is queueing, and the thing that turns a queueing array into a daemon that does
 # not serve is a build. Three readings separate the two states. Every band below
-# names the file and the instrument it came from, because two of these counters
-# have been quoted here from the wrong instrument, and a ceiling built on a
-# number that only ever grows is a ceiling nobody can defend.
+# names the file and the instrument it came from, because this block has been
+# written with numbers in it that no file holds: a D-state count read out of a
+# cumulative `dmesg | grep -c` column, a load median taken by a different rule
+# than the percentiles beside it, a clinic-hours load peak of 5.61 that is in
+# neither of the two files that logged that morning, "overnight storms" covering
+# two samples that were not overnight, a queue ceiling whose whole defence against
+# working hours was one 112-second band, and an `md2` %util column called
+# permanently red when its own calm minutes are not. A ceiling built on a number
+# that only ever grows, or that rounds the wrong way, or that was typed from
+# memory, or that was measured by a sampler too sparse to see the thing it denies,
+# is a ceiling nobody can defend when it refuses a deploy.
 #
-# All three are read by daemon_probe() below. The clinic-hours band was captured
-# on the NAS with the SAME awk expression the gate uses, so it is this instrument
-# and not an approximation of it (15 samples 8 s apart, 23 Nov 09:04:30-09:06:22
-# IST, while a host-side `/erp/` probe answered 200 in 0.3-0.4 ms in every sample
-# but the first, which took 86 ms):
+# All three are read by daemon_probe() below. The clinic-hours bands were captured
+# on the NAS with the SAME awk expression the gate uses, so they are this
+# instrument and not an approximation of it: 15 samples 8 s apart, 23 Nov
+# 09:04:30-09:06:22 IST, while a host-side `/erp/` probe answered 200 in
+# 0.312-0.430 ms in every sample but the first, which took 86 ms; and a longer one
+# 53 s apart, 23 Nov 11:11:02-12:06:41 IST (tmp/field12-band.csv), which overturned
+# a claim this block used to make and is set out under the queue arm:
 #
 #   queue depth — `/proc/diskstats` field 12 ("I/Os currently in progress", NF is
 #   14 on this box's md lines), the busiest md* device, instantaneous:
-#     clinic hours today: 1,1,1,2,50,151,2,1,4,2,2,1,1,1,1 → peak 151
-#     30 Oct - 23 Nov, 50 six-second-window samples of the same field
-#     (tmp/nas-io-watch.csv; tmp/nas-io-sample.sh:44 emits s[2,12], which is
-#     field 12 of the md2 line, so the two instruments are the same one):
-#       highest ordinary value 147 — 23 Nov 07:30:41 IST, 689 MB read in the
+#     clinic hours, 23 Nov 09:04-09:06 IST: 1,1,1,2,50,151,2,1,4,2,2,1,1,1,1 → peak 151
+#     clinic hours, 23 Nov 11:11:02-12:06:41 IST, 53 s apart. The window is named
+#     by its own end stamps rather than a row count because that sampler is still
+#     running; the rows inside it cannot move. Median 1, 90th 48, 95th 134, max
+#     386 — and TWO samples over the 200 ceiling inside a Monday clinic hour: 299
+#     at 11:32:14 and 386 at 11:42:50, each with the sample before it and the
+#     sample after it reading 1. Across that window every `/api/healthz` answered
+#     200 in 9-30 ms and every `docker ps` in 19-50 ms, load1 stayed in
+#     2.85-7.35 and procs_blocked in 0-3.
+#     30 Oct onward, the window tmp/nas-io-watch.csv covers. Neither its row count
+#     nor its end date is quoted here: that sampler is still running, so either one
+#     is wrong by morning, and a ceiling defended by a number that silently rots is
+#     not defended. Its first row is stamped 30 Oct 09:17:45 IST, and every figure
+#     below is a stamped row like that one, which cannot move.
+#     (tmp/nas-io-watch.csv; tmp/nas-io-sample.sh:44 emits s[2, 12], which is
+#     field 12 of the md2 line, so the two instruments are the same one. That
+#     script divides every byte delta by a hardcoded span = 6 while the two
+#     stamps inside a row are 6, 7, 19 and 20 s apart, so read its MB columns as
+#     nominal; `in_flight` is a single read of a counter and is exact):
+#       highest value that stayed under the ceiling while the API was still
+#       answering 200: 147 — 23 Nov 07:30:41 IST, 689.1 MB read in the
 #       6 s window, `/api/healthz` 200 in 2 ms
 #       storms: 203 (30 Oct 20:31:57 IST, healthz 200 in 89 ms), 221 (23 Nov
 #       04:30:28 IST, healthz 200 in 3 ms) and 2,324 (23 Nov 03:30:23 IST,
-#       466.8 MB written in 6 s, healthz 200 in 2 ms)
+#       466.8 MB written across its 7 s window, healthz 200 in 2 ms)
 #       187 (30 Oct 21:01:10 IST) is the other half of the same fact: that
 #       minute was returning 502 in 5.3 s. High queue and a dead daemon are
 #       correlated but neither implies the other at a single instant, which is
 #       why the arm reads all three and names whichever it saw.
+#     All three of those io-watch 200+ readings are outside the clinic's day, and
+#     every row that file stamped into a working hour on 30 Oct — the only clinic
+#     day in it that had finished when this block was written, on 23 Nov — reads
+#     0-4. That was the whole clinic-hours evidence the shipped block had, and it
+#     defended the ceiling with it: "against a routine peak of 151", which is one
+#     112-second band, and nothing at all about a working hour. The ceiling has
+#     since been met twice inside one working hour, on a box serving patients,
+#     because a sampler whose rows sit tens of minutes apart cannot see a burst one
+#     sample wide, and the 53-second band above is what such a burst looks like.
+#     Set the two instruments side by side, because the arithmetic is not
+#     comfortable. Across every row of both files there are five readings over the
+#     ceiling — 2,324, 386, 299, 221 and 203 — and the ERP answered 200 on all
+#     five. There are exactly two rows in either file where it did not answer 200:
+#     30 Oct 21:01:10 IST, queue 187, a 502 in 5.316 s, load1 104.58; and
+#     30 Oct 21:30:23 IST, queue 0, no answer at all and instantly so (0.000 s).
+#     Both sat under the ceiling. So this arm has been offered five refusals on
+#     boxes that were serving and none on the one measured minute that was not —
+#     and the minute that was not is the LOAD arm's, at 104.58 against a ceiling of
+#     25, which is why daemon_probe() asks all three and names whichever fired.
+#     Do not over-read the inversion either. The arm is prophylactic: it refuses
+#     before a build, so "the API was answering" is not by itself proof the refusal
+#     was wrong — a strained array behind a healthy daemon is exactly the state a
+#     build would break. What the two bursts prove is narrower and still decisive:
+#     one number read once cannot separate a queue that is already draining from
+#     one that is still building, and on this instrument the clinic median is 1
+#     against a ceiling of 200. So the defect is the single sample, not the level —
+#     203 to 2,324 are the storms, 187 is the worst reading a failing minute has
+#     held here, and the number sits in a real gap. The fix is duration: a second
+#     reading ~10 s later has to agree before the arm fires. That changes when a
+#     deploy refuses, so it is its own PR with its own mutants rather than a line
+#     in a comment; until it lands, the clinic-hours answer to a queue-only refusal
+#     is to re-read the array, not to reach for the override.
 #   1-minute load average — `/proc/loadavg` field 1, over 1,034 five-minute
-#   samples, 18-22 Nov (tmp/storm-20261122-0203.csv): median 3.47, 95th 14.84,
-#   99th 635.87, max 979.35 at 22 Nov 01:33:09 IST. Clinic hours today 2.92-5.61
-#   (5.61 at 09:17:52 IST, with `/erp/` answering in 0.36 ms).
+#   samples, 18-22 Nov (tmp/storm-20261122-0203.csv). Percentiles in this block
+#   are nearest-rank (rank = ceil(p/100 x 1,034)) everywhere: median 3.46, 95th
+#   14.84, 99th 635.87, max 979.35 at 2026-11-22 01:33:09 IST. The median is the
+#   one method-sensitive figure here, and it was quoted wrong because of it:
+#   the two middle samples are 3.46 and 3.47, so their mean is 3.465 — a tie that
+#   prints 3.46 under JS toFixed(2) and 3.47 under round-half-up, meaning even the
+#   average of the two disagrees with itself by rounding rule. Nearest-rank gives
+#   one answer, 3.46, and is the rule this block uses; an earlier draft put 3.47
+#   next to by-rank percentiles, which is two rules in one sentence.
+#   Clinic hours, 23 Nov: load1 2.92-4.01 across the 15-sample band above
+#   (tmp/band-2311.log), and 3.87-4.85 across a second 15 samples at
+#   09:58:49-10:00:45 IST where the queue reached 1-9 and `/erp/` answered 200 in
+#   0.274-0.391 ms (tmp/queueband-2311.csv, the gate's own awk again). The 5.61
+#   an earlier draft quoted at 09:17:52 IST is in neither file, and neither
+#   contains a 09:17 sample at all: that number was typed rather than measured,
+#   and it is retired here instead of left behind to be believed.
 #   A high load on its own is not the stall, and the same file proves it: of the
 #   37 samples above the load ceiling, nine had `docker ps` answering in 19-69 ms
 #   — at 22 Nov 01:00 and 01:05 IST load1 was 83.08 and 87.64 while md2's
 #   interval-average queue sat at 48.93 and 76.86, both under that series' own
 #   95th percentile of 87.04. So the refusal names the reading that fired and
 #   never asserts a cause it did not measure.
+#   35 of the 37 fall between 00:00 and 02:59 IST. Two do not, and an earlier
+#   draft of this comment described all 37 as "the 21 and 22 Nov overnight
+#   storms", which is how a ceiling acquires a defence it has not earned:
+#     21 Nov 22:11:56, load1 43.22, IS a storm minute — `docker ps` took
+#       87,119 ms, the same probe read containersUp 0, and the recovery guard's
+#       own rc was 9.
+#     21 Nov 12:00:35, load1 156.80, is NOT, and it is noon: 31 containers up,
+#       `docker ps` answering in 2,570 ms — inside this gate's own 5,000 ms
+#       latency ceiling — with md2's interval-average queue at 36.83, under its
+#       series' 95th percentile. It was a swap storm rather than a calm minute
+#       (iowait 66.2%, 6,849 MB in swap), but it is the only one of the six
+#       samples in 1,034 in which the load arm fires while the latency arm is
+#       inside its ceiling and md2's own queue sits under its 95th percentile,
+#       that falls in a clinic hour — the other five are all between 00:00 and
+#       02:59. If the 25 ever stops a healthy midday build, this is the minute to
+#       re-read, and the fix there is to ask the array and the daemon as well as
+#       the load — not to raise a number until it stops meaning anything.
 #   threads in D-state — `/proc/stat` line 11, `procs_blocked`: 0-3 across the
 #   clinic-hours samples above, 0-6 (max 6) across the 52 post-wedge night
 #   samples 22 Nov 02:03-06:35 IST (tmp/nas-samples-2211b.csv, whose own
 #   `procsBlocked` column is this same file). An earlier draft of this comment
 #   quoted "67-81" here: that column was `blockedRecs`, a cumulative
 #   `dmesg | grep -c 'blocked for more than'` count (tmp/probe-current.sh:103),
-#   which only ever grows and says nothing about the instant you deploy in.
+#   the same column reads 69-74 across those 52 night samples, and 67-81 is in
+#   neither number — so the draft was wrong twice over, in the reading and in
+#   the range. A cumulative count only ever grows and says nothing about the
+#   instant you deploy in, which is why it is not a gate.
 #
 # The margins, stated rather than claimed. 25 is above 997 of the 1,034 load
 # samples and sits in a real gap — the nearest ordinary values underneath it are
-# 20.01 and 20.97, and the 37 above it are the 21 and 22 Nov overnight storms,
-# not a band the box lives in. 20 for D-state is 3.3x the worst value this
-# counter has been seen to hold here. 200 for the queue is the tightest of the
-# three (against a routine peak of 151) and is the first thing to re-measure if
-# this ever refuses a deploy that looked healthy. All three are instantaneous, so
-# one noisy eight-second window can stop a build; the cost of that is a re-run
+# 20.01 and 20.97 — and 35 of the 37 above it are storms in the three hours
+# after midnight, with the two exceptions named above rather than folded into
+# that sentence. 20 for D-state is 3.3x the worst value this counter has been
+# seen to hold here. 200 for the queue is the tightest of the
+# three, and the re-measure this block used to ask of it has been done: the clinic
+# peak it has to be defended against is not the 151 of one 112-second band but 386,
+# met twice over the ceiling inside a single Monday hour on a box that answered
+# every probe in 50 ms or less. That is the sample being wrong rather than the
+# level, and it becomes behaviour in its own PR rather than a number here. All
+# three arms read one instant, so a single noisy reading can stop a build, and on
+# the clinic-hours instrument that is no longer hypothetical: 2 of the 64 samples
+# in the 11:11-12:06 window would have refused one. The cost of that is a re-run
 # five minutes later, against the cost of the opposite mistake, which was the
 # 22 Nov outage.
 #
 # There is a better-separated form of the queue signal: the interval AVERAGE
 # (iostat's aqu_sz, = ms_doing_io delta over elapsed). Over the same 1,034
-# samples it is median 6.14, 95th 87.04, 99th 298.18, max 2,320.19 — and it
-# crosses 200 in 21 of them, so it is NOT automatically safer than the
-# instantaneous reading and its ceiling has to be chosen from that distribution
-# rather than copied from the 200 above. It needs two samples, so it is the next
-# iteration and not this one.
+# samples, same nearest-rank rule, it is median 6.14, 95th 87.04, 99th 298.18,
+# max 2,320.19 — and it crosses 200 in 21 of them, so it is NOT automatically
+# safer than the instantaneous reading and its ceiling has to be chosen from
+# that distribution rather than copied from the 200 above. Five of those 21
+# crossings are inside clinic hours, and one of them IS the series maximum:
+# 21 Nov 11:50:06 IST, aqu_sz 2,320.19 with md2 writing 244,220 KB/s, while
+# load1 was 7.89 and `docker ps` answered in 30 ms. So a two-sample arm on this
+# statistic would have refused a Saturday morning the box spent serving. Whether
+# the instantaneous arm would have blinked there is not measured, and that is the
+# distinction to keep hold of: nothing read field 12 on 21 Nov, so its silence is
+# a missing instrument rather than an answer, and it is the 23 Nov band above that
+# has since shown what one instantaneous reading does at a clinic hour. The
+# average form needs two samples, so it is the next iteration and not this one.
 #
-# `md2` %util is not one of these signals: over those 1,034 samples it is median
-# 98.4, 95th 100, max 100.2 — permanently red, including every calm minute, and a
-# permanently red gate is a gate the operator learns to override.
+# `md2` %util is not one of these signals, and the reason is a separation test
+# rather than a colour: over those 1,034 samples it is median 98.4, 95th 100.0, max
+# 100.2 and min 0.0. An earlier draft of this comment called it permanently red
+# "including every calm minute", which the column does not do — of the 1,009 calm
+# samples 387 read under 90, 193 read under 50 and 12 read exactly 0.0, so the
+# calm minutes span the whole range. That spread is the disqualification: storms
+# median 100.0 against calm 98.3, a 1.7-point gap on a column whose calm side runs
+# from 0.0 to 100.2. A gate that separates a stall from an ordinary minute by 1.7
+# points is one the operator learns to override, and here overriding it would be
+# correct, which is the actual reason it is not one of the three arms.
 DAEMON_MD_INFLIGHT_MAX="${DEPLOY_MD_INFLIGHT_MAX:-200}"
 DAEMON_LOAD1_MAX="${DEPLOY_LOAD1_MAX:-25}"
 DAEMON_PROCS_BLOCKED_MAX="${DEPLOY_PROCS_BLOCKED_MAX:-20}"
