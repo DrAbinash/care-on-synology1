@@ -66,6 +66,7 @@ import { auditLog } from "../lib/audit";
 import { genderToDicomSex, sanitizeDicomSex } from "@workspace/pathology";
 import { calculateMatchScore, normalizeAccessionKey, nameSimilarity, referringDoctorSimilarity, type DicomInput, type BilledTestInput } from "../lib/pacs/matchingEngine";
 import { qualifiesForXrayAutoGreen, readXrayAutoGreenMode } from "../lib/pacs/xrayAutoGreen";
+import { RETENTION_POLICY_KEYS, evaluateRetentionPolicy } from "../lib/pacs/orthancRetentionPlan";
 import { formatDicomPersonNameForDisplay, reconcileAccessionVsReferringDoctor, parseConsoleCompositeName, splitConsoleCompositeForMatch } from "../lib/pacs/dicomNameNormalize";
 import { shouldFallbackToAccessionLookup, isWorklistUidRaceViolation } from "../lib/radiologyWorklistDedup";
 import { STUDY_UID_PROVENANCE } from "../lib/pacs/studyUidBinding";
@@ -2966,38 +2967,18 @@ router.get("/dicom-agent/config", requireInternalApiKey, async (_req, res) => {
 
 // ── GET /api/internal/radiology/retention-policy ─────────────────────────────
 // Polled by care-pacs orthanc-retention sidecar. Default OFF, and it stays OFF
-// until BOTH numbers have been written, not merely the switch.
+// until BOTH numbers have been written, not merely the switch. Deleting is
+// separately gated by `orthanc_retention_preview_only`, which keeps the sidecar
+// on plan-logging even once the policy is armed. The gate itself lives in
+// lib/pacs/orthancRetentionPlan so the admin preview reports the same state the
+// sidecar acts on.
 router.get("/radiology/retention-policy", requireInternalApiKey, async (_req, res) => {
   const rows = await db
     .select({ key: pacsSettingsTable.key, value: pacsSettingsTable.value })
     .from(pacsSettingsTable)
-    .where(
-      or(
-        eq(pacsSettingsTable.key, "orthanc_auto_retention_enabled"),
-        eq(pacsSettingsTable.key, "orthanc_retention_keep_studies"),
-        eq(pacsSettingsTable.key, "orthanc_retention_cleanup_trigger"),
-      )!,
-    );
+    .where(inArray(pacsSettingsTable.key, Object.values(RETENTION_POLICY_KEYS)));
 
-  const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  const keepStudies = Number(map.orthanc_retention_keep_studies);
-  const cleanupTrigger = Number(map.orthanc_retention_cleanup_trigger);
-  // An unfilled policy is not a small policy. The sidecar falls back to its own
-  // keep=500/trigger=520 when this endpoint sends nothing, so honouring the switch
-  // against a store holding thousands of studies deletes down to 500 on the first
-  // cycle — and it orders by Orthanc arrival time, not StudyDate, so which studies
-  // survive is not predictable from the toggle. Deleting therefore requires both
-  // numbers to exist as written rows; the switch alone can never start a purge.
-  const policyConfigured =
-    Number.isInteger(keepStudies) && keepStudies > 0 &&
-    Number.isInteger(cleanupTrigger) && cleanupTrigger > keepStudies;
-  const enabled = policyConfigured && map.orthanc_auto_retention_enabled === "true";
-  res.json({
-    enabled,
-    keepStudies: policyConfigured ? keepStudies : 0,
-    cleanupTrigger: policyConfigured ? cleanupTrigger : 0,
-    policyConfigured,
-  });
+  res.json(evaluateRetentionPolicy(Object.fromEntries(rows.map((r) => [r.key, r.value]))));
 });
 
 // ── POST /api/internal/radiology/purge-reconcile ─────────────────────────────
