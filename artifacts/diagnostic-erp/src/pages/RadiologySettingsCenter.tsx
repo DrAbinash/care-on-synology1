@@ -360,6 +360,7 @@ export default function RadiologySettingsCenter() {
     orthanc_auto_retention_enabled: "orthanc",
     orthanc_retention_keep_studies: "orthanc",
     orthanc_retention_cleanup_trigger: "orthanc",
+    orthanc_retention_preview_only: "orthanc",
   };
   const sv = (key: string, fallback = "") => {
     const preferred = CANONICAL_SETTING_CATEGORY[key];
@@ -1612,6 +1613,15 @@ export default function RadiologySettingsCenter() {
             }
             keepStudies={sv("orthanc_retention_keep_studies")}
             cleanupTrigger={sv("orthanc_retention_cleanup_trigger")}
+            // Default true: with no row written yet, the sidecar must preview.
+            previewOnly={svOn("orthanc_retention_preview_only", true)}
+            onTogglePreviewOnly={(enabled) =>
+              upsertSetting.mutate({
+                key: "orthanc_retention_preview_only",
+                value: enabled ? "true" : "false",
+                category: "orthanc",
+              })
+            }
             onSaveRetentionNumbers={(keep, trigger) => {
               upsertSetting.mutate({
                 key: "orthanc_retention_keep_studies",

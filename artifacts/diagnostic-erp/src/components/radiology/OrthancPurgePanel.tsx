@@ -52,10 +52,60 @@ type PurgeResult = {
   label: string;
 };
 
+type RetentionPlanEntry = {
+  studyId: string;
+  uid: string;
+  lastUpdate: string;
+  ageMinutes: number;
+  reason: string;
+};
+
+type RetentionPreviewResult = {
+  keep: number;
+  trigger: number;
+  minAgeMinutes: number;
+  numberSource: "request" | "pacs_settings";
+  policy: { enabled: boolean; dryRun: boolean; policyConfigured: boolean };
+  inspected: number;
+  skipped: number;
+  partial: boolean;
+  elapsedMs: number;
+  caveats: string[];
+  plan: {
+    count: number;
+    armed: boolean;
+    needToDelete: number;
+    wouldRemain: number;
+    reason: string;
+    victimsTotal: number;
+    deferredTotal: number;
+    victimsSample: RetentionPlanEntry[];
+    deferredSample: RetentionPlanEntry[];
+    arrivalCut: string | null;
+    sampleLimit: number;
+  };
+};
+
+/** Arrival times are Orthanc's own clock; only the shape of the age matters here. */
+function formatAge(minutes: number): string {
+  if (minutes < 60) return `${Math.round(minutes)} min`;
+  const days = minutes / 1440;
+  if (days < 60) return `${Math.round(days)} d`;
+  return `${Math.round(days / 30.44)} mo`;
+}
+
+function formatArrival(iso: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
 export type OrthancPurgePanelProps = {
   isAdmin: boolean;
   autoRetentionEnabled: boolean;
   onToggleAutoRetention: (enabled: boolean) => void;
+  previewOnly: boolean;
+  onTogglePreviewOnly: (enabled: boolean) => void;
   keepStudies: string;
   cleanupTrigger: string;
   onSaveRetentionNumbers: (keep: string, trigger: string) => void;
@@ -65,6 +115,8 @@ export default function OrthancPurgePanel({
   isAdmin,
   autoRetentionEnabled,
   onToggleAutoRetention,
+  previewOnly,
+  onTogglePreviewOnly,
   keepStudies,
   cleanupTrigger,
   onSaveRetentionNumbers,
@@ -92,6 +144,22 @@ export default function OrthancPurgePanel({
   const [confirmPhrase, setConfirmPhrase] = useState("");
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [forceLarge, setForceLarge] = useState(false);
+  const [retentionPlan, setRetentionPlan] = useState<RetentionPreviewResult | null>(null);
+
+  const retentionPreviewMutation = useMutation({
+    mutationFn: () =>
+      api.post<RetentionPreviewResult>("/api/radiology/orthanc/retention-preview", {
+        // Send the typed drafts when they are usable so an admin can see the
+        // blast radius before saving; otherwise the server previews the numbers
+        // it actually holds, which is what the sidecar would act on.
+        ...(draftsUsable ? { keepStudies: Number(keepValue), cleanupTrigger: Number(triggerValue) } : {}),
+      }),
+    onSuccess: (data) => setRetentionPlan(data),
+    onError: (err: Error) => {
+      setRetentionPlan(null);
+      toast({ title: "Retention preview failed", description: err.message, variant: "destructive" });
+    },
+  });
 
   const previewMutation = useMutation({
     mutationFn: () =>
@@ -250,11 +318,137 @@ export default function OrthancPurgePanel({
               className="text-[11px] text-amber-700 max-w-prose"
               data-testid="orthanc-retention-locked-note"
             >
-              The switch stays locked until both numbers are saved. Until the rows exist the
-              server reports the policy as unarmed and the sidecar deletes nothing, because a
-              bare switch would otherwise mean "keep the newest 500" and delete every arrival
-              older than that in one pass.
+              The auto-retention switch stays locked until both numbers are saved. Until the rows
+              exist the server reports the policy as unarmed and the sidecar deletes nothing,
+              because a bare switch would otherwise mean "keep the newest 500" and delete every
+              arrival older than that in one pass.
             </p>
+          )}
+        </div>
+
+        <div className="space-y-2.5 rounded-lg border bg-muted/30 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <Label htmlFor="orthanc-retention-preview-only" className="text-sm font-medium">
+                Preview only
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                While on, the sidecar works the plan out and logs it but deletes nothing, even with
+                auto-retention armed. Off is what lets the schedule remove studies — nothing backs up
+                this Orthanc volume, so a purge cannot be undone. A store with no row for this setting
+                is treated as ON, so arming an existing policy starts with logging, not losing.
+              </p>
+            </div>
+            <Switch
+              id="orthanc-retention-preview-only"
+              checked={previewOnly}
+              disabled={!isAdmin}
+              onCheckedChange={(v) => onTogglePreviewOnly(v)}
+              data-testid="orthanc-retention-preview-only-switch"
+            />
+          </div>
+
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!isAdmin || retentionPreviewMutation.isPending}
+            onClick={() => retentionPreviewMutation.mutate()}
+            data-testid="orthanc-retention-preview-run"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 mr-1.5 ${retentionPreviewMutation.isPending ? "animate-spin" : ""}`}
+            />
+            {retentionPreviewMutation.isPending ? "Reading the archive…" : "Show what arming would delete"}
+          </Button>
+          <p className="text-[11px] text-muted-foreground">
+            Reads every study&apos;s arrival time out of Orthanc — a few seconds on a store this size.
+            Deletes nothing, writes nothing, changes no setting.
+          </p>
+
+          {retentionPlan && (
+            <div
+              className="space-y-2.5 rounded-lg border bg-card p-3"
+              data-testid="orthanc-retention-preview-result"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-600 mt-0.5 shrink-0" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="text-sm font-medium" data-testid="orthanc-retention-preview-headline">
+                    {retentionPlan.plan.armed
+                      ? `${retentionPlan.plan.victimsTotal.toLocaleString()} of ${retentionPlan.plan.count.toLocaleString()} studies would be deleted`
+                      : "Arming this would delete nothing today"}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">{retentionPlan.plan.reason}</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    keep={retentionPlan.keep.toLocaleString()} trigger={retentionPlan.trigger.toLocaleString()}{" "}
+                    protected={retentionPlan.minAgeMinutes}min ·{" "}
+                    {retentionPlan.numberSource === "request"
+                      ? "from the numbers typed above, not yet saved"
+                      : "from the saved settings"}
+                    {retentionPlan.policy.dryRun ? " · preview-only is ON" : " · preview-only is OFF"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                <div>
+                  <p className="text-muted-foreground">In Orthanc now</p>
+                  <p className="font-medium">{retentionPlan.plan.count.toLocaleString()}</p>
+                </div>
+                <div>
+                  <p className="text-muted-foreground">Would remain</p>
+                  <p className="font-medium">{retentionPlan.plan.wouldRemain.toLocaleString()}</p>
+                </div>
+                <div>
+                  <p className="text-muted-foreground">Deferred as too recent</p>
+                  <p className="font-medium">{retentionPlan.plan.deferredTotal.toLocaleString()}</p>
+                </div>
+                <div>
+                  <p className="text-muted-foreground">Newest arrival that goes</p>
+                  <p className="font-medium" data-testid="orthanc-retention-preview-arrival-cut">
+                    {formatArrival(retentionPlan.plan.arrivalCut)}
+                  </p>
+                </div>
+              </div>
+
+              {retentionPlan.plan.victimsSample.length > 0 && (
+                <div className="overflow-x-auto max-h-48 overflow-y-auto">
+                  <table className="min-w-full text-[11px]">
+                    <thead>
+                      <tr className="text-left text-muted-foreground border-b">
+                        <th className="py-1 pr-2">Arrived</th>
+                        <th className="py-1 pr-2">Age</th>
+                        <th className="py-1 pr-2">Study UID</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {retentionPlan.plan.victimsSample.map((row) => (
+                        <tr key={row.studyId} className="border-b border-border/50">
+                          <td className="py-1 pr-2 whitespace-nowrap">{formatArrival(row.lastUpdate)}</td>
+                          <td className="py-1 pr-2 whitespace-nowrap">{formatAge(row.ageMinutes)}</td>
+                          <td className="py-1 pr-2 font-mono break-all">{row.uid || "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {retentionPlan.plan.victimsTotal > retentionPlan.plan.victimsSample.length && (
+                    <p className="text-[11px] text-muted-foreground mt-1">
+                      First {retentionPlan.plan.sampleLimit} of {retentionPlan.plan.victimsTotal.toLocaleString()}{" "}
+                      by arrival time. The full list is in the sidecar&apos;s own dry-run log.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <ul className="space-y-1">
+                {retentionPlan.caveats.map((text) => (
+                  <li key={text} className="text-[11px] text-amber-700">
+                    {text}
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
       </div>

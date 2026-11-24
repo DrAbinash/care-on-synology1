@@ -33,11 +33,12 @@ const INTERNAL_KEY = `vitest-retention-${RUN}-${randomUUID()}`;
 const KEY_ENABLED = "orthanc_auto_retention_enabled";
 const KEY_KEEP = "orthanc_retention_keep_studies";
 const KEY_TRIGGER = "orthanc_retention_cleanup_trigger";
-const ALL_KEYS = [KEY_ENABLED, KEY_KEEP, KEY_TRIGGER];
+const KEY_PREVIEW = "orthanc_retention_preview_only";
+const ALL_KEYS = [KEY_ENABLED, KEY_KEEP, KEY_TRIGGER, KEY_PREVIEW];
 
 let app: Awaited<ReturnType<typeof import("../testSupport/apiTestApp").createTestApp>>;
 
-// These three rows are shared settings, not this suite's property: a suite that
+// These four rows are shared settings, not this suite's property: a suite that
 // lands afterwards on the same database must find them exactly as it left them.
 type Backup = { key: string; value: string | null; category: string };
 let backup: Backup[] = [];
@@ -141,5 +142,46 @@ maybe("GET /api/internal/radiology/retention-policy — fail closed", () => {
     expect(res.body.enabled).toBe(false);
     expect(res.body.policyConfigured).toBe(true);
     expect(res.body.keepStudies).toBe(1200);
+  });
+
+  it("answers the dryRun field instead of leaving it to the container env", async () => {
+    // The sidecar reads `policy.get("dryRun", DRY_RUN)`, so an omitted field means
+    // whatever RETENTION_DRY_RUN happened to be baked into that container. Sending
+    // the field is what makes the switch live with the rest of the policy.
+    await db.delete(pacsSettingsTable).where(eq(pacsSettingsTable.key, KEY_PREVIEW));
+    await writeSetting(KEY_ENABLED, "true");
+    await writeSetting(KEY_KEEP, "1200");
+    await writeSetting(KEY_TRIGGER, "1400");
+
+    const res = await readPolicy();
+    expect(res.body).toHaveProperty("dryRun", true);
+    // Preview-only does not disarm: armed-but-dry is the state the admin reads as
+    // "the schedule is running and telling me what it would do".
+    expect(res.body.enabled).toBe(true);
+    expect(res.body.keepStudies).toBe(1200);
+  });
+
+  it("allows deletion only for an explicit false row", async () => {
+    await writeSetting(KEY_PREVIEW, "false");
+    await writeSetting(KEY_ENABLED, "true");
+    await writeSetting(KEY_KEEP, "1200");
+    await writeSetting(KEY_TRIGGER, "1400");
+
+    const res = await readPolicy();
+    expect(res.body.dryRun).toBe(false);
+    expect(res.body.enabled).toBe(true);
+  });
+
+  it("falls back to preview on a value it does not recognise", async () => {
+    // A hand-written "0" or "FALSE" must not be read as permission to delete: this
+    // is the one setting whose misread is irreversible, since nothing backs up the
+    // Orthanc volume.
+    await writeSetting(KEY_PREVIEW, "0");
+    await writeSetting(KEY_ENABLED, "true");
+    await writeSetting(KEY_KEEP, "1200");
+    await writeSetting(KEY_TRIGGER, "1400");
+
+    const res = await readPolicy();
+    expect(res.body.dryRun).toBe(true);
   });
 });
