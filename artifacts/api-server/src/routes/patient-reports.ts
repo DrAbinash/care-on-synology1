@@ -34,7 +34,7 @@ import { sendReportEmail } from "../email";
 import { requireStaffAuth, FULL_ACCESS_ROLES, type StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { hookConsumeOnReportVerified } from "../lib/inventoryConsumption";
 import { nextDocumentCounter } from "../lib/documentNumberCounters";
-import { renderHtmlToPdf } from "../lib/htmlToPdf";
+import { renderHtmlToPdf, respondPdfRendererUnavailable } from "../lib/htmlToPdf";
 import { convertPdfToPdfA, ghostscriptBin } from "../lib/pdfArchive";
 import {
   buildSpinalCanalApTableHtml,
@@ -4419,10 +4419,21 @@ patientReportsRouter.get("/:id/pdf", async (req, res) => {
   const session = (req as StaffAuthRequest).staffSession;
   // D4 — bytes first, bookkeeping after. This route used to log the `pdf` share and
   // stamp the report `delivered` BEFORE `renderHtmlToPdf()` ran, so when headless
-  // Chromium died (or is dying right now under a busy NAS) the clinic recorded a
-  // delivery of a PDF that was never produced, and the caller received an error
-  // page while the report read as delivered.
-  const pdfBuffer = await renderHtmlToPdf(artifact.html);
+  // Chromium fails the clinic could record a delivery of a PDF that was never
+  // produced, and the caller received an error page while the report read as
+  // delivered. Measured 2026-11-25: on the production image it does not merely
+  // fail under load — the image ships no browser at all, which is why the
+  // refusal below is named instead of left as a 500.
+  let pdfBuffer: Buffer;
+  try {
+    pdfBuffer = await renderHtmlToPdf(artifact.html);
+  } catch (err) {
+    // A server with no headless Chromium refuses here: after this line the door
+    // starts recording shares and deliveries, and none of that is true without
+    // bytes in hand.
+    if (respondPdfRendererUnavailable(res, err)) return;
+    throw err;
+  }
   // E-12 — the archival conversion is part of producing the bytes: a 501/502
   // here serves nothing, so (D4 again) no share is logged and nothing is
   // marked delivered. Only a conversion that produced PDF/A bytes counts.
@@ -4491,7 +4502,13 @@ publicReportsRouter.get("/:token/pdf", async (req, res) => {
   // D4 — same order as the staff route above: a patient link that produced no PDF
   // bytes is not a delivery, and must not leave a `sent` share or a `delivered`
   // report behind.
-  const pdfBuffer = await renderHtmlToPdf(artifact.html);
+  let pdfBuffer: Buffer;
+  try {
+    pdfBuffer = await renderHtmlToPdf(artifact.html);
+  } catch (err) {
+    if (respondPdfRendererUnavailable(res, err)) return;
+    throw err;
+  }
   await db.insert(reportSharesTable).values({
     reportId: servedId, channel: "pdf", recipient: "public-link",
     sharedBy: "patient-link", status: "sent",

@@ -9,6 +9,9 @@ import { describe, expect, test, vi } from "vitest";
 
 vi.mock("../lib/htmlToPdf", () => ({
   renderHtmlToPdf: async (html: string) => Buffer.from(`PDF:${html.length}`),
+  // The route asks this whether a thrown error was "the server has no
+  // browser"; this fixture always renders, so nothing is ever refused.
+  respondPdfRendererUnavailable: () => false,
 }));
 
 const chain = {
