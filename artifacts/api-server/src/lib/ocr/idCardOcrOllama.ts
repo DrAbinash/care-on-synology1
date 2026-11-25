@@ -1,5 +1,6 @@
 import { generateAiForTask, type AiQueryResult } from "@workspace/ai-providers";
 import { type IdCardOcrResult } from "@workspace/integrations-gemini-ai";
+import { resolveOcrNumCtx } from "../ai/contextBudget";
 
 /**
  * Ollama ID-card OCR — the local-network counterpart to
@@ -204,6 +205,11 @@ export async function ollamaOcrIdCard(
   imageBase64: string,
   opts: OllamaOcrOptions,
 ): Promise<IdCardOcrResult> {
+  const budget = resolveOcrNumCtx({
+    promptLength: OLLAMA_ID_CARD_OCR_PROMPT.length,
+    imageCount: 1,
+    maxOutputTokens: 1024,
+  });
   const result: AiQueryResult = await generateAiForTask(
     "id_card_ocr",
     OLLAMA_ID_CARD_OCR_PROMPT,
@@ -213,6 +219,10 @@ export async function ollamaOcrIdCard(
       model: opts.model,
       endpointUrl: opts.endpointUrl,
       maxTokens: 1024,
+      // Same lane, same defect: without num_ctx a full-page ID photograph is
+      // rejected against Ollama's 4,096 default before the model runs.
+      numCtx: budget.numCtx,
+      think: false,
     },
   );
   if (!result.success) {

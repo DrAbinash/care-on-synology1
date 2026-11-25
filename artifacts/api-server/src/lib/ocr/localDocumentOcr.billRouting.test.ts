@@ -35,7 +35,7 @@ vi.mock("@workspace/db", () => {
   return { db: { select }, clinicSettingsTable: { ollamaTimeoutSeconds: "ollama_timeout_seconds", id: "id" } };
 });
 
-import { ocrBill } from "./localDocumentOcr";
+import { ocrBill, ollamaParseBankStatement } from "./localDocumentOcr";
 
 const BILL_JSON = JSON.stringify({
   vendor: "Pikasa",
@@ -104,6 +104,44 @@ describe("bill OCR request timeout", () => {
     h.configuredTimeoutSeconds = 10_000;
     await ocrBill("aGVsbG8=", "image/jpeg");
     expect(optionsPassed().timeoutMs).toBe(300_000);
+  });
+});
+
+/**
+ * Measured on the clinic box 2026-11-25: a photographed bill at the app's own
+ * 2,400 px preprocess costed 4,491 input tokens, and with no `num_ctx` in the
+ * request Ollama answered in ~5 s with `exceeds the available context size
+ * (4096 tokens)`. So this is not a tuning preference — without it the bill
+ * scanner has no working configuration on a document-sized scan.
+ */
+describe("bill OCR request context", () => {
+  it("sends num_ctx instead of inheriting the 4,096 default", async () => {
+    await ocrBill("aGVsbG8=", "image/jpeg");
+    expect(Number(optionsPassed().numCtx)).toBeGreaterThanOrEqual(8192);
+  });
+
+  it("asks the model not to think, so the ceiling is spent on the answer", async () => {
+    await ocrBill("aGVsbG8=", "image/jpeg");
+    expect(optionsPassed().think).toBe(false);
+  });
+
+  it("grows the pasted-statement leg with the text rather than trusting the floor", async () => {
+    await ollamaParseBankStatement({ text: "a statement line with no commas at all" });
+    const smallCtx = Number(optionsPassed().numCtx);
+    h.generateAiForTask.mockClear();
+    await ollamaParseBankStatement({ text: "n".repeat(200_000) });
+    const bigCtx = Number(optionsPassed().numCtx);
+    expect(smallCtx).toBe(8192);
+    expect(bigCtx).toBe(16384);
+  });
+
+  it("says out loud when a statement outruns the ceiling, and quotes none of it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await ollamaParseBankStatement({ text: "SUNIL TRAVELS CHARGEBACK 42000 ".repeat(6000) });
+    const line = warn.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(line).toMatch(/more context than the ceiling/);
+    expect(line).not.toMatch(/SUNIL|CHARGEBACK/);
+    warn.mockRestore();
   });
 });
 
