@@ -176,3 +176,53 @@ export function classifyContextBudgetCheck(opts: {
     detail: "insufficient token metadata",
   };
 }
+
+/**
+ * Document OCR input floor, measured on the live clinic box 2026-11-25: one
+ * photographed bill at `preprocessScanImage`'s own 2,400 px resize costed
+ * 4,491 tokens, and Ollama rejected it before inference started because the OCR
+ * lane sent no `options.num_ctx` (so `OLLAMA_DEFAULT_CTX_WHEN_UNSET` applied).
+ *
+ * It is deliberately NOT `EMPIRICAL_TOKENS_PER_VISION_IMAGE`: that figure comes
+ * from six MRI frames amortising one prompt, and a document scan is a wall of
+ * small text — one high-resolution page costs more than four times it.
+ */
+export const MEASURED_DOCUMENT_SCAN_INPUT_TOKENS = 4491;
+/** Floor: the same 8,192 the multi-image draft path already proves on this GPU. */
+export const OCR_MIN_NUM_CTX_TOKENS = PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX;
+/** Ceiling: above this a statement should be chunked, not answered slower. */
+export const OCR_MAX_NUM_CTX_TOKENS = 16384;
+/** Chat framing + a partial answer's worth of slack, so the ceiling is never the answer's. */
+const OCR_REQUEST_SLACK_TOKENS = 512;
+
+/**
+ * The context a document-OCR request needs, so the lane can send it explicitly
+ * instead of inheriting Ollama's 4,096.
+ *
+ * Pure and PHI-safe: prompt LENGTH only, never content.
+ */
+export function resolveOcrNumCtx(opts: {
+  promptLength: number;
+  imageCount: number;
+  maxOutputTokens: number;
+}): { numCtx: number; estimatedRequestTokens: number; reason: string } {
+  const imageTokens =
+    Math.max(0, Math.floor(opts.imageCount)) * Math.max(0, MEASURED_DOCUMENT_SCAN_INPUT_TOKENS);
+  // Statement text arrives inside the prompt, so it is charged separately.
+  const textTokens = Math.ceil(Math.max(0, opts.promptLength) / 4);
+  const outputTokens = Math.max(0, Math.floor(opts.maxOutputTokens));
+  const estimatedRequestTokens = imageTokens + textTokens;
+  const needed = estimatedRequestTokens + outputTokens + OCR_REQUEST_SLACK_TOKENS;
+  const numCtx = Math.min(
+    Math.max(OCR_MIN_NUM_CTX_TOKENS, needed),
+    OCR_MAX_NUM_CTX_TOKENS,
+  );
+  return {
+    numCtx,
+    estimatedRequestTokens,
+    reason:
+      `images=${Math.max(0, Math.floor(opts.imageCount))}@${MEASURED_DOCUMENT_SCAN_INPUT_TOKENS} ` +
+      `text=${textTokens} output=${outputTokens} slack=${OCR_REQUEST_SLACK_TOKENS} ` +
+      `→ ${numCtx} (floor ${OCR_MIN_NUM_CTX_TOKENS}, ceiling ${OCR_MAX_NUM_CTX_TOKENS})`,
+  };
+}

@@ -25,6 +25,7 @@
  * refusal.
  */
 import { classifyEffectiveLocality, generateAiForTask } from "@workspace/ai-providers";
+import { resolveOcrNumCtx } from "./contextBudget";
 import { resolveOllamaVisionForOcr } from "../ocr/ocrProviderResolver";
 import type { LocalOcrAttestation, LocalOcrRunner } from "./imageDeidentification";
 
@@ -156,6 +157,14 @@ export function createLocalBurnedInOcrRunner(deps: BurnedInOcrDeps = {}): LocalO
         model: vision.model,
         endpointUrl: vision.endpointUrl,
         maxTokens: BURNED_IN_OCR_MAX_TOKENS,
+        // think:false alone does not save a thinking model: the ceiling it hits is
+        // num_ctx, and omitting it left this leg on Ollama's 4,096 default — the
+        // one request shape a full-page scan overruns before inference starts.
+        numCtx: resolveOcrNumCtx({
+          promptLength: BURNED_IN_TEXT_PROMPT.length,
+          imageCount: 1,
+          maxOutputTokens: BURNED_IN_OCR_MAX_TOKENS,
+        }).numCtx,
         // The composer's own Ollama adapter already says this (ollamaComposerAdapter.ts:75);
         // the privacy checker was the one caller left out, so the model that spends its
         // budget reasoning before answering was the one limb asked to answer twice as fast.

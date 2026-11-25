@@ -7,6 +7,7 @@ import { db, clinicSettingsTable } from "@workspace/db";
 import { generateAiForTask, resolveTaskRoute } from "@workspace/ai-providers";
 import { geminiOcrBill, geminiOcrInvoice, geminiParseBankStatement } from "@workspace/integrations-gemini-ai";
 import { getGeminiOcrApiKey, resolveOllamaVisionForOcr } from "./ocrProviderResolver";
+import { OCR_MAX_NUM_CTX_TOKENS, resolveOcrNumCtx } from "../ai/contextBudget";
 
 /** Per-field OCR provenance for Expense Entry V2 review UI. */
 export type OcrFieldSource = "ocr" | "ai_suggested" | "missing" | "user";
@@ -282,11 +283,18 @@ async function ollamaVisionJson(task: string, prompt: string, imageBase64: strin
   if (!ollama) {
     throw new Error("OLLAMA_UNAVAILABLE");
   }
+  const budget = resolveOcrNumCtx({ promptLength: prompt.length, imageCount: 1, maxOutputTokens: maxTokens });
   const result = await generateAiForTask(task, prompt, [imageBase64], {
     provider: "ollama",
     model: await visionModelForTask(task, ollama.model),
     endpointUrl: ollama.endpointUrl,
     maxTokens,
+    // Sending no num_ctx left these requests on Ollama's 4,096 default, which a
+    // single 2,400 px document scan overruns before inference even starts.
+    numCtx: budget.numCtx,
+    // A thinking model answers with an empty `response` once the ceiling is gone;
+    // `OLLAMA_EMPTY_RESPONSE` below exists because it did exactly that.
+    think: false,
     timeoutMs: await ocrRequestTimeoutMs(),
   });
   if (!result.success) {
@@ -424,11 +432,32 @@ export async function ollamaParseBankStatement(
       if (!ollama) {
         return { transactions: fromCsv, ocrProvider: "none", tesseractFallbackSuggested: true };
       }
-      const result = await generateAiForTask("bank_statement_ocr", `${BANK_PROMPT}\n\nStatement text:\n${input.text}`, [], {
+      const statementPrompt = `${BANK_PROMPT}\n\nStatement text:\n${input.text}`;
+      const budget = resolveOcrNumCtx({
+        promptLength: statementPrompt.length,
+        imageCount: 0,
+        maxOutputTokens: 4096,
+      });
+      // Same rule the bill-link pool ceiling follows: a bounded budget must say
+      // so, or "too big to read" is indistinguishable from "found nothing".
+      // Lengths only — the statement itself never enters the log line.
+      if (budget.numCtx >= OCR_MAX_NUM_CTX_TOKENS) {
+        console.warn(
+          `[ocr] bank statement needs more context than the ceiling allows — ${budget.reason}, statement ${input.text.length} chars`,
+        );
+      }
+      const result = await generateAiForTask("bank_statement_ocr", statementPrompt, [], {
         provider: "ollama",
         model: ollama.model,
         endpointUrl: ollama.endpointUrl,
         maxTokens: 4096,
+        // A pasted statement is the one OCR input that can outrun 4,096 on text
+        // alone, and this leg sends no image, so the prompt length is the whole
+        // estimate. Deliberately no timeoutMs here: unlike the image legs this
+        // path completes today, and binding it to the 90 s floor could cut a
+        // long statement that currently answers.
+        numCtx: budget.numCtx,
+        think: false,
       });
       if (!result.success) throw new Error(result.error || "fail");
       return {
