@@ -38,20 +38,24 @@
  * Findings, 53 rows) prices at 5,972.
  *
  * WHAT MUST NOT BE TRADED AWAY: not one level, side, severity, measurement, concept,
- * region or sentence the report does not already state. The token limits are NOT
- * raised here either — the ceiling is still 8192, and a report genuinely too long for
- * it still refuses rather than silently truncating (see `composerContextBudget.ts`:
- * "the one outcome a radiology draft must never have").
+ * region or sentence the report does not already state. The token limits were NOT
+ * raised to make this fit — the measured request prices at ~6,100 tokens against the
+ * 8,192 window the clinic configures, so it never reached the planner ceiling, and a
+ * report genuinely too long still refuses rather than silently truncating (see
+ * `composerContextBudget.ts`: "the one outcome a radiology draft must never have").
  */
 import { describe, expect, it } from "vitest";
 import { buildUserPrompt } from "./composeEngine";
 import { buildCareSystemPrompt } from "./persona";
-import { planComposerTextContext } from "./composerContextBudget";
+import {
+  COMPOSER_LOCAL_MAX_NUM_CTX,
+  planComposerTextContext,
+} from "./composerContextBudget";
 import { observationLedgerLines } from "./buildRadiologistDraftContext";
 import { ComposerInputSnapshotSchema, type ComposerInputSnapshot } from "./types";
 import type { ComposeObservation } from "./types";
 
-/** The local window the clinic runs today (`ollama_composer_num_ctx`, clamped at 8192). */
+/** The local window the clinic configures (`ollama_composer_num_ctx` = 8192). */
 const LOCAL_CEILING = 8192;
 
 const LUMBAR_LEVELS = ["L1-L2", "L2-L3", "L3-L4", "L4-L5", "L5-S1"];
@@ -166,9 +170,11 @@ describe("a spine Refine request fits the window the clinic actually runs", () =
     const plan = textPlan(snapshot);
     expect(plan.fits).toBe(true);
     expect(plan.requiredTokens).toBeLessThanOrEqual(LOCAL_CEILING);
-    // Guard against the fix being "raise the ceiling": this is the ceiling the
-    // refusal named, and the planner's own reason says so.
-    expect(plan.ceilingTokens).toBe(LOCAL_CEILING);
+    // The guard against "the fix was a limit raise" is the line above: this request
+    // still prices inside the window the clinic configures, so the planner ceiling
+    // — which is now `COMPOSER_LOCAL_MAX_NUM_CTX`, and is why a 4-image vision
+    // draft goes through — was never what carried a spine Refine.
+    expect(plan.ceilingTokens).toBe(COMPOSER_LOCAL_MAX_NUM_CTX);
   });
 
   it("not one clinical value is dropped on the way", () => {

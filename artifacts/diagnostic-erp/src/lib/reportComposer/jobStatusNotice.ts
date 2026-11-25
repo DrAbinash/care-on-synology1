@@ -174,6 +174,15 @@ const COMPOSE_FAILURE_NOTICES: Record<string, ComposeFailureNotice> = {
     headline: "The local AI service took too long, and CARE stopped the request.",
     action: "Generate again, or select fewer images — a smaller request answers faster.",
   },
+  // CARE's own rule is that a CUDA/VRAM exhaustion must never be reported as an
+  // empty model answer or a bare HTTP status: the recovery is the opposite of
+  // the one for a context-size refusal (wait for the runner, or shrink the
+  // window) and a radiologist who follows the wrong advice keeps the box wedged.
+  composer_gpu_out_of_memory: {
+    headline: "The local AI machine ran out of graphics memory, so no draft was written.",
+    action:
+      "Wait for any other AI job to finish and generate again. If it repeats, ask an administrator to lower the composer Context (num_ctx) in AI settings.",
+  },
   empty_model_response: {
     headline: "The model sent back no text.",
     action: "Generate again. If it repeats, the configured model is answering in a form CARE cannot use.",

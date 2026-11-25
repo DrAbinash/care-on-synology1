@@ -940,6 +940,14 @@ export async function runReportComposer(opts: {
     // configured value, and a request that cannot fit even then FAILS instead of
     // letting Ollama truncate the radiologist's own observations.
     let composeNumCtx = runtime.numCtx;
+    // ONE answer allowance for this request. The window used to be sized for
+    // 1,024 tokens of draft while num_predict asked the model for up to 4,096,
+    // so the request Ollama could not complete was the one CARE built itself;
+    // it came back `done_reason: length` and the adapter refused it as
+    // `composer_output_truncated` — "nothing was written to your report".
+    let composeMaxTokens = composerOutputReserveTokens(
+      composerPromptTextTokens(system, user),
+    );
     if (isOllama) {
       const plan = planComposerVisionContext({
         imageCount: resolved.images.length,
@@ -960,6 +968,7 @@ export async function runReportComposer(opts: {
         };
       }
       composeNumCtx = plan.numCtx;
+      composeMaxTokens = plan.maxTokens;
     }
 
     const primary = await providerAdapter.compose({
@@ -975,7 +984,7 @@ export async function runReportComposer(opts: {
       // need two deliberate changes rather than one. Passes through only what
       // the policy above already required — production jobs never set it.
       cloudVisionAllowed,
-      maxTokens: composerOutputReserveTokens(composerPromptTextTokens(system, user)),
+      maxTokens: composeMaxTokens,
       // Preserve each resolved image's actual MIME (jpeg/png/webp) — do not coerce to JPEG.
       images: resolved.images.map((img) => ({
         mimeType: img.mimeType,
