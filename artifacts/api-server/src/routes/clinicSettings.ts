@@ -15,6 +15,7 @@ import {
   isValidQuickSelectIds,
   normalizeQuickSelectIdsJson,
 } from "../lib/quickSelectSlots";
+import { COMPOSER_LOCAL_MAX_NUM_CTX } from "../lib/reportComposer/composerContextBudget";
 
 const CLINIC_SETTINGS_CACHE_KEY = "clinic-settings:v1";
 
@@ -935,8 +936,13 @@ clinicSettingsRouter.post("/ollama", async (req, res) => {
   }
   if (b.ollamaComposerNumCtx !== undefined) {
     const n = Number(b.ollamaComposerNumCtx);
-    if (!Number.isInteger(n) || n < 2048 || n > 8192) {
-      res.status(400).json({ error: "ollamaComposerNumCtx must be 2048–8192" }); return;
+    // The same bound `resolveComposerRuntime` clamps to and the context planners
+    // name in their refusal text. Settings, the stored row and the number a
+    // radiologist is told to raise must not disagree.
+    if (!Number.isInteger(n) || n < 2048 || n > COMPOSER_LOCAL_MAX_NUM_CTX) {
+      res.status(400).json({
+        error: `ollamaComposerNumCtx must be 2048–${COMPOSER_LOCAL_MAX_NUM_CTX}`,
+      }); return;
     }
     update.ollamaComposerNumCtx = n;
   }

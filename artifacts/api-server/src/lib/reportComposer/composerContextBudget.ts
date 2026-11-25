@@ -11,17 +11,17 @@
  * the composer was the one vision caller that did not.
  *
  * No new estimator lives here. `EMPIRICAL_TOKENS_PER_VISION_IMAGE`,
- * `estimateVisionPromptTokens`, `maxImagesForContextBudget` and
- * `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` are the same values the rest of CARE
- * already trusts.
+ * `estimateVisionPromptTokens` and `maxImagesForContextBudget` are the same
+ * values the rest of CARE already trusts. Only the CEILING is this file's own,
+ * and it is documented on `COMPOSER_LOCAL_MAX_NUM_CTX` below.
  *
  * Safety rules this upholds:
  *  - num_ctx is chosen PER REQUEST only. Ollama's server config and every other
  *    task's context stay untouched.
- *  - The chosen value never exceeds the ceiling the composer clamp already
- *    enforces (`PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` = 8192, which is also the
- *    upper bound of `resolveComposerRuntime`'s clamp), so this cannot silently
- *    inflate context beyond what an admin could already configure.
+ *  - The chosen value never exceeds `COMPOSER_LOCAL_MAX_NUM_CTX`, which is also
+ *    the upper bound of `resolveComposerRuntime`'s clamp and of what the Settings
+ *    route will accept, so this cannot silently inflate context beyond what an
+ *    admin could already configure.
  *  - It never lowers an admin's configured value.
  *  - When the request cannot fit even at the ceiling it FAILS CLEARLY instead of
  *    sending a request Ollama would truncate — truncating clinical input is the
@@ -30,7 +30,6 @@
  */
 import {
   EMPIRICAL_TOKENS_PER_VISION_IMAGE,
-  PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX,
   estimateVisionPromptTokens,
   maxImagesForContextBudget,
 } from "../ai/contextBudget";
@@ -38,6 +37,37 @@ import { COMPOSER_MAX_SELECTED_KEY_IMAGES } from "./types";
 
 /** JSON draft of a full report needs room to answer, not just to read. */
 export const COMPOSER_OUTPUT_RESERVE_TOKENS = 1024;
+
+/**
+ * The largest context window CARE will ask a LOCAL composer model for.
+ *
+ * It used to be `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` (8192) — a number derived
+ * from one measured 6-image MRI payload that fits inside it, then reused as an
+ * upper bound. That bound was the clinic's most effective draft-killer: on
+ * 2026-11-26 the shipped planner refused 9 of 15 realistic report shapes before
+ * Ollama was ever asked, including the ordinary one (4 key images with 6 typed
+ * observations needs ~8,967 tokens and was denied by ~800). Production recorded
+ * the same refusal as `composer_context_budget_exceeded`.
+ *
+ * 16,384 is chosen from the box, not from a guess:
+ *  - Every model installed on the clinic AI PC advertises a window many times
+ *    larger (`/api/show` reads 131,072 for `gemma3:12b` and `medgemma1.5:4b`,
+ *    262,144 for `qwen3-vl:8b`, and the smallest row in the library is 40,960),
+ *    so nothing here asks a model for more than it claims to hold.
+ *  - Measured on that box with 4 images and a full-length typed lumbar report at
+ *    `num_ctx` 16,384: the request answered — valid Composer JSON, 2,726 characters
+ *    of Findings — in 107 s cold, and `/api/ps` reported the runner resident at
+ *    7.18 GB with `ctx=16384`. VRAM was not the limit; CARE's own constant was.
+ *  - It is asymmetric with the rest of CARE in the *safe* direction: cloud
+ *    composition was already allowed `CLOUD_COMPOSER_MAX_CONTEXT_TOKENS` = 16,384.
+ *    The clinic's own hardware had been held to half of what an outside vendor is
+ *    trusted with, while the patient data stays on site.
+ *
+ * Small requests are not inflated by it: `num_ctx` is still `requiredTokens` when
+ * that is what fits, so a one- or two-image draft asks for what it needs, not for
+ * 16,384.
+ */
+export const COMPOSER_LOCAL_MAX_NUM_CTX = 16_384;
 
 /**
  * Ceiling on the answer the Composer asks a cloud model for. A professionalised
@@ -132,7 +162,7 @@ export function planComposerTextContext(opts: {
   }
 
   const configured = Math.max(2048, Math.floor(opts.configuredNumCtx || 0));
-  const ceiling = Math.max(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX, configured);
+  const ceiling = Math.max(COMPOSER_LOCAL_MAX_NUM_CTX, configured);
   const fits = requiredTokens <= ceiling;
   return {
     fits,
@@ -154,7 +184,14 @@ export type ComposerVisionContextPlan = {
   fits: boolean;
   /** num_ctx to send for THIS request. Equals configured when configured already fits. */
   numCtx: number;
-  /** Images + prompt + output reserve. */
+  /**
+   * num_predict to send with this num_ctx. The plan and the request must carry the
+   * SAME number: sizing the window for one answer allowance and asking the model
+   * for a larger one is how a draft comes back with `done_reason: length` and the
+   * adapter refuses it as `composer_output_truncated`.
+   */
+  maxTokens: number;
+  /** Images + prompt + the answer allowance actually being asked for. */
   requiredTokens: number;
   /** Images + prompt, without the output reserve. */
   estimatedTokens: number;
@@ -177,31 +214,37 @@ export function planComposerVisionContext(opts: {
   const configured = Math.max(2048, Math.floor(opts.configuredNumCtx || 0));
   // Never lower what the clinic configured; never exceed the ceiling the
   // composer clamp already allows.
-  const ceiling = Math.max(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX, configured);
+  const ceiling = Math.max(COMPOSER_LOCAL_MAX_NUM_CTX, configured);
   const hardCap = opts.maxImages ?? COMPOSER_MAX_SELECTED_KEY_IMAGES;
 
+  const promptTextTokens = composerPromptTextTokens(opts.systemPrompt, opts.userPrompt);
   const estimatedTokens = estimateVisionPromptTokens({
     imageCount,
     promptLength: (opts.systemPrompt ?? "").length + (opts.userPrompt ?? "").length,
   });
-  const requiredTokens = estimatedTokens + COMPOSER_OUTPUT_RESERVE_TOKENS;
+  // The answer allowance grows with the report, exactly as the request's own
+  // num_predict does, so num_ctx is never sized for a shorter answer than the
+  // one being asked for. `COMPOSER_OUTPUT_RESERVE_TOKENS` stays the floor.
+  const maxTokens = composerOutputReserveTokens(promptTextTokens);
+  const requiredTokens = estimatedTokens + maxTokens;
   const numCtx = Math.min(ceiling, Math.max(configured, requiredTokens));
   const fits = requiredTokens <= ceiling;
 
   const fitAtCeiling = maxImagesForContextBudget({
     numCtx: ceiling,
-    promptReserveTokens: composerPromptTextTokens(opts.systemPrompt, opts.userPrompt),
-    outputReserveTokens: COMPOSER_OUTPUT_RESERVE_TOKENS,
+    promptReserveTokens: promptTextTokens,
+    outputReserveTokens: maxTokens,
     hardCap,
   });
 
   const reason = fits
-    ? `${imageCount} image(s) ≈ ${estimatedTokens} tokens (${EMPIRICAL_TOKENS_PER_VISION_IMAGE}/image) + ${COMPOSER_OUTPUT_RESERVE_TOKENS} output reserve → num_ctx ${numCtx} (configured ${configured}, ceiling ${ceiling})`
+    ? `${imageCount} image(s) ≈ ${estimatedTokens} tokens (${EMPIRICAL_TOKENS_PER_VISION_IMAGE}/image) + ${maxTokens} for the answer → num_ctx ${numCtx} (configured ${configured}, ceiling ${ceiling})`
     : `${imageCount} image(s) need ~${requiredTokens} tokens but the composer ceiling is ${ceiling}. Select fewer key images (${fitAtCeiling.maxImages} fit this report), or shorten the report text. Raising ollama_composer_num_ctx cannot help — resolveComposerRuntime clamps it to ${ceiling}.`;
 
   return {
     fits,
     numCtx,
+    maxTokens,
     requiredTokens,
     estimatedTokens,
     configuredNumCtx: configured,

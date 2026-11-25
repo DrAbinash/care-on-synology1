@@ -6,6 +6,7 @@ import { db } from "@workspace/db";
 import { clinicSettingsTable } from "@workspace/db";
 import { resolveLocalAiRuntime } from "../aiPipeline/runtimeConfig";
 import { normalizeOllamaBaseUrl } from "../aiPipeline/canonicalLocalAi";
+import { COMPOSER_LOCAL_MAX_NUM_CTX } from "../reportComposer/composerContextBudget";
 
 export type ComposerRuntime = {
   enabled: boolean;
@@ -67,7 +68,11 @@ export async function resolveComposerRuntime(force = false): Promise<ComposerRun
     if (row) {
       composerModel = row.ollamaComposerModel?.trim() || null;
       fallbackModel = row.ollamaComposerFallbackModel?.trim() || null;
-      numCtx = Math.max(2048, Math.min(8192, Number(row.ollamaComposerNumCtx ?? 4096)));
+      // The ceiling is the Composer's own, and it is the number the context
+      // planners promise in their refusal text: an admin raising
+      // `ollama_composer_num_ctx` must be able to reach exactly the window CARE
+      // says it will use, and no further.
+      numCtx = Math.max(2048, Math.min(COMPOSER_LOCAL_MAX_NUM_CTX, Number(row.ollamaComposerNumCtx ?? 4096)));
       temperature = Math.max(0, Math.min(1, Number(row.ollamaComposerTemperature ?? 0.1)));
       timeoutSeconds = Math.max(10, Math.min(120, Number(row.ollamaComposerTimeoutSeconds ?? 90)));
       localOnly = row.ollamaLocalOnly ?? false;

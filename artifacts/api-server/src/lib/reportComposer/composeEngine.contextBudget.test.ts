@@ -57,10 +57,14 @@ vi.mock("./persona", () => ({
 }));
 
 import { runReportComposer } from "./composeEngine";
-import { planComposerVisionContext } from "./composerContextBudget";
+import {
+  COMPOSER_LOCAL_MAX_NUM_CTX,
+  COMPOSER_OUTPUT_RESERVE_TOKENS,
+  planComposerVisionContext,
+} from "./composerContextBudget";
 import { parseComposerSnapshot, resolveRagOverride, type ComposerInputSnapshot } from "./types";
 import { REFERENCE_KNOWLEDGE_HEADER } from "./knowledgeRetrieval";
-import { PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX } from "../ai/contextBudget";
+import { estimateVisionPromptTokens } from "../ai/contextBudget";
 
 function snapshot(opts: Partial<ComposerInputSnapshot> = {}): ComposerInputSnapshot {
   return parseComposerSnapshot({
@@ -152,10 +156,28 @@ async function composeSelectedImages(snap = snapshot({ aiMode: "SELECTED_IMAGES"
 function sentRequest() {
   return composeMock.mock.calls[0]?.[0] as {
     numCtx: number;
+    maxTokens?: number;
     images?: unknown[];
     userPrompt: string;
     systemPrompt: string;
   };
+}
+
+/**
+ * Is the answer CARE asked for inside the window CARE sized?
+ *
+ * Priced from the sent request alone. `expect(sent.numCtx).toBeGreaterThanOrEqual(
+ * plan.estimatedTokens + plan.maxTokens)` would be circular — the engine assigns
+ * both fields off that one plan object, so it cannot see the pairing that produced
+ * the bug: a window sized for 1,024 tokens of draft while `num_predict` asked for
+ * more. Under the pre-fix pairing this is false for the clinic's own 4-image report.
+ */
+function answerFitsWindow(sent: ReturnType<typeof sentRequest>): boolean {
+  const readTokens = estimateVisionPromptTokens({
+    imageCount: sent.images?.length ?? 0,
+    promptLength: sent.systemPrompt.length + sent.userPrompt.length,
+  });
+  return readTokens + (sent.maxTokens ?? 0) <= sent.numCtx;
 }
 
 beforeEach(() => {
@@ -207,7 +229,7 @@ describe("A. selected-image num_ctx arithmetic (controlled prompt)", () => {
     expect(run.ok).toBe(true);
     const sent = sentRequest();
     expect(sent.numCtx).toBeGreaterThan(4096);
-    expect(sent.numCtx).toBeLessThanOrEqual(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+    expect(sent.numCtx).toBeLessThanOrEqual(COMPOSER_LOCAL_MAX_NUM_CTX);
   });
 
   it("4 images raise num_ctx further and still stay inside the ceiling", async () => {
@@ -216,7 +238,7 @@ describe("A. selected-image num_ctx arithmetic (controlled prompt)", () => {
     expect(run.ok).toBe(true);
     const sent = sentRequest();
     expect(sent.numCtx).toBeGreaterThan(4096);
-    expect(sent.numCtx).toBeLessThanOrEqual(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+    expect(sent.numCtx).toBeLessThanOrEqual(COMPOSER_LOCAL_MAX_NUM_CTX);
     // Monotonic: more images never mean less requested context.
     expect(sent.numCtx).toBeGreaterThan(3_000);
   });
@@ -232,13 +254,19 @@ describe("A. selected-image num_ctx arithmetic (controlled prompt)", () => {
       configuredNumCtx: 4096,
     });
     expect(sentRequest().numCtx).toBe(expected.numCtx);
+    // The window and the answer allowance come off the same plan. Sent
+    // separately they drift, and the drift is a request the runner cannot
+    // finish: Ollama answers `done_reason: length` and CARE must refuse its
+    // own draft as `composer_output_truncated`.
+    expect(sentRequest().maxTokens).toBe(expected.maxTokens);
+    expect(answerFitsWindow(sentRequest())).toBe(true);
   });
 
   it("never lowers a configured window that already fits", async () => {
-    resolveComposerRuntime.mockResolvedValue(baseRuntime({ numCtx: PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX }));
+    resolveComposerRuntime.mockResolvedValue(baseRuntime({ numCtx: 8192 }));
     mockImages(2);
     await composeSelectedImages();
-    expect(sentRequest().numCtx).toBe(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+    expect(sentRequest().numCtx).toBe(8192);
   });
 
   it("fails closed and sends NOTHING when even the ceiling cannot hold it", async () => {
@@ -273,6 +301,10 @@ describe("B. at the measured real persona size, what the clinic can actually do"
   // Measured against the live composer prompt assembly for an MRI LS Spine
   // FULL_REPORT request: system 11,053 characters (+ ~1.5k user prompt).
   const MEASURED_PERSONA_CHARS = 11_053;
+  // The ceiling CARE enforced until this change. Written as a literal on
+  // purpose: it is history, and the point of these cases is that the ordinary
+  // 4-image clinic request used to fall on the wrong side of it.
+  const OLD_CEILING = 8_192;
 
   it("3 images still go through, at a raised but legal window", async () => {
     mockImages(3);
@@ -281,18 +313,50 @@ describe("B. at the measured real persona size, what the clinic can actually do"
     expect(run.ok).toBe(true);
     const sent = sentRequest();
     expect(sent.numCtx).toBeGreaterThan(4096);
-    expect(sent.numCtx).toBeLessThanOrEqual(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+    expect(sent.numCtx).toBeLessThanOrEqual(COMPOSER_LOCAL_MAX_NUM_CTX);
   });
 
-  it("4 images are refused with the number that DOES fit, not a silent truncation", async () => {
+  // This is the request the owner has been unable to make work: four key images
+  // on a lumbar MRI with the real persona. CARE used to refuse it from its own
+  // constant, before Ollama was ever asked, and the refusal was recorded as
+  // `composer_context_budget_exceeded` on the job row.
+  it("4 images go through, at a window the old ceiling refused to open", async () => {
     mockImages(4);
     buildCareSystemPromptMock.mockReturnValue("S".repeat(MEASURED_PERSONA_CHARS));
+    const run = await composeSelectedImages();
+    expect(run.ok).toBe(true);
+    expect(composeMock).toHaveBeenCalledTimes(1);
+    const sent = sentRequest();
+    const plan = planComposerVisionContext({
+      imageCount: 4,
+      systemPrompt: sent.systemPrompt,
+      userPrompt: sent.userPrompt,
+      configuredNumCtx: 4096,
+    });
+    expect(plan.requiredTokens).toBeGreaterThan(OLD_CEILING);
+    expect(sent.numCtx).toBeGreaterThan(OLD_CEILING);
+    expect(sent.numCtx).toBeLessThanOrEqual(COMPOSER_LOCAL_MAX_NUM_CTX);
+    expect(sent.numCtx).toBe(plan.requiredTokens);
+    expect(sent.maxTokens).toBe(plan.maxTokens);
+    // The half of the fix that the ceiling raise cannot do on its own: this
+    // request asks for 1,586 tokens of answer (measured, not estimated), and a
+    // window sized for 1,024 would have come back truncated rather than drafted.
+    expect(sent.maxTokens!).toBeGreaterThan(COMPOSER_OUTPUT_RESERVE_TOKENS);
+    expect(answerFitsWindow(sent)).toBe(true);
+  });
+
+  it("a persona larger than the ceiling is still refused, with the number that DOES fit", async () => {
+    mockImages(4);
+    buildCareSystemPromptMock.mockReturnValue("S".repeat(44_000));
     const run = await composeSelectedImages();
     expect(run.ok).toBe(false);
     expect(run.safeError).toBe("composer_context_budget_exceeded");
     expect(composeMock).not.toHaveBeenCalled();
-    expect(run.provenance?.degradedReason).toMatch(/3 fit this report/i);
+    expect(run.provenance?.degradedReason).toMatch(/fit this report/i);
     expect(run.provenance?.degradedReason).toMatch(/ollama_composer_num_ctx cannot help/i);
+    expect(run.provenance?.degradedReason).toMatch(
+      new RegExp(`clamps it to ${COMPOSER_LOCAL_MAX_NUM_CTX}`),
+    );
   });
 });
 

@@ -224,6 +224,64 @@ describe("PUT /api/clinic-settings — accepts real frontend payload shapes", ()
   });
 });
 
+/**
+ * THREE PLACES, ONE NUMBER
+ *
+ * What this route will accept, what `resolveComposerRuntime` clamps the stored
+ * row to, and the ceiling a context refusal names as "raise me" all describe
+ * the same bound, and a clinic can only follow that advice if all three move
+ * together. They used to be three hand-copied `8192`s. Importing
+ * `COMPOSER_LOCAL_MAX_NUM_CTX` here means the accepted range can no longer be
+ * changed without changing the planner that promises it.
+ */
+describe("POST /api/clinic-settings/ollama — ollamaComposerNumCtx is bounded by the composer planner", () => {
+  beforeEach(() => {
+    currentRow = { id: 1, name: "Care Diagnostics" };
+    updateSetCalls = [];
+  });
+
+  // The AI tab posts to `POST /api/clinic-settings/ollama`, not the generic PUT
+  // — which is exactly how the two bound-checks drifted apart in the first
+  // place, so the test reaches for the route the Settings screen uses.
+  async function postOllama(body: Record<string, unknown>) {
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const layer = (clinicSettingsRouter as any).stack.find(
+      (l: any) => l.route && l.route.path === "/ollama" && l.route.methods.post,
+    );
+    if (!layer) throw new Error("POST /ollama handler not found on clinicSettingsRouter");
+    const stack = layer.route.stack;
+    const handler = stack[stack.length - 1].handle;
+    const res = makeRes();
+    await handler({ body }, res);
+    return res;
+  }
+
+  test("the planner ceiling itself is accepted and persisted", async () => {
+    const { COMPOSER_LOCAL_MAX_NUM_CTX } = await import(
+      "../lib/reportComposer/composerContextBudget"
+    );
+    const res = await postOllama({ ollamaComposerNumCtx: COMPOSER_LOCAL_MAX_NUM_CTX });
+    expect(res.statusCode).toBe(200);
+    expect(updateSetCalls[0]).toMatchObject({ ollamaComposerNumCtx: COMPOSER_LOCAL_MAX_NUM_CTX });
+  });
+
+  test("one above the ceiling is refused, and the message names the ceiling", async () => {
+    const { COMPOSER_LOCAL_MAX_NUM_CTX } = await import(
+      "../lib/reportComposer/composerContextBudget"
+    );
+    const res = await postOllama({ ollamaComposerNumCtx: COMPOSER_LOCAL_MAX_NUM_CTX + 1 });
+    expect(res.statusCode).toBe(400);
+    expect(String(res.body.error)).toMatch(new RegExp(String(COMPOSER_LOCAL_MAX_NUM_CTX)));
+    expect(updateSetCalls).toEqual([]);
+  });
+
+  test("a window below the 2048 floor is refused rather than clamped silently", async () => {
+    const res = await postOllama({ ollamaComposerNumCtx: 1024 });
+    expect(res.statusCode).toBe(400);
+    expect(updateSetCalls).toEqual([]);
+  });
+});
+
 describe("PUT /api/clinic-settings — billPrintSettingsJson (clinic-wide Billing Print settings blob)", () => {
   beforeEach(() => {
     currentRow = { id: 1, name: "Care Diagnostics" };

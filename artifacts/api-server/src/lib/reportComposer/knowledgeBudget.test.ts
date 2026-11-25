@@ -83,8 +83,11 @@ describe("ON — the report is planned first and knowledge takes only the spare"
   });
 
   it("a report that does not fit on its own is refused exactly as before, and RAG had no part in it", async () => {
-    // ~26 KB of authored findings: over the 8 192-token composer ceiling all by itself.
-    const huge = "Ventricular prominence with transependymal flow of cerebrospinal fluid. ".repeat(400);
+    // ~65 KB of authored findings: over the composer's local context ceiling
+    // (`COMPOSER_LOCAL_MAX_NUM_CTX`) all by itself, with no reference block in
+    // sight. Sized against the ceiling rather than guessed, because the case is
+    // only honest if the base plan really is the refusal RAG must not cause.
+    const huge = "Ventricular prominence with transependymal flow of cerebrospinal fluid. ".repeat(900);
     const base = planComposerTextContext({
       systemPrompt: SYSTEM,
       userPrompt: BRAIN_INPUT + huge,

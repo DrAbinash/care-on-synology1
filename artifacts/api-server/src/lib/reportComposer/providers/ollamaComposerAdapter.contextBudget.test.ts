@@ -62,8 +62,40 @@ describe("OllamaComposerAdapter context-overflow naming", () => {
     expect(res.detail).toMatch(/fewer key images/i);
   });
 
+  // The ceiling CARE now asks for (16,384) is inside what the clinic box claims,
+  // but it is bigger than the 8,192 the composer used to request — so an
+  // over-committed runner is a failure this path can actually meet. The repo's
+  // standing rule (`lib/ai/providerResourceErrors.ts`) is that CUDA exhaustion
+  // must never collapse into a generic HTTP status: the advice for OOM ("wait /
+  // shrink the window") is the opposite of the advice for an overflow.
+  it("names a CUDA / VRAM exhaustion instead of collapsing it into ollama_http_500", async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 500,
+      text: async () =>
+        JSON.stringify({
+          error: "cuda safe: request failed because the runner could not cudaMalloc: out of memory",
+        }),
+    });
+    const res = await new OllamaComposerAdapter().compose({ ...baseRequest, numCtx: 16384 });
+    expect(res.ok).toBe(false);
+    if (res.ok) throw new Error("expected failure");
+    expect(res.safeError).toBe("composer_gpu_out_of_memory");
+    expect(res.detail).toMatch(/ran out of GPU memory/i);
+    expect(res.detail).toMatch(/16384/);
+    expect(res.detail).toMatch(/ollama_composer_num_ctx/i);
+  });
+
+  it("names a CUDA / VRAM exhaustion that arrives through the thrown message", async () => {
+    fetchMock.mockRejectedValue(new Error("CUDA error: out of memory while loading the model"));
+    const res = await new OllamaComposerAdapter().compose(baseRequest);
+    expect(res.ok).toBe(false);
+    if (res.ok) throw new Error("expected failure");
+    expect(res.safeError).toBe("composer_gpu_out_of_memory");
+  });
+
   it("keeps plain HTTP failures named by status", async () => {
-    fetchMock.mockResolvedValue({ ok: false, status: 500, text: async () => "gpu out of memory" });
+    fetchMock.mockResolvedValue({ ok: false, status: 500, text: async () => "an upstream error" });
     const res = await new OllamaComposerAdapter().compose(baseRequest);
     expect(res.ok).toBe(false);
     if (res.ok) throw new Error("expected failure");

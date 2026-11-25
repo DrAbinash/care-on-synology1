@@ -1443,7 +1443,7 @@ export function AiReportingPanel() {
                   <input
                     type="number"
                     min={2048}
-                    max={8192}
+                    max={16384}
                     step={512}
                     value={localAi.composerNumCtx}
                     onChange={(e) => setLocalAi((s) => ({ ...s, composerNumCtx: Number(e.target.value) }))}

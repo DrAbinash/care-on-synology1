@@ -4,6 +4,7 @@
  */
 import { validateOllamaUrl } from "../../ssrf/ollamaUrlGuard";
 import { parseOllamaContextExceeded } from "../../ai/contextBudget";
+import { parseGpuOutOfMemory } from "../../ai/providerResourceErrors";
 import { hardenedLocalRequest } from "@workspace/ai-providers";
 import type {
   ComposerProviderAdapter,
@@ -13,6 +14,22 @@ import type {
   ComposerProviderUsage,
 } from "./types";
 import { modelCapabilities } from "./modelRegistry";
+
+/**
+ * CUDA / VRAM exhaustion is a different fault from an over-large context, and
+ * the repo's standing rule is that it must never collapse into a generic HTTP
+ * status or an empty model answer. Naming the window CARE asked for is what
+ * makes the fix actionable from the AI settings screen instead of a reboot.
+ */
+function gpuOutOfMemoryDetail(rawMessage: string, numCtx: number): string {
+  return (
+    `Ollama ran out of GPU memory (VRAM), so nothing was written to your report. `
+    + `CARE asked for a ${numCtx}-token context window. Wait for any other AI job on this `
+    + `machine to finish and compose again; if it repeats, lower "Context (num_ctx) — composer `
+    + `only" (ollama_composer_num_ctx) in AI settings. `
+    + `Provider message: ${rawMessage.slice(0, 160)}`
+  );
+}
 
 export class OllamaComposerAdapter implements ComposerProviderAdapter {
   readonly name = "ollama" as const;
@@ -105,6 +122,18 @@ export class OllamaComposerAdapter implements ComposerProviderAdapter {
             execution,
           };
         }
+        const gpu = parseGpuOutOfMemory(body);
+        if (gpu) {
+          return {
+            ok: false,
+            provider: "ollama",
+            model,
+            safeError: "composer_gpu_out_of_memory",
+            detail: gpuOutOfMemoryDetail(gpu.rawMessage, request.numCtx ?? 4096),
+            latencyMs: Date.now() - started,
+            execution,
+          };
+        }
         return {
           ok: false,
           provider: "ollama",
@@ -185,6 +214,18 @@ export class OllamaComposerAdapter implements ComposerProviderAdapter {
           model,
           safeError: "composer_context_budget_exceeded",
           detail: "Ollama rejected the request as larger than its context window.",
+          latencyMs: Date.now() - started,
+          execution,
+        };
+      }
+      const gpu = parseGpuOutOfMemory(msg);
+      if (gpu) {
+        return {
+          ok: false,
+          provider: "ollama",
+          model,
+          safeError: "composer_gpu_out_of_memory",
+          detail: gpuOutOfMemoryDetail(msg, request.numCtx ?? 4096),
           latencyMs: Date.now() - started,
           execution,
         };
