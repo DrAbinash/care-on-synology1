@@ -119,6 +119,7 @@ vi.mock("../lib/featureFlags", () => ({ isFeatureEnabledServer: async (key: stri
 // HTML that reached it, without actually invoking Playwright.
 vi.mock("../lib/htmlToPdf", () => ({
   renderHtmlToPdf: async (html: string) => Buffer.from(html),
+  respondPdfRendererUnavailable: () => false,
 }));
 
 const whatsappCalls: unknown[] = [];

@@ -5,7 +5,7 @@ import { INVALID_COLLECTION_STATUSES, isCollectiblePayment } from "../lib/financ
 import { eq, sql, gte, lte, and, desc, isNotNull, isNull, inArray, type SQL } from "drizzle-orm";
 import { z } from "zod/v4";
 import { GetRevenueReportQueryParams } from "@workspace/api-zod";
-import { renderHtmlToPdf } from "../lib/htmlToPdf";
+import { renderHtmlToPdf, respondPdfRendererUnavailable } from "../lib/htmlToPdf";
 
 export const reportsRouter = Router();
 
@@ -648,7 +648,16 @@ reportsRouter.get("/daily-summary/pdf", async (req, res) => {
     ],
     "Prepared By Accounts / Admin",
   );
-  const pdfBuffer = await renderHtmlToPdf(html);
+  // Bytes first: a server with no headless Chromium answers 501 and sends no
+  // PDF, rather than a 500 the day-close reader cannot tell apart from a bad
+  // date. Nothing in this door is written, so nothing can be mis-stamped.
+  let pdfBuffer: Buffer;
+  try {
+    pdfBuffer = await renderHtmlToPdf(html);
+  } catch (err) {
+    if (respondPdfRendererUnavailable(res, err)) return;
+    throw err;
+  }
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `inline; filename="daily-report-${date}.pdf"`);
   res.send(pdfBuffer);

@@ -42,6 +42,7 @@ import { createTestApp, hasDatabaseUrl } from "../testSupport/apiTestApp";
 // and the signature block rather than a re-implementation of them.
 vi.mock("../lib/htmlToPdf", () => ({
   renderHtmlToPdf: async (html: string) => Buffer.from(html, "utf8"),
+  respondPdfRendererUnavailable: () => false,
 }));
 
 // E-12 — same reasoning for the archival variant: Ghostscript is a host-level

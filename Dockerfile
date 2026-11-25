@@ -119,6 +119,12 @@ ENV NODE_ENV=production
 ENV PORT=8080
 ENV LOG_LEVEL=info
 
+# Where Playwright looks for its browsers. Set here, before the browser step
+# below installs into it, so the build and the running server read the same
+# path; without it Playwright resolves to /root/.cache/ms-playwright in the
+# build stage and finds nothing at runtime.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 # Version metadata — baked in at build time, readable at runtime
 ARG ERP_VERSION=0.0.0
 ARG BUILD_NUMBER=0
@@ -138,6 +144,49 @@ ENV BUILD_DATE=${BUILD_DATE}
 COPY --from=api-build /repo/artifacts/api-server/dist             ./dist
 COPY --from=api-build /repo/artifacts/api-server/package.json     ./package.json
 COPY --from=api-build /api-deploy/node_modules                    ./node_modules
+# Server-rendered PDFs — the report PDF a staff member downloads, the PDF a
+# patient opens from the WhatsApp link, the day-close summary PDF, and the
+# encapsulated PDF a report is archived into PACS with — are drawn by a headless
+# Chromium through Playwright (`lib/htmlToPdf.ts`, `lib/pacsArchive.ts`).
+#
+# Until 2026-11-25 this image had no browser, so all four doors failed. Measured
+# inside the running production container: `playwright` 1.62.1 is installed and
+# requireable, and `chromium.launch()` answered
+# "Executable doesn't exist at /root/.cache/ms-playwright/chromium_headless_shell-…/
+# chrome-headless-shell". The base stage installs with `pnpm install
+# --ignore-scripts`, which skips Playwright's own browser download, and a browser
+# downloaded in the build stage would not have survived anyway — this stage
+# copies only `node_modules`. The production database is the record of what that
+# cost: `radiology_pacs_archive_revisions` has 0 rows, and the one study ever
+# archived reads `pacs_archive_status = failed`. Nothing was ever archived as a
+# PDF, from the first deploy.
+#
+# The binary that message names is the one a headless launch picks — NOT the one
+# `chromium.executablePath()` reports, which is the full Chromium (measured:
+# `…/chromium-1234/chrome-win64/chrome.exe`, while `launch()` went looking for
+# `chromium_headless_shell-1234`). playwright-core 1.62.1 decides this in
+# `getExecutableName()`: `options.headless ? "chromium-headless-shell" :
+# "chromium"`, and a launch with no `headless` option is headless. So
+# `--only-shell` is exactly the right install, and a check that looked at
+# `executablePath()` would have failed this build on an image that renders
+# perfectly.
+#
+# `--only-shell` pays for one small browser instead of two; the shell and the
+# full Chromium were compared locally rendering the same report HTML and produced
+# identical 40,884-byte PDFs with the same extracted text.
+#
+# The step then RENDERS a PDF and inspects the bytes, in the style of the
+# `pg_dump --version` assertion above. This file has already been burned twice
+# by a binary that was simply not there (openssl ENOENT silenced every backup
+# for 16 days; pg_dump falling back to a data-only dump that could not be
+# restored). A browser that is present but cannot draw text-bearing pages — no
+# shared libraries, no fonts — is the same class of failure, so it is refused at
+# build time rather than discovered on a patient's report. The check launches
+# rather than probing a path, because the launch is what the renderer does.
+RUN apt-get update \
+ && node ./node_modules/playwright/cli.js install --only-shell --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/* \
+ && node -e 'const {chromium}=require("playwright");chromium.launch({args:["--no-sandbox","--disable-setuid-sandbox"]}).then(async(b)=>{const pg=await b.newPage();await pg.setContent("<html><head><style>@page{size:A4}</style></head><body><h1>CARE PDF RENDER CHECK</h1></body></html>",{waitUntil:"networkidle"});const pdf=await pg.pdf({printBackground:true,preferCSSPageSize:true});await b.close();const s=pdf.toString("latin1");if(!s.startsWith("%PDF")||!s.includes("FontFile")){console.error("[pdf] rendered bytes are not a text-bearing PDF ("+pdf.length+" bytes)");process.exit(1);}console.log("[pdf] renderer ok, "+pdf.length+" bytes");}).catch((e)=>{console.error("[pdf] renderer check failed: "+String(e.message).split("\n")[0]);process.exit(1);});'
 COPY --from=api-build /repo/scripts/bootstrap-hope-care-integration.mjs ./scripts/bootstrap-hope-care-integration.mjs
 COPY --from=api-build /repo/docker/api-entrypoint.sh              ./docker/api-entrypoint.sh
 # Bake version.json into the image so /api/system/version can read it
