@@ -280,7 +280,7 @@ function AiDrawer({
   });
 
   const insertMutation = useMutation({
-    mutationFn: () => api.post<InsertToReportResult>("/api/ai-reporting/insert-to-report", { draftId: savedDraftId }),
+    mutationFn: (id: number) => api.post<InsertToReportResult>("/api/ai-reporting/insert-to-report", { draftId: id }),
     onSuccess: (data) => {
       // Honest in both directions: this page has no report body to write, and the
       // reporting workspace is the only place that owns one. So the door queues the
@@ -312,6 +312,38 @@ function AiDrawer({
   function handleCopy() {
     void navigator.clipboard.writeText(draftText || aiResponse);
     toast({ title: "Copied to clipboard" });
+  }
+
+  /**
+   * One press from the text on this screen to the report's review queue.
+   *
+   * The send used to be a button that only existed after a different button had been
+   * pressed: it was rendered inside `{savedDraftId && …}`, so the queue's one entry
+   * point was invisible on the very screen the queue is for. Measured 2026-11-25, read-only,
+   * against the production database: 193 saved AI drafts exist and not one of them ever
+   * carried `status='inserted'`, `ai_reporting_audit_logs` holds no `ai_insert_to_report`
+   * row at all (a refusal would have filed one), and 40 hours of the deployed access log
+   * show no call to any of these doors except the settings page. So this lane is not
+   * being refused — it is not being found.
+   *
+   * Saving is still the first step, and deliberately so: the queue is a claim about a
+   * record, and `/insert-to-report` reads the examination, the worklist, the signature
+   * state and the text's shape from that record rather than from anything this browser
+   * holds. So the two calls are chained here, and the send is addressed at the id the
+   * save returned — not at `savedDraftId`, which React has not committed in this tick.
+   */
+  async function sendToReportToReview() {
+    if (savedDraftId != null) {
+      insertMutation.mutate(savedDraftId);
+      return;
+    }
+    try {
+      const saved = await saveDraftMutation.mutateAsync();
+      const id = Number(saved?.id);
+      // A save that answered without an id is not a record to queue; its own onError
+      // has already said what happened, in the clinician's words.
+      if (Number.isFinite(id)) insertMutation.mutate(id);
+    } catch { /* refused by the save door, which toasted the refusal */ }
   }
 
   const isQuerying = queryMutation.isPending;
@@ -569,15 +601,16 @@ function AiDrawer({
               </Button>
             </div>
 
-            {savedDraftId && (
+            {draftText.trim() !== "" && (
               <Button
                 size="sm"
+                data-testid="ai-send-to-report"
                 className="w-full gap-1.5 h-8 text-xs bg-purple-600 hover:bg-purple-700"
-                title="Queues this text for the study's report. The reporting workspace shows it for review and Apply writes it — nothing changes until you do."
-                onClick={() => insertMutation.mutate()}
-                disabled={insertMutation.isPending}
+                title="Keeps this text as a saved draft of yours and queues it for this study's report. The reporting workspace shows it for review, and Apply there is what writes it — nothing changes until you do."
+                onClick={() => void sendToReportToReview()}
+                disabled={saveDraftMutation.isPending || insertMutation.isPending}
               >
-                {insertMutation.isPending
+                {insertMutation.isPending || saveDraftMutation.isPending
                   ? <RefreshCw size={11} className="animate-spin" />
                   : <ClipboardPaste size={11} />
                 }

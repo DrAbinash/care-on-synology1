@@ -222,6 +222,7 @@ export function ReportingToolsRail({ vm, stacked = false, onResize }: {
     dictateAddAsFinding,
     dictateAddAsNote,
     dictationTranscript,
+    discardStagedAiProposals,
     doctorsCatalogQ,
     draftBackup,
     draftHydratedStudyId,
@@ -1290,7 +1291,7 @@ export function ReportingToolsRail({ vm, stacked = false, onResize }: {
                             <div className="flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50 p-2 text-[11px]">
                               <span className="flex-1">{stagedAiProposals.length} proposal(s) staged</span>
                               <Button size="sm" className="h-6 text-[10px]" onClick={() => void applyStagedAiProposals()}>Apply</Button>
-                              <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={() => setStagedAiProposals([])}>Discard</Button>
+                              <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={discardStagedAiProposals}>Discard</Button>
                             </div>
                           ) : null}
                           <ReportComposerAssistant

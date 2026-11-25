@@ -80,6 +80,11 @@ const CANVAS = read("components/radiology/workspace/ReportCanvas.tsx");
 const EDITOR = read("components/radiology/zai-workspace/findings-editor.tsx");
 const EXPORT_SHARE = read("hooks/radiology-workspace/useWorkspaceExportShare.ts");
 const WORKLIST_PAGE = read("pages/RadiologyWorklist.tsx");
+// The AI accept lane: the image viewer's drawer is where AI text is made, the
+// workspace is the only thing that owns a report body, and the rail's staged bar is
+// the one control that writes it. Section 12 pins all three halves.
+const VIEWER = read("pages/DicomViewer.tsx");
+const RAIL = read("components/radiology/workspace/ReportingToolsRail.tsx");
 
 /** Slice between two anchors (exclusive end), for order pins inside a region. */
 function between(src: string, startAnchor: string, endAnchor: string): string {
@@ -342,5 +347,100 @@ describe("11 — the worklist poll no longer prints PHI to the console", () => {
 
   it("the fetch still throws onward on error (diagnostics kept, PHI not dumped)", () => {
     expect(pageCode).toMatch(/\[PACS-WORKLIST\] Fetch\/auth error:/);
+  });
+});
+
+describe("12 — AI text reaches the report queue in one press, and an open tab notices", () => {
+  // THE LANE, END TO END, AND WHAT WAS MEASURED OF IT
+  // Generate → read the text → press Send to Report to Review → the reporting
+  // workspace's staged bar → Apply → Findings, saved through the same awaited save the
+  // Save button uses. Production, read-only, 2026-11-25: 193 saved AI drafts, ZERO of
+  // them ever carrying `status='inserted'`, zero `ai_insert_to_report` audit rows (a
+  // refusal would have filed one — so nothing was refused either), and 40 hours of the
+  // deployed nginx log with no call to any of these doors but the settings page. The
+  // lane was not broken loudly; it was never reached. Two walls explain a lot of that,
+  // and both are pinned here because the ERP package has no DOM harness:
+  //   1. the send button was rendered inside `{savedDraftId && …}`, so it did not exist
+  //      until the clinician had first pressed a DIFFERENT button; and
+  //   2. the workspace read its queue once, at mount — so in the two-tab shape this
+  //      clinic actually runs, a draft sent from the viewer arrived nowhere, silently,
+  //      while the toast that followed the send said "open the reporting workspace".
+  const viewerCode = stripComments(VIEWER);
+  const railCode = stripComments(RAIL);
+  const uiCode = stripComments(CLINICAL_UI);
+
+  /** Slice, but never silently empty: an empty slice passes every `not.toContain`. */
+  function slice(src: string, start: string, end: string): string {
+    const out = between(src, start, end);
+    expect(out.length, `anchor not found: ${start}`).toBeGreaterThan(0);
+    return out;
+  }
+
+  it("the send is on screen with the text, not after a separate Save Draft press", () => {
+    expect(viewerCode).toContain('data-testid="ai-send-to-report"');
+    expect(viewerCode).toContain("onClick={() => void sendToReportToReview()}");
+    const gated = slice(viewerCode, '{draftText.trim() !== "" && (', "rounded-lg border border-blue-200");
+    expect(gated).toContain("Send to Report to Review");
+    // The gate is text on the screen. An id the clinician has to mint first is the
+    // wall this section exists to keep out.
+    expect(viewerCode).not.toMatch(/\{\s*savedDraftId\s*&&\s*\(\s*<Button[\s\S]{0,900}?Send to Report to Review/);
+  });
+
+  it("the chained save's own returned id is what the queue is addressed at", () => {
+    const chain = slice(viewerCode, "async function sendToReportToReview()", "const isQuerying = queryMutation.isPending;");
+    const awaitAt = chain.indexOf("await saveDraftMutation.mutateAsync()");
+    const mutateAt = chain.indexOf("insertMutation.mutate(id)");
+    expect(awaitAt).toBeGreaterThan(0);
+    expect(mutateAt).toBeGreaterThan(0);
+    expect(awaitAt).toBeLessThan(mutateAt);
+    expect(chain).toContain("Number(saved?.id)");
+    expect(chain).toContain("Number.isFinite(id)");
+    // `savedDraftId` is not read here: React has not committed it in this tick, so a
+    // send aimed at the state variable would post `draftId: null` and the door would
+    // answer 404 for a draft that has just been saved.
+    expect(viewerCode).toContain('mutationFn: (id: number) => api.post<InsertToReportResult>("/api/ai-reporting/insert-to-report", { draftId: id })');
+    expect(viewerCode).not.toContain("{ draftId: savedDraftId }");
+  });
+
+  it("a tab that is already open re-reads the queue when it is looked at", () => {
+    const wiring = slice(uiCode, "void readQueue(false);", "window.removeEventListener(\"focus\", onLookedAt);");
+    expect(wiring).toContain('window.addEventListener("focus", onLookedAt)');
+    expect(wiring).toContain('document.addEventListener("visibilitychange", onLookedAt)');
+    // A hidden tab gets nothing: the read exists for the clinician who is about to
+    // look at the report, not to poll the server behind a background tab.
+    const hiddenAt = wiring.indexOf('document.visibilityState === "hidden"');
+    const refetchAt = wiring.indexOf("readQueue(true)");
+    expect(hiddenAt).toBeGreaterThan(0);
+    expect(refetchAt).toBeGreaterThan(hiddenAt);
+    // And both listeners are taken back down with the effect.
+    expect(uiCode).toContain('window.removeEventListener("focus", onLookedAt)');
+    expect(uiCode).toContain('document.removeEventListener("visibilitychange", onLookedAt)');
+  });
+
+  it("a repeat read restages nothing already shown, and a Discard stays discarded", () => {
+    const read = slice(uiCode, "async function readQueue(freshOnly: boolean)", "void readQueue(false);");
+    expect(read).toContain("offeredReportInsertsRef.current.has(p.findingKey)");
+    expect(read).toContain("dismissedReportInsertsRef.current.has(p.findingKey)");
+    expect(read).toContain("offeredReportInsertsRef.current.add(p.findingKey)");
+    // The AI rail is only taken over when something genuinely new is waiting.
+    expect(read).toContain('if (toStage.length > 0) openReportingToolsRef.current("ai")');
+    // The per-study reset: a second study on the same mount starts with no memory.
+    expect(uiCode).toContain("offeredReportInsertsRef.current = new Set();");
+
+    const discard = slice(uiCode, "const discardStagedAiProposals = useCallback", "useEffect(() => {");
+    const dismissAt = discard.indexOf("dismissedReportInsertsRef.current.add(p.findingKey)");
+    const clearAt = discard.indexOf("setStagedAiProposals([])");
+    expect(dismissAt).toBeGreaterThan(0);
+    expect(clearAt).toBeGreaterThan(dismissAt);
+    expect(railCode).toContain("onClick={discardStagedAiProposals}");
+    expect(railCode).not.toContain("onClick={() => setStagedAiProposals([])}");
+  });
+
+  it("the read kept every safety filter it had before it could run twice", () => {
+    const read = slice(uiCode, "async function readQueue(freshOnly: boolean)", "void readQueue(false);");
+    expect(read).toContain("pendingReportInserts(rows)");
+    expect(read).toContain("proposalAddsNothing(live.findingsText, p.text)");
+    expect(read).toContain("unfitReportInserts(rows)");
+    expect(read).toContain("activeStudyInstanceUID !== uid");
   });
 });

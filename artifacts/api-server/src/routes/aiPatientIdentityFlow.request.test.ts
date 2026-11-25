@@ -556,9 +556,10 @@ maybe("Billing → Worklist → PACS/OHIF → Report: one patient, one study", (
   it("ignores a patient claim on a re-save, because a re-save stores no patient", async () => {
     // The deliberate half of the rule, pinned so it cannot quietly become a refusal one
     // day and a hole the next: `POST /drafts` with an id writes `draftText`, `aiResponse`
-    // and `status` and no identity column, so a body that names another patient cannot
-    // make the record say anything about a patient. The claim is dropped, not punished —
-    // the same reasoning #1111 applied to the accession a caller sends.
+    // and `updatedAt` and no identity or status column, so a body that names another
+    // patient cannot make the record say anything about a patient. The claim is dropped,
+    // not punished — the same reasoning #1111 applied to the accession a caller sends,
+    // and the same reasoning now applies to `status` (see the two tests below).
     const created = await postDrafts({ draftText: "Draft of the first study." });
     const id = Number(created.body.id);
     const before = await draftById(id);
@@ -609,6 +610,62 @@ maybe("Billing → Worklist → PACS/OHIF → Report: one patient, one study", (
 
     const row = await draftById(id);
     expect(row?.status).toBe("inserted");
+    await db.delete(aiReportingDraftsTable).where(eq(aiReportingDraftsTable.id, id));
+  });
+
+  it("will not let a save claim that a draft was sent to a report", async () => {
+    // `status='inserted'` is not a label the drawer decorates its own text with: it is
+    // the reporting workspace's queue signal, and the reporting workspace trusts it
+    // (`pendingReportInserts` shows any row that carries it). `/insert-to-report` earned
+    // that trust by checking four facts first — the study exists here, it is on a
+    // reporting worklist, its report is not signed, the text reads as report prose. Until
+    // now `POST /drafts` took the field straight from the body, so a save alone could put
+    // unreviewed model chatter in front of a radiologist's Apply button, for a report
+    // that may already be signed. The door owns the column on create now, so the claim
+    // has to be made by the door that can check it.
+    const res = await postDrafts({
+      draftText: "This is a draft. A radiologist would likely add more context here.",
+      status: "inserted",
+    });
+    expect(res.status, `body: ${res.text}`).toBe(200);
+
+    const id = Number(res.body.id);
+    const row = await draftById(id);
+    expect(row?.status).toBe("draft");
+
+    // And the queue the clinician would have seen really is empty for it.
+    const queued = await request(app)
+      .get(`/api/ai-reporting/drafts/${encodeURIComponent(DICOM_UID)}`)
+      .set(auth());
+    expect(queued.status).toBe(200);
+    expect((queued.body as { id: number }[]).find((r) => r.id === id)).toMatchObject({ status: "draft" });
+
+    await db.delete(aiReportingDraftsTable).where(eq(aiReportingDraftsTable.id, id));
+  });
+
+  it("keeps a send across the edit that followed it", async () => {
+    // The other half, and the half that was silently eating work. A draft had been sent
+    // to the report, so the workspace was holding it for Apply. The clinician then
+    // tidied one sentence and pressed Update Draft — and the drawer posts `status:
+    // "draft"` on every save, so that edit undid the send, dropped the row out of the
+    // queue, and the text waiting to be Applied disappeared without a word. Saving an
+    // edited draft now rewrites the text and leaves the row's send exactly as it was;
+    // retracting a send is a different act, and no button in this app claims to be it.
+    const saved = await postDrafts({ draftText: "No acute intracranial abnormality." });
+    const id = Number(saved.body.id);
+    const sent = await request(app)
+      .post("/api/ai-reporting/insert-to-report")
+      .set(auth())
+      .send({ draftId: id });
+    expect(sent.status, `body: ${sent.text}`).toBe(200);
+
+    const edited = await postDrafts({ id, draftText: "No acute intracranial abnormality. Mild mucosal thickening.", status: "draft" });
+    expect(edited.status, `body: ${edited.text}`).toBe(200);
+
+    const row = await draftById(id);
+    expect(row?.status).toBe("inserted");
+    expect(row?.draftText).toBe("No acute intracranial abnormality. Mild mucosal thickening.");
+
     await db.delete(aiReportingDraftsTable).where(eq(aiReportingDraftsTable.id, id));
   });
 
