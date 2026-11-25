@@ -3295,6 +3295,22 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     });
   }, [stagedAiProposals, ensureDraftOnce, saveDraft, toast]);
 
+  /** Sent-and-shown, and sent-and-thrown-away, queue keys for the study on screen.
+   *  Both are needed because the read below now runs again when this tab is looked at:
+   *  without `offered` the AI rail would jump open on every alt-tab, and without
+   *  `dismissed` a Discard would come back as if it had never happened — the row stays
+   *  `inserted` on the server, because Discard is a decision about this moment, not a
+   *  retraction of the clinician's send. */
+  const offeredReportInsertsRef = useRef<Set<string>>(new Set());
+  const dismissedReportInsertsRef = useRef<Set<string>>(new Set());
+  const warnedUnfitInsertsRef = useRef<Set<string>>(new Set());
+
+  /** Discard for the staged-proposals bar. */
+  const discardStagedAiProposals = useCallback(() => {
+    for (const p of stagedAiProposals) dismissedReportInsertsRef.current.add(p.findingKey);
+    setStagedAiProposals([]);
+  }, [stagedAiProposals]);
+
   /**
    * The reporting workspace's own queue of AI drafts this clinician sent from
    * anywhere — including the image viewer's AI drawer, which has no report body of
@@ -3314,6 +3330,15 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
    *    that silently never arrives (`unfitReportInserts`);
    *  - a failed read offers nothing silently, because this study having no reachable
    *    AI queue is the ordinary case, not an event worth interrupting a report for.
+   *
+   * It ran once, on the study, until 2026-11-25. A read that only happens at mount is
+   * why the send this queue belongs to looked broken: the drawer's own toast says
+   * "Open the reporting workspace and press Apply", and on this clinic's screen the
+   * workspace is already open — usually in the other half of a two-tab pair the
+   * radiologist keeps running all day. Nothing re-read, so the text arrived nowhere,
+   * and no error was raised anywhere, because there was no error to raise. So the same
+   * read now runs when the tab is looked at, and it stages only what it has not already
+   * shown, which is the one property that makes a repeat safe.
    */
   useEffect(() => {
     const row = workflow.currentRow;
@@ -3321,47 +3346,72 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     const uid = ownsRow ? (row?.studyInstanceUID ?? null) : null;
     if (!uid) return;
     let alive = true;
-    void api
-      .get<AiReportDraftRow[]>(`/api/ai-reporting/drafts/${encodeURIComponent(uid)}`)
-      .then((rows) => {
-        if (!alive || !Array.isArray(rows) || rows.length === 0) return;
-        if (useWorkspace.getState().activeStudyInstanceUID !== uid) return;
-        const live = useWorkspace.getState();
-        const queue = pendingReportInserts(rows).filter(
-          (p) => !proposalAddsNothing(live.findingsText, p.text),
-        );
-        for (const p of queue) {
-          stageAiProposal({ findingKey: p.findingKey, text: p.text, draftId: p.draftId });
-        }
-        // A draft withheld on shape is a refusal the clinician asked for by pressing the
-        // button, so it has to arrive as one. The door refuses such a send now, but a row
-        // stamped `inserted` before that guard existed still sits in this study's history,
-        // and dropping it in silence would leave a saved draft that appears to be queued
-        // and never shows up. Named by count and by shape only — no draft text, no patient.
-        const withheld = unfitReportInserts(rows);
-        if (withheld.length > 0) {
-          toast({
-            title: withheld.length === 1
-              ? "1 saved AI draft is not report text"
-              : `${withheld.length} saved AI drafts are not report text`,
-            description:
-              "It reads as the model talking about the report — a preamble, Markdown, or structured output — "
-              + "so it was left out of the review queue and nothing was written. Open Saved Drafts in the AI "
-              + "assistant, keep only the sentences you want as findings, and send it again.",
-            variant: "destructive",
-            duration: 14000,
-          });
-        }
-        // The one control that accepts a queued sentence is the "N proposal(s) staged /
-        // Apply" bar, and it lives on the rail's AI tab — which is not the tab the rail
-        // opens on (`quick-insert`). So a clinician sent here from the viewer's drawer
-        // would land on a report with their text queued and no sign of it. This only
-        // fires when something is genuinely waiting to be reviewed, which is the moment
-        // they asked for by pressing the button.
-        if (queue.length > 0) openReportingToolsRef.current("ai");
-      })
-      .catch(() => { /* nothing queued for this study */ });
-    return () => { alive = false; };
+    offeredReportInsertsRef.current = new Set();
+    dismissedReportInsertsRef.current = new Set();
+    warnedUnfitInsertsRef.current = new Set();
+
+    async function readQueue(freshOnly: boolean): Promise<void> {
+      let rows: AiReportDraftRow[];
+      try {
+        rows = await api.get<AiReportDraftRow[]>(`/api/ai-reporting/drafts/${encodeURIComponent(uid as string)}`);
+      } catch {
+        return; /* nothing queued for this study */
+      }
+      if (!alive || !Array.isArray(rows) || rows.length === 0) return;
+      if (useWorkspace.getState().activeStudyInstanceUID !== uid) return;
+      const live = useWorkspace.getState();
+      const queue = pendingReportInserts(rows)
+        .filter((p) => !proposalAddsNothing(live.findingsText, p.text))
+        .filter((p) => !dismissedReportInsertsRef.current.has(p.findingKey));
+      const toStage = freshOnly
+        ? queue.filter((p) => !offeredReportInsertsRef.current.has(p.findingKey))
+        : queue;
+      for (const p of toStage) {
+        offeredReportInsertsRef.current.add(p.findingKey);
+        stageAiProposal({ findingKey: p.findingKey, text: p.text, draftId: p.draftId });
+      }
+      // A draft withheld on shape is a refusal the clinician asked for by pressing the
+      // button, so it has to arrive as one. The door refuses such a send now, but a row
+      // stamped `inserted` before that guard existed still sits in this study's history,
+      // and dropping it in silence would leave a saved draft that appears to be queued
+      // and never shows up. Named by count and by shape only — no draft text, no patient.
+      // Said once per draft, because a re-read has no business repeating it.
+      const withheld = unfitReportInserts(rows).filter((w) => !warnedUnfitInsertsRef.current.has(String(w.draftId)));
+      for (const w of withheld) warnedUnfitInsertsRef.current.add(String(w.draftId));
+      if (withheld.length > 0) {
+        toast({
+          title: withheld.length === 1
+            ? "1 saved AI draft is not report text"
+            : `${withheld.length} saved AI drafts are not report text`,
+          description:
+            "It reads as the model talking about the report — a preamble, Markdown, or structured output — "
+            + "so it was left out of the review queue and nothing was written. Open Saved Drafts in the AI "
+            + "assistant, keep only the sentences you want as findings, and send it again.",
+          variant: "destructive",
+          duration: 14000,
+        });
+      }
+      // The one control that accepts a queued sentence is the "N proposal(s) staged /
+      // Apply" bar, and it lives on the rail's AI tab — which is not the tab the rail
+      // opens on (`quick-insert`), and the floating bar that used to carry it is dead
+      // JSX. So text that is genuinely waiting to be reviewed has to bring the control
+      // to the clinician, including when it arrives into a tab that was already open.
+      if (toStage.length > 0) openReportingToolsRef.current("ai");
+    }
+
+    void readQueue(false);
+
+    const onLookedAt = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void readQueue(true);
+    };
+    window.addEventListener("focus", onLookedAt);
+    document.addEventListener("visibilitychange", onLookedAt);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", onLookedAt);
+      document.removeEventListener("visibilitychange", onLookedAt);
+    };
   }, [studyId, workflow.currentRow?.id, workflow.currentRow?.studyInstanceUID, stageAiProposal, toast]);
 
   // ─── AI auto-impression (Ctrl+I) — before commands so keyboard can close over it ─
@@ -4773,6 +4823,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     signerLine,
     stageAiProposal,
     stagedAiProposals,
+    discardStagedAiProposals,
     startReportUndoRef,
     startingCanvasExpanded,
     structuredFormatDrivingRef,

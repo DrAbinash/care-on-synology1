@@ -2400,6 +2400,16 @@ router.post("/drafts", async (req, res): Promise<void> => {
   if (!canUse(sReq, globalSettings.allowedRoles)) { res.status(403).json({ error: "Insufficient permissions." }); return; }
 
   const user = sReq.staffSession!;
+  // `status` is deliberately absent from this list. It used to be a caller field with a
+  // default of "draft", which meant two things a save has no business deciding:
+  // a body could stamp "inserted" — the reporting workspace's queue signal — and so
+  // reach a radiologist's review bar without any of the four facts `/insert-to-report`
+  // checks first (the draft has an examination this clinic has, that examination is on a
+  // reporting worklist, its report is not signed, and the text reads as report prose);
+  // and a plain re-save of a draft that HAD been sent could undo that send by writing
+  // "draft" back over it, silently emptying the queue the clinician was about to Apply.
+  // So the column is now server-owned on both paths: a new saved draft has not been sent
+  // anywhere, and an edit keeps whatever send its own row already carries.
   const {
     id: existingId,
     studyInstanceUID: claimedStudyUid,
@@ -2410,7 +2420,6 @@ router.post("/drafts", async (req, res): Promise<void> => {
     templateName,
     aiResponse,
     draftText,
-    status = "draft",
   } = req.body as {
     id?: number;
     studyInstanceUID?: string;
@@ -2422,7 +2431,6 @@ router.post("/drafts", async (req, res): Promise<void> => {
     templateName?: string;
     aiResponse?: string;
     draftText?: string;
-    status?: string;
   };
 
   if (existingId) {
@@ -2442,8 +2450,8 @@ router.post("/drafts", async (req, res): Promise<void> => {
     // about to be rewritten is filed against a study and read back by whoever opens it.
     //
     // The body's patient claim is NOT checked on this branch, deliberately. The update
-    // writes `draftText`, `aiResponse` and `status` and no identity column at all, so
-    // there is nothing here for a conflicting patient id to become — refusing would be
+    // writes `draftText`, `aiResponse` and `updatedAt` and no identity or status column,
+    // so there is nothing here for a conflicting patient id to become — refusing would be
     // theatre over a value the door ignores, and the same argument (#1111's accession
     // rule) says an untrusted claim that is not stored is dropped, not punished.
     const binding = await bindInteractiveStudy({ studyInstanceUID: claimedStudyUid });
@@ -2495,7 +2503,7 @@ router.post("/drafts", async (req, res): Promise<void> => {
     }
 
     await db.update(aiReportingDraftsTable)
-      .set({ draftText, aiResponse, status, updatedAt: new Date() })
+      .set({ draftText, aiResponse, updatedAt: new Date() })
       .where(eq(aiReportingDraftsTable.id, existingId));
     res.json({ id: existingId }); return;
   }
@@ -2531,7 +2539,9 @@ router.post("/drafts", async (req, res): Promise<void> => {
       templateName: templateName ?? null,
       aiResponse: aiResponse ?? null,
       draftText: draftText ?? null,
-      status,
+      // A draft this door creates has been saved, not sent. "inserted" belongs to
+      // /insert-to-report and its four checks; see the note above the destructure.
+      status: "draft",
     })
     .returning({ id: aiReportingDraftsTable.id });
 
