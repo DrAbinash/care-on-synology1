@@ -10,10 +10,12 @@ import {
   resolveInteractiveDraftNumCtx,
   resolveOcrNumCtx,
   EMPIRICAL_TOKENS_PER_VISION_IMAGE,
+  LOCAL_AI_MAX_NUM_CTX,
   MEASURED_DOCUMENT_SCAN_INPUT_TOKENS,
   OLLAMA_DEFAULT_CTX_WHEN_UNSET,
   PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX,
 } from "./contextBudget";
+import { COMPOSER_LOCAL_MAX_NUM_CTX } from "../reportComposer/composerContextBudget";
 import { deriveSelfTestFinal } from "./aiPipelineSelfTestLogic";
 import { buildOllamaChatPayload } from "@workspace/ai-providers";
 
@@ -105,6 +107,124 @@ describe("contextBudget", () => {
     expect(r.final).toBe("PARTIAL");
     expect(r.summary).toMatch(/CONTEXT_BUDGET_EXCEEDED/);
     expect(r.summary).toMatch(/8192/);
+  });
+});
+
+/**
+ * The interactive draft lane appends the radiologist's OWN report text to the
+ * prompt (`aiReporting.ts`: Current Findings, Current Impression, Clinical
+ * History, Study, Modality) and then sized its window from the image count
+ * alone. `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` was a floor and a ceiling at once,
+ * so a request that the estimator says does not fit was sent anyway — the one
+ * outcome the sibling composer refuses out loud, this lane did silently.
+ *
+ * Measured on the clinic database 2026-11-26 (`tmp/draft-ctx-census.log`, 45
+ * days, prompt LENGTH and image COUNT only — no content, no names): all 167
+ * interactive rows carried `num_images = 0` and a prompt of at most 2,000
+ * characters, because the image-attached draft path (#1448) is merged but not
+ * deployed yet. So this sizing rule is ahead of the traffic, not chasing it: the
+ * first draft that ships films AND the typed report is the first that can
+ * overflow 8192, and it will be sized instead of sent. What 13 images really
+ * cost is on the record from the overnight lane (a different planner, which
+ * already reads `configuredNumCtx`): 586 of 631 local image rows estimate above
+ * 8192 tokens, 13 x 1076 = 13,988 at the cap.
+ */
+describe("resolveInteractiveDraftNumCtx — sized from the whole request", () => {
+  it("keeps asking for 8192 for the 6-image MRI payload that always worked", () => {
+    const r = resolveInteractiveDraftNumCtx({ configuredNumCtx: 16384, imageCount: 6 });
+    expect(r.requestedNumCtx).toBe(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+  });
+
+  it("grows the window when the typed report text pushes the request past it", () => {
+    // 6 x 1076 = 6456 image tokens + (8000/4 − 200) = 1800 text tokens + 1024 answer.
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 6,
+      promptLength: 8000,
+    });
+    expect(r.estimatedInputTokens).toBe(8256);
+    expect(r.requiredTokens).toBe(9280);
+    expect(r.requestedNumCtx).toBe(9280);
+    expect(r.requestedNumCtx).toBeGreaterThan(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
+    expect(r.reason).toMatch(/would not hold this request/);
+  });
+
+  it("grows for a single film carrying a long report too", () => {
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 1,
+      promptLength: 40000,
+    });
+    // 1 x 1076 + (40000/4 − 200) = 9800 text = 10876 input, + 1024 answer.
+    expect(r.estimatedInputTokens).toBe(10876);
+    expect(r.requestedNumCtx).toBe(11900);
+  });
+
+  it("never sizes a working request DOWN", () => {
+    const short = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 1,
+      promptLength: 200,
+    });
+    expect(short.requestedNumCtx).toBe(Math.min(16384, PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX));
+  });
+
+  it("stops at CARE's local ceiling and names it", () => {
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 6,
+      promptLength: 400000,
+    });
+    expect(r.requiredTokens > LOCAL_AI_MAX_NUM_CTX).toBe(true);
+    expect(r.requestedNumCtx).toBe(LOCAL_AI_MAX_NUM_CTX);
+    expect(r.reason).toMatch(/ceiling 16384/);
+  });
+
+  it("still honours an admin value above the ceiling, as the composer does", () => {
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 32768,
+      imageCount: 6,
+      promptLength: 400000,
+    });
+    expect(r.requestedNumCtx).toBe(32768);
+  });
+
+  it("the override outranks the estimator, unchanged", () => {
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 6,
+      promptLength: 400000,
+      draftNumCtxOverride: 12288,
+    });
+    expect(r.requestedNumCtx).toBe(12288);
+  });
+
+  it("is PHI-safe: prompt length in, prompt content nowhere in the reason", () => {
+    const secret = "FINDINGS: 3 cm right parietal mass in Mr Sharma, midline shift 6 mm.";
+    const r = resolveInteractiveDraftNumCtx({
+      configuredNumCtx: 16384,
+      imageCount: 6,
+      promptLength: secret.length,
+    });
+    expect(r.reason).not.toMatch(/Sharma|parietal|midline|FINDINGS/);
+    expect(r.reason).not.toContain(secret);
+  });
+
+  it("one local ceiling, shared with the Report Composer — two copies drift", () => {
+    expect(COMPOSER_LOCAL_MAX_NUM_CTX).toBe(LOCAL_AI_MAX_NUM_CTX);
+    expect(LOCAL_AI_MAX_NUM_CTX).toBe(16384);
+  });
+
+  // The call-site pin, in this file's established style: the defect was the
+  // route never handing the prompt's size to the planner, so a planner-only fix
+  // would not have fixed the draft.
+  it("the draft route passes the prompt's own size to the planner", () => {
+    const src = readSrc("../../routes/aiReporting.ts");
+    const call = src.slice(
+      src.indexOf("resolveInteractiveDraftNumCtx({"),
+      src.indexOf("resolveInteractiveDraftNumCtx({") + 400,
+    );
+    expect(call).toContain("promptLength: finalPrompt.length");
   });
 });
 

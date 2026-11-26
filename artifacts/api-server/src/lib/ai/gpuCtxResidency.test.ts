@@ -105,7 +105,11 @@ describe("overnight selection audit", () => {
     expect(audit.proposedNextSteps.some((s) => /16384/i.test(s))).toBe(true);
   });
 
-  it("does not change interactive draft preference away from 8192", () => {
+  // The 6-image MRI payload that survived `num_ctx=8192` CUDA OOM must keep
+  // asking for 8192. Per-request sizing may only ever RAISE a window, so this
+  // floor is what pins that: if the planner starts sizing small requests down,
+  // the runner-stacking OOM this file documents comes back.
+  it("keeps the 8192 floor for the multi-image payload that CUDA-OOMed below it", () => {
     const r = resolveInteractiveDraftNumCtx({ configuredNumCtx: 16384, imageCount: 6 });
     expect(r.requestedNumCtx).toBe(PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
   });

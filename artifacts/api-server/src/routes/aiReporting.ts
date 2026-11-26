@@ -1665,6 +1665,12 @@ router.post("/draft", async (req, res): Promise<void> => {
 
   // Call AI — MUST send options.num_ctx. Live caredeoghar proved omitting it
   // makes Ollama use ~4096 and reject 6-image MRI payloads (~6453 tokens).
+  //
+  // The prompt's own size is passed in characters (never content): this handler
+  // appends the radiologist's CURRENT Findings, Impression, history and study
+  // text to the prompt just above, so the films are not the only thing the window
+  // has to hold. Sizing on image count alone — which this call did until now —
+  // sends a request larger than the window CARE asked for.
   const runtime = await resolveLocalAiRuntime(true);
   const draftOverride = process.env.OLLAMA_DRAFT_NUM_CTX
     ? Number(process.env.OLLAMA_DRAFT_NUM_CTX)
@@ -1672,6 +1678,7 @@ router.post("/draft", async (req, res): Promise<void> => {
   const draftCtx = resolveInteractiveDraftNumCtx({
     configuredNumCtx: runtime.ollamaNumCtx,
     imageCount: images.length,
+    promptLength: finalPrompt.length,
     draftNumCtxOverride: Number.isFinite(draftOverride) ? draftOverride : null,
   });
   // C1 — the options object used to travel WITHOUT a provider, which is exactly

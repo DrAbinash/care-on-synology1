@@ -32,6 +32,7 @@ import {
   EMPIRICAL_TOKENS_PER_VISION_IMAGE,
   estimateVisionPromptTokens,
   maxImagesForContextBudget,
+  LOCAL_AI_MAX_NUM_CTX,
 } from "../ai/contextBudget";
 import { COMPOSER_MAX_SELECTED_KEY_IMAGES } from "./types";
 
@@ -41,33 +42,18 @@ export const COMPOSER_OUTPUT_RESERVE_TOKENS = 1024;
 /**
  * The largest context window CARE will ask a LOCAL composer model for.
  *
- * It used to be `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` (8192) — a number derived
- * from one measured 6-image MRI payload that fits inside it, then reused as an
- * upper bound. That bound was the clinic's most effective draft-killer: on
- * 2026-11-26 the shipped planner refused 9 of 15 realistic report shapes before
- * Ollama was ever asked, including the ordinary one (4 key images with 6 typed
- * observations needs ~8,967 tokens and was denied by ~800). Production recorded
- * the same refusal as `composer_context_budget_exceeded`.
- *
- * 16,384 is chosen from the box, not from a guess:
- *  - Every model installed on the clinic AI PC advertises a window many times
- *    larger (`/api/show` reads 131,072 for `gemma3:12b` and `medgemma1.5:4b`,
- *    262,144 for `qwen3-vl:8b`, and the smallest row in the library is 40,960),
- *    so nothing here asks a model for more than it claims to hold.
- *  - Measured on that box with 4 images and a full-length typed lumbar report at
- *    `num_ctx` 16,384: the request answered — valid Composer JSON, 2,726 characters
- *    of Findings — in 107 s cold, and `/api/ps` reported the runner resident at
- *    7.18 GB with `ctx=16384`. VRAM was not the limit; CARE's own constant was.
- *  - It is asymmetric with the rest of CARE in the *safe* direction: cloud
- *    composition was already allowed `CLOUD_COMPOSER_MAX_CONTEXT_TOKENS` = 16,384.
- *    The clinic's own hardware had been held to half of what an outside vendor is
- *    trusted with, while the patient data stays on site.
- *
- * Small requests are not inflated by it: `num_ctx` is still `requiredTokens` when
- * that is what fits, so a one- or two-image draft asks for what it needs, not for
- * 16,384.
+ * The number and the box measurement behind it now live in one place,
+ * `LOCAL_AI_MAX_NUM_CTX` in `lib/ai/contextBudget`, because the interactive
+ * `/api/ai-reporting/draft` lane sizes its window against the same bound and two
+ * copies of a hardware-derived limit drift. Read that constant for the reasoning
+ * — in short: it used to be 8,192, which refused 9 of 15 realistic report shapes
+ * on 2026-11-26 before Ollama was ever asked, and 16,384 is what the clinic's own
+ * AI PC answered inside (107 s cold, 4 images, a full-length typed lumbar report,
+ * `/api/ps` runner resident at 7.18 GB with `ctx=16384` — VRAM was not the limit;
+ * CARE's constant was).
  */
-export const COMPOSER_LOCAL_MAX_NUM_CTX = 16_384;
+export const COMPOSER_LOCAL_MAX_NUM_CTX = LOCAL_AI_MAX_NUM_CTX;
+
 
 /**
  * Ceiling on the answer the Composer asks a cloud model for. A professionalised
