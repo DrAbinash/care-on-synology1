@@ -17,17 +17,48 @@ import {
 
 describe("nonExamBillLines", () => {
   it("lists the booked add-ons, by code", () => {
-    expect([...NON_EXAM_TEST_CODES].sort()).toEqual(["FILM", "MRICONT", "PENDRIVE"]);
+    expect([...NON_EXAM_TEST_CODES].sort()).toEqual([
+      "CONTRATCT",
+      "CTCONTRASTb",
+      "FILM",
+      "MRICONT",
+      "PENDRIVE",
+    ]);
   });
 
   it("reads a code the way the catalogue stores it", () => {
     expect(isNonExamBillLine("MRICONT")).toBe(true);
     expect(isNonExamBillLine("PENDRIVE")).toBe(true);
     expect(isNonExamBillLine("FILM")).toBe(true);
+    // Owner ruling 26 Nov 2026 on the two CT lines: "is contrast will have no
+    // study. its just contrast".
+    expect(isNonExamBillLine("CONTRATCT")).toBe(true);
+    expect(isNonExamBillLine("CTCONTRASTb")).toBe(true);
     // Desk-entered codes have been seen padded and mixed-case; a strict Set.has on
     // the raw value would stop suppressing anything typed differently from the list.
     expect(isNonExamBillLine(" mricont ")).toBe(true);
+    // `CTCONTRASTb` is the one catalogue entry with a lowercase tail, so this is
+    // also the proof that a code typed in either spelling is recognised.
     expect(normalizeTestCode(" CTCONTRASTb ")).toBe("CTCONTRASTB");
+    expect(isNonExamBillLine("ctcontrastB")).toBe(true);
+  });
+
+  /**
+   * Every entry must be reachable through the lookup that reads it, since the list
+   * is the only place a code is written down. This is not a formality: the Set was
+   * built from the raw literals until the ruling added `CTCONTRASTb`, the one entry
+   * whose catalogue spelling is not uppercase. Lookups normalize, the stored key did
+   * not, so that code would have been inert — the test above naming it passed only
+   * after the Set was normalized on the way in.
+   */
+  it("reaches every code it lists, in either spelling", () => {
+    for (const code of NON_EXAM_TEST_CODES) {
+      expect(isNonExamBillLine(code), `${code} as the catalogue writes it`).toBe(true);
+      expect(isNonExamBillLine(` ${code.toLowerCase()} `), `${code} lower and padded`).toBe(
+        true,
+      );
+      expect(isNonExamBillLine(code.toUpperCase()), `${code} uppercased`).toBe(true);
+    }
   });
 
   it("treats an unknown or missing code as an examination", () => {

@@ -31,16 +31,25 @@
  * entries, 478 distinct codes), so enumerating the codes is both possible and
  * exact — which is the owner's ruling behind this file.
  *
- * WHY THE THREE CODES BELOW AND NOT MORE
- * They are the same three entries the owner already ticks as "not an exam" on
+ * WHY THE FIVE CODES BELOW AND NOT MORE
+ * Three of them are the entries the owner already ticks as "not an exam" on
  * Settings → Radiology → PACS Full → Worklist (the `mwl_suppressed_test_ids`
- * list, withheld from the scanner since PR #1289). Deliberately a separate list:
- * that one stores ids, answers "may this reach a machine", and an untick there is
- * a decision about a worklist file, not about who owns a film. `CT CONTRAST
- * BRAIN` (11 lines / 1 film) and `CT CONTRAST BODY / CHEST` (1 / 0) look like the
- * same shape and are one line each away from joining — held back until the owner
- * confirms they are charges rather than contrast studies, because
- * `CE / CONTRAST CT BRAIN` next to them is a genuine examination.
+ * list, live value `[361,426,481]`, withheld from the scanner since PR #1289).
+ * Deliberately a separate list: that one stores ids, answers "may this reach a
+ * machine", and an untick there is a decision about a worklist file, not about
+ * who owns a film.
+ *
+ * The two CT contrast codes were held back until the owner confirmed them, and
+ * he did on 26 Nov 2026: "is contrast will have no study. its just contrast".
+ * So this list now runs two entries further than the worklist suppression does —
+ * `CONTRATCT` (11 lines) and `CTCONTRASTb` (1 line) reach the scanner, they are
+ * just not a study anyone owes a report on. `CONTRATCT` did acquire a film once
+ * in those 11 lines, which is exactly the case the fall-back below exists for:
+ * with no examination line left to claim the film, the contrast row still wins
+ * instead of the film becoming a permanent refusal. `CE / CONTRAST CT BRAIN`
+ * (`CECTBRAIN`, 31 lines / 11 films) is not on the list because it is a genuine
+ * examination — a contrast-enhanced study the machine shoots, not a dose booked
+ * beside one.
  *
  * WHAT THIS DOES NOT DO
  * Nothing is written to an old row: the bill line, its `radiology_studies` row
@@ -51,9 +60,20 @@
  */
 
 /** Catalogue codes booked as a line but not shot as an examination. */
-export const NON_EXAM_TEST_CODES = ["MRICONT", "PENDRIVE", "FILM"] as const;
+export const NON_EXAM_TEST_CODES = [
+  "MRICONT",
+  "PENDRIVE",
+  "FILM",
+  "CONTRATCT",
+  "CTCONTRASTb",
+] as const;
 
-const NON_EXAM_TEST_CODE_SET = new Set<string>(NON_EXAM_TEST_CODES);
+/**
+ * Normalized on the way in, not just on the way past: the catalogue stores
+ * `CTCONTRASTb` with a lowercase tail, so a Set of the raw literals would hold a
+ * key no lookup can ever produce.
+ */
+const NON_EXAM_TEST_CODE_SET = new Set<string>(NON_EXAM_TEST_CODES.map(normalizeTestCode));
 
 /**
  * Codes are matched case- and whitespace-insensitively: the catalogue holds
