@@ -155,3 +155,40 @@ export function isStudyInAgeWindow(opts: {
   });
   return isInstantInStudyAgeWindow(instant, bounds);
 }
+
+/**
+ * Admission door for the weekly reprocess sweep. Rows come newest-first out of
+ * `ai_processing_manifests`; the newest manifest row per study is kept, then anything
+ * outside the operator's window is refused here instead of being enqueued for a drain
+ * that is not allowed to claim it.
+ */
+export function selectReprocessAdmissions(
+  rows: ReadonlyArray<{ uid: string; createdAt: Date | string | null }>,
+  opts: {
+    window?: StudyAgeWindow | string | null;
+    now?: Date;
+    customFrom?: Date | string | null;
+    customTo?: Date | string | null;
+  },
+): { uids: string[]; considered: number; refusedByAgeWindow: number } {
+  const newestByUid = new Map<string, Date | string | null>();
+  for (const r of rows) {
+    if (!newestByUid.has(r.uid)) newestByUid.set(r.uid, r.createdAt);
+  }
+  const uids: string[] = [];
+  let refusedByAgeWindow = 0;
+  for (const [uid, createdAt] of newestByUid) {
+    if (isStudyInAgeWindow({
+      window: opts.window,
+      createdAt,
+      now: opts.now,
+      customFrom: opts.customFrom,
+      customTo: opts.customTo,
+    })) {
+      uids.push(uid);
+    } else {
+      refusedByAgeWindow++;
+    }
+  }
+  return { uids, considered: newestByUid.size, refusedByAgeWindow };
+}

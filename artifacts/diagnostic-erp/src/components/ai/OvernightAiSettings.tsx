@@ -329,7 +329,7 @@ export default function OvernightAiSettings() {
           <div className="font-semibold">Overnight AI diagnostics</div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-0.5 text-muted-foreground">
             <span>Worker: <strong className={
-              String(diagnostics.worker) === "HEALTHY" || String(diagnostics.worker) === "HELD_LEGACY" ? "text-foreground"
+              String(diagnostics.worker) === "HEALTHY" || String(diagnostics.worker) === "HELD_LEGACY" || String(diagnostics.worker) === "OUT_OF_WINDOW" ? "text-foreground"
                 : String(diagnostics.worker) === "PEAK_HOLD" || String(diagnostics.worker) === "PAUSED" ? "text-amber-700"
                 : "text-red-700"
             }>{String(diagnostics.worker ?? "—")}</strong></span>
@@ -349,6 +349,7 @@ export default function OvernightAiSettings() {
             <span>Due now (eligible): <strong className="text-foreground">{String(diagnostics.dueNow ?? "—")}</strong></span>
             <span>Held legacy P/R: <strong className="text-foreground">{String(diagnostics.heldLegacyPending ?? 0)}/{String(diagnostics.heldLegacyRetrying ?? 0)}</strong></span>
             <span>Eligible P/R: <strong className="text-foreground">{String(diagnostics.eligiblePending ?? 0)}/{String(diagnostics.eligibleRetrying ?? 0)}</strong></span>
+            <span data-testid="diagnostics-out-of-window">Out of window P/R: <strong className="text-foreground">{String(diagnostics.outOfWindowPending ?? 0)}/{String(diagnostics.outOfWindowRetrying ?? 0)}</strong></span>
             <span>Running: <strong className="text-foreground">{String(diagnostics.running ?? 0)}</strong></span>
             <span>Abandoned: <strong className="text-foreground">{String(diagnostics.abandoned ?? "—")}</strong></span>
             <span>Last poll: <strong className="text-foreground">{diagnostics.lastPoll ? String(diagnostics.lastPoll) : "never"}</strong></span>
@@ -468,6 +469,10 @@ function OvernightVisionOpsPanel() {
     heldRetrying?: number;
     newEligible?: number;
     releasedAllowlistSize?: number;
+    outOfWindowPending?: number;
+    outOfWindowRetrying?: number;
+    studyAgeWindow?: string;
+    ageFrom?: string | null;
   };
 
   const [paused, setPaused] = useState(false);
@@ -659,11 +664,22 @@ function OvernightVisionOpsPanel() {
             ? " · fail-safe: cutover without explicit release ⇒ HELD"
             : ""}
         </p>
-        <div className="grid grid-cols-3 gap-2 text-[10px]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
           <div>Held pending: <strong>{String(legacy.heldPending ?? 0)}</strong></div>
           <div>Held retrying: <strong>{String(legacy.heldRetrying ?? 0)}</strong></div>
           <div>New eligible: <strong>{String(legacy.newEligible ?? 0)}</strong></div>
+          <div data-testid="out-of-window-count">
+            Out of window: <strong>{String(legacy.outOfWindowPending ?? 0)}/{String(legacy.outOfWindowRetrying ?? 0)}</strong>
+          </div>
         </div>
+        {Number(legacy.outOfWindowPending ?? 0) + Number(legacy.outOfWindowRetrying ?? 0) > 0 ? (
+          <p className="text-[10px] text-amber-900" data-testid="out-of-window-note">
+            {String(Number(legacy.outOfWindowPending ?? 0) + Number(legacy.outOfWindowRetrying ?? 0))} due
+            job(s) sit outside the Study age window ({String(legacy.studyAgeWindow ?? "all")}) and will NOT
+            be drafted — not by the nightly drain, and not by “Release all legacy backlog”, which clears the
+            cutover hold only. Widen the window above, or release specific job ids.
+          </p>
+        ) : null}
         <div>
           <Label className="text-[11px]">Selected job ids (comma-separated)</Label>
           <input
@@ -705,9 +721,11 @@ function OvernightVisionOpsPanel() {
             className="gap-1.5"
             disabled={legacyAction.isPending}
             onClick={() => {
+              const excluded = Number(legacy.outOfWindowPending ?? 0)
+                + Number(legacy.outOfWindowRetrying ?? 0);
               if (
                 !window.confirm(
-                  "Release ALL legacy backlog? Pre-cutover pending/retrying jobs will become claimable on the next overnight tick. This does not delete any rows.",
+                  `Release ALL legacy backlog? Pre-cutover pending/retrying jobs become claimable by the overnight drain — at most one job per 60-second tick, and only those inside the Study age window (${String(legacy.studyAgeWindow ?? "all")}); ${String(excluded)} due job(s) sit outside that window and stay unreleased. Nothing is deleted and abandoned jobs stay abandoned.`,
                 )
               ) {
                 return;

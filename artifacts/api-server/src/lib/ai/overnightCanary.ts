@@ -14,6 +14,7 @@ import { shadowQueueComposition } from "./overnightDraftQueue";
 import { getLatestDraftForStudy } from "./draftService";
 import { resolveLocalAiRuntime } from "../aiPipeline/runtimeConfig";
 import { AI_SHADOW_PIPELINE_JOB } from "./shadowPipeline";
+import type { OvernightClaimWindow } from "./overnightClaimWindow";
 
 function uidFromPayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
@@ -31,18 +32,27 @@ export async function runOvernightAiCanary(opts: { jobId?: number } = {}) {
     };
   }
   const before = await shadowQueueComposition();
-  let legacyHold: { holdBefore: string; releasedJobIds: number[] } | null = null;
+  let claimWindow: OvernightClaimWindow | null = null;
   if (opts.jobId == null) {
     try {
-      const { getOvernightOpsControls } = await import("./clinicalConfigService");
-      const { resolveLegacyHoldClaimFilter } = await import("./overnightOpsControls");
-      legacyHold = resolveLegacyHoldClaimFilter(await getOvernightOpsControls());
-    } catch { /* no hold */ }
+      const { getOvernightOpsControls, getSchedulerConfig } = await import("./clinicalConfigService");
+      const { resolveOvernightClaimWindow } = await import("./overnightClaimWindow");
+      const [ops, sched] = await Promise.all([
+        getOvernightOpsControls(),
+        getSchedulerConfig(),
+      ]);
+      claimWindow = resolveOvernightClaimWindow({
+        ops,
+        studyAgeWindow: sched.studyAgeWindow,
+        studyAgeCustomFrom: sched.studyAgeCustomFrom,
+        studyAgeCustomTo: sched.studyAgeCustomTo,
+      });
+    } catch { /* no gate readable — peek falls back to the unfiltered queue */ }
   }
   const peek = await peekOvernightAiClaim({
     preferNewest: opts.jobId == null,
     jobId: opts.jobId,
-    legacyHold,
+    claimWindow,
   });
   if (!peek) {
     return { ok: false, reason: "no_eligible_job", before };

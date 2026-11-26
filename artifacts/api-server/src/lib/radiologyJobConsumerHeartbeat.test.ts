@@ -117,6 +117,79 @@ describe("radiology job consumer heartbeat", () => {
   });
 
   /**
+   * The mirror hole of the held case: 2,472 due rows sit behind the operator's own
+   * Study age window. The queue reads full and the worker reads idle, so "STARVED —
+   * redeploy" is the wrong verdict and "HEALTHY" hides the backlog entirely.
+   */
+  it("is OUT_OF_WINDOW (not STARVED, not HEALTHY) when the age window excludes every due row", () => {
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: false,
+      dueAi: 0,
+      ran: 0,
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2472,
+      running: 0,
+      nightWindow: true,
+      eligibleDueAi: 0,
+      heldLegacyDue: 0,
+      outOfWindowDue: 2472,
+      claimWindowLabel: "study age window last_48h (since 2026-08-15T20:01:10.000Z)",
+      now: new Date("2026-08-17T20:01:10Z"),
+    });
+    expect(r.status).toBe("OUT_OF_WINDOW");
+    expect(r.detail).toMatch(/last_48h/);
+    expect(r.detail).toMatch(/widen the window/i);
+  });
+
+  it("reports HELD_LEGACY rather than OUT_OF_WINDOW when both gates exclude the same rows", () => {
+    // A pre-cutover row is trivially older than any rolling window too. Counting it
+    // as window noise would hide the release action that actually applies.
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: false,
+      dueAi: 0,
+      ran: 0,
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2472,
+      running: 0,
+      nightWindow: true,
+      eligibleDueAi: 0,
+      heldLegacyDue: 2446,
+      outOfWindowDue: 26,
+      now: new Date("2026-08-17T20:01:10Z"),
+    });
+    expect(r.status).toBe("HELD_LEGACY");
+  });
+
+  it("stays STARVED when rows ARE claimable, however many sit outside the window", () => {
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: false,
+      dueAi: 3,
+      ran: 0,
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2475,
+      running: 0,
+      nightWindow: true,
+      eligibleDueAi: 3,
+      heldLegacyDue: 0,
+      outOfWindowDue: 2472,
+      now: new Date("2026-08-17T20:01:10Z"),
+    });
+    expect(r.status).toBe("STARVED");
+  });
+
+  /**
    * The pause return path stamps the heartbeat, so the tick is fresh and this
    * used to fall through to HEALTHY with 2,456 jobs waiting. Production 26 Nov:
    * the panel had to invent "STALE" and demand a redeploy that could not help.

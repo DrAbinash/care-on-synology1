@@ -173,6 +173,10 @@ aiClinicalRouter.get("/overnight-ops", async (req, res) => {
       heldLegacyRetrying: c.heldLegacyRetrying,
       eligiblePending: c.eligiblePending,
       eligibleRetrying: c.eligibleRetrying,
+      outOfWindowPending: c.outOfWindowPending,
+      outOfWindowRetrying: c.outOfWindowRetrying,
+      claimWindowLabel: c.claimWindowLabel,
+      studyAgeWindow: c.claimWindow.window,
       running: c.running,
       queueDepth: c.queueDepth,
     },
@@ -256,23 +260,36 @@ aiClinicalRouter.post("/overnight-ops/legacy-backlog", async (req, res) => {
     releaseAllLegacyBacklogHold,
   } = await import("../lib/ai/clinicalConfigService");
   const { countLegacyBacklogHold } = await import("../lib/ai/legacyBacklogHold");
+  // Counts here must be taken under the SAME window the drain enforces, or a
+  // "released" screen shows rows as claimable that the Study age window excludes.
+  const schedCfg = await getSchedulerConfig();
+  const ageCfg = {
+    studyAgeWindow: schedCfg.studyAgeWindow,
+    studyAgeCustomFrom: schedCfg.studyAgeCustomFrom,
+    studyAgeCustomTo: schedCfg.studyAgeCustomTo,
+  };
 
   if (parsed.data.action === "release_all") {
     const ops = await releaseAllLegacyBacklogHold(by);
-    const legacyBacklog = await countLegacyBacklogHold(ops);
-    console.log("[ai] legacy backlog released ALL", JSON.stringify({ by, holdBefore: ops.legacyHoldBefore }));
+    const legacyBacklog = await countLegacyBacklogHold(ops, ageCfg);
+    console.log("[ai] legacy backlog released ALL", JSON.stringify({
+      by,
+      holdBefore: ops.legacyHoldBefore,
+      studyAgeWindow: legacyBacklog.studyAgeWindow,
+      stillOutOfWindow: legacyBacklog.outOfWindowPending + legacyBacklog.outOfWindowRetrying,
+    }));
     res.json({ ok: true, action: "release_all", ops, legacyBacklog, deleted: 0 });
     return;
   }
   if (parsed.data.action === "release_recent") {
     const { ops, releasedJobIds } = await releaseLegacyBacklogRecent(parsed.data.limit ?? 5, by);
-    const legacyBacklog = await countLegacyBacklogHold(ops);
+    const legacyBacklog = await countLegacyBacklogHold(ops, ageCfg);
     res.json({ ok: true, action: "release_recent", ops, releasedJobIds, legacyBacklog, deleted: 0 });
     return;
   }
   if (parsed.data.action === "release_selected") {
     const ops = await releaseLegacyBacklogSelected(parsed.data.jobIds, by);
-    const legacyBacklog = await countLegacyBacklogHold(ops);
+    const legacyBacklog = await countLegacyBacklogHold(ops, ageCfg);
     res.json({
       ok: true,
       action: "release_selected",
@@ -286,7 +303,7 @@ aiClinicalRouter.post("/overnight-ops/legacy-backlog", async (req, res) => {
   // retry_selected: allowlist + mark retryable (bypass hold for those ids; no deletes)
   const ops = await releaseLegacyBacklogSelected(parsed.data.jobIds, by);
   const retry = await retryOvernightJobs(parsed.data.jobIds);
-  const legacyBacklog = await countLegacyBacklogHold(ops);
+  const legacyBacklog = await countLegacyBacklogHold(ops, ageCfg);
   res.json({
     ok: true,
     action: "retry_selected",

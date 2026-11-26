@@ -38,6 +38,9 @@ import {
   isDimsePullAgentRunning,
 } from "./services/dicom-pull-agent/dimse-agent";
 import { runRadiologyJobTick, countDueJobs } from "./lib/radiologyJobs";
+import type { OvernightClaimWindow } from "./lib/ai/overnightClaimWindow";
+import type { OvernightOpsControls } from "./lib/ai/overnightOpsControls";
+import type { StudyAgeConfig } from "./lib/ai/legacyBacklogHold";
 import { PACS_REARCHIVE_JOB, RADIOLOGY_JOB_HANDLERS } from "./lib/radiologyJobHandlers";
 import { runScheduledAuditChainVerification } from "./lib/auditVerification";
 import { todayIST, istHourMinute } from "./lib/istDate";
@@ -161,7 +164,12 @@ function scheduleAiSchedulerModes() {
     try {
       const { runScheduledReprocessing } = await import("./lib/ai/schedulerService");
       const r = await runScheduledReprocessing();
-      if (r.enqueued > 0) console.log(`[cron] AI reprocessing: enqueued ${r.enqueued}/${r.considered}`);
+      if (r.enqueued > 0 || r.refusedByAgeWindow > 0) {
+        console.log(
+          `[cron] AI reprocessing: enqueued ${r.enqueued}/${r.considered}`
+          + ` (window ${r.studyAgeWindow}, ${r.refusedByAgeWindow} outside it not re-enqueued)`,
+        );
+      }
     } catch (err) {
       console.error("[cron] AI reprocessing failed:", err);
     }
@@ -356,12 +364,14 @@ async function overnightAiTickOnce(opts: {
     dueAi: 0,
     ran: 0,
   });
-  let legacyHoldFilter: { holdBefore: string; releasedJobIds: number[] } | null = null;
+  let claimWindow: OvernightClaimWindow | null = null;
+  let opsForCounts: OvernightOpsControls | null = null;
+  let ageForCounts: StudyAgeConfig = {};
   let opsLoadFailed = false;
   try {
     const { getOvernightVisionInferenceOptions } = await import("./lib/ai/overnightVisionConfig");
     const { getSchedulerConfig, getOvernightOpsControls } = await import("./lib/ai/clinicalConfigService");
-    const { resolveLegacyHoldClaimFilter } = await import("./lib/ai/overnightOpsControls");
+    const { resolveOvernightClaimWindow } = await import("./lib/ai/overnightClaimWindow");
     const vision = await getOvernightVisionInferenceOptions();
     const sched = await getSchedulerConfig();
     if (vision.policy.overnightPaused && !(opts.canary === true && opts.jobId != null)) {
@@ -376,7 +386,14 @@ async function overnightAiTickOnce(opts: {
     }
     aiMax = Math.max(1, Math.min(1, vision.concurrency, sched.maxConcurrentJobs));
     // Cutover auto-init happens in getOvernightOpsControls (first deploy of this feature).
-    legacyHoldFilter = resolveLegacyHoldClaimFilter(await getOvernightOpsControls());
+    const ops = await getOvernightOpsControls();
+    opsForCounts = ops;
+    ageForCounts = {
+      studyAgeWindow: sched.studyAgeWindow,
+      studyAgeCustomFrom: sched.studyAgeCustomFrom,
+      studyAgeCustomTo: sched.studyAgeCustomTo,
+    };
+    claimWindow = resolveOvernightClaimWindow({ ops, ...ageForCounts });
   } catch {
     opsLoadFailed = true;
   }
@@ -394,12 +411,13 @@ async function overnightAiTickOnce(opts: {
   }
   try {
     const { AI_SHADOW_PIPELINE_JOB } = await import("./lib/ai/shadowPipeline");
-    // STARVED must use eligible (post–legacy-hold) due count — not raw backlog.
-    if (legacyHoldFilter) {
+    // STARVED must use the count the DRAIN CAN CLAIM — legacy hold and the study-age
+    // window both exclude rows, and raw backlog would paint held/out-of-window work
+    // as if it were next in line.
+    if (opsForCounts) {
       try {
-        const { getOvernightOpsControls } = await import("./lib/ai/clinicalConfigService");
         const { countLegacyBacklogHold } = await import("./lib/ai/legacyBacklogHold");
-        const held = await countLegacyBacklogHold(await getOvernightOpsControls());
+        const held = await countLegacyBacklogHold(opsForCounts, ageForCounts);
         dueAi = held.newEligible;
       } catch {
         dueAi = await countDueJobs(AI_SHADOW_PIPELINE_JOB);
@@ -421,8 +439,8 @@ async function overnightAiTickOnce(opts: {
         claimStrategy: "overnight_ai",
         jobId: opts.jobId,
         preferNewest: opts.canary === true && opts.jobId == null,
-        // Explicit jobId canary bypasses hold inside claimNextJob.
-        legacyHold: opts.jobId != null ? null : legacyHoldFilter,
+        // Explicit jobId canary bypasses both gates inside claimNextJob.
+        claimWindow: opts.jobId != null ? null : claimWindow,
         workerId: opts.canary ? `canary-${process.pid}` : `overnight-${process.pid}`,
       },
     );

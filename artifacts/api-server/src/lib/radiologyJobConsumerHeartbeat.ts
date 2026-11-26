@@ -9,6 +9,7 @@ export type RadiologyJobConsumerStatus =
   | "STALE"
   | "PEAK_HOLD"
   | "HELD_LEGACY"
+  | "OUT_OF_WINDOW"
   | "STARVED"
   | "PAUSED"
   | "OPS_UNREADABLE";
@@ -150,6 +151,14 @@ export function deriveRadiologyJobConsumerHealth(
     eligibleDueAi?: number | null;
     /** Pre-cutover held pending+retrying (informational). */
     heldLegacyDue?: number | null;
+    /**
+     * Due jobs the operator's study-age window excludes from claiming. When this,
+     * not a stall, is why nothing is claimed it must be named — the queue looks
+     * full and the worker looks idle.
+     */
+    outOfWindowDue?: number | null;
+    /** Label for the window that excludes them, e.g. `study age window last_48h (since …)`. */
+    claimWindowLabel?: string;
   },
 ): { status: RadiologyJobConsumerStatus; detail: string } {
   const now = opts.now ?? new Date();
@@ -160,6 +169,10 @@ export function deriveRadiologyJobConsumerHealth(
   const heldLegacy =
     opts.heldLegacyDue != null && Number.isFinite(opts.heldLegacyDue)
       ? Math.max(0, Math.floor(opts.heldLegacyDue))
+      : 0;
+  const outOfWindow =
+    opts.outOfWindowDue != null && Number.isFinite(opts.outOfWindowDue)
+      ? Math.max(0, Math.floor(opts.outOfWindowDue))
       : 0;
   // Prefer explicit eligible count; fall back to heartbeat lastDueAi then queueDepth.
   const dueForStarve =
@@ -219,7 +232,8 @@ export function deriveRadiologyJobConsumerHealth(
       detail: "Clinic peak hours — AI drain paused (concurrency 0); queued overnight jobs wait until peak ends",
     };
   }
-  // Held-only backlog is expected after cutover — not STARVED.
+  // Held-only backlog is expected after cutover — not STARVED. It is checked first
+  // because a pre-cutover row is also, trivially, outside a rolling age window.
   if (
     opts.nightWindow
     && dueForStarve === 0
@@ -230,6 +244,20 @@ export function deriveRadiologyJobConsumerHealth(
     return {
       status: "HELD_LEGACY",
       detail: `HELD LEGACY — ${heldLegacy} pre-cutover job(s) held; 0 eligible to claim (expected, healthy)`,
+    };
+  }
+  // Due jobs the study-age window excludes are expected too — the drain is idle
+  // by the operator's own setting, not starved. Say which setting.
+  if (
+    opts.nightWindow
+    && dueForStarve === 0
+    && outOfWindow > 0
+    && opts.running === 0
+    && !snap.lastAiBlocked
+  ) {
+    return {
+      status: "OUT_OF_WINDOW",
+      detail: `OUT OF WINDOW — ${outOfWindow} due job(s) older than ${opts.claimWindowLabel ?? "the configured study age window"}; 0 eligible to claim (widen the window, or release jobs by id)`,
     };
   }
   if (
