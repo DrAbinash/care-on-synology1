@@ -242,9 +242,10 @@ export function safeEnableOrder(): string[] {
 export interface FlagSeedDrift {
   /**
    * Declared in this registry, absent from `feature_flags`. Reads OFF everywhere
-   * (`isFeatureEnabledServer` defaults an unknown key to false), and a flag with no
-   * row cannot be switched on through the admin surface at all: PATCH 404s before it
-   * reaches the dependency check, and GET lists rows only, so it is not in the list.
+   * (`isFeatureEnabledServer` defaults an unknown key to false), and it could not be
+   * switched on through the admin surface: GET lists rows only, so the flag is not in
+   * the list, and PATCH answered `Unknown feature flag` — the same words a key nothing
+   * in the code declares gets — so it never said a row was missing behind a real switch.
    */
   notSeeded: { key: string; wired: boolean; enableOrder: number }[];
   /**

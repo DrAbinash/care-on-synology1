@@ -88,9 +88,9 @@ export interface OpsHealthComponent {
  *
  * A dependency violation has always degraded here. A declared flag with no row now
  * degrades too, but only when the registry says it is wired, because absent is not
- * "off, with a switch available" — it is "no switch exists": PATCH
- * /api/feature-flags/:key 404s on a key with no row before any dependency check, and
- * GET lists rows only, so the flag is not even in the admin list. Inert declared keys
+ * "off, with a switch available" — it is "no switch exists": GET lists rows only, so
+ * the flag is not even in the admin list, and PATCH answered `Unknown feature flag`,
+ * the same words a key nothing declares gets. Inert declared keys
  * (wired:false) and rows the registry does not describe are named in the detail
  * without moving the status: neither is a fault on its own, and both are things an
  * operator has to be able to see before trusting "N/31 enabled".
