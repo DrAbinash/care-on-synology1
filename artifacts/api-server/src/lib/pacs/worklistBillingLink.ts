@@ -568,6 +568,44 @@ async function attemptAutoLink(
 }
 
 /**
+ * Has this film already been refused for exactly this reason?
+ *
+ * Measured on production 2026-11-26 14:17Z over `radiology_audit_log`, in one
+ * psql session so no write could move one number and not the other: 782
+ * `AUTO_LINK_REFUSED` rows describe only 347 distinct (film, reason) stories, so
+ * 435 of them (56 %) restate one that is already on the trail. Of the nightly
+ * reconciler's own 180 refusal rows, 179 (99 %) repeat a refusal an earlier actor
+ * had already written — and every one of those 179 was first written by someone
+ * else, usually intake at arrival. The manual press is nearly as repetitive (142
+ * of its 193 rows restate, 139 of them first written by another actor), and even
+ * `pacs-intake` restates 113 of its own 408 — same film, same words, on a later
+ * arrival. The reason barely ever changes: 346 distinct films carry 347 distinct
+ * reasons between them, and only 16 of the 346 have since been linked, so a
+ * repeated refusal is not a story progressing.
+ *
+ * Only the two ends of that matter. An unchanged story costs an audit row every
+ * night and every button press, which is what made the trail read like a growing
+ * backlog rather than a fixed one; a CHANGED reason is a different story and must
+ * still be written, so the key is the film plus the reason, not the film alone.
+ * The actor is deliberately not part of the key — intake writing the explanation
+ * at arrival is exactly the case the reconciler should not write again.
+ */
+async function refusalAlreadyRecorded(worklistId: number, details: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: radiologyAuditLogTable.id })
+    .from(radiologyAuditLogTable)
+    .where(
+      and(
+        eq(radiologyAuditLogTable.worklistId, worklistId),
+        eq(radiologyAuditLogTable.action, "AUTO_LINK_REFUSED"),
+        eq(radiologyAuditLogTable.details, details),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
+
+/**
  * Link a worklist row to its billed study, and leave a trace when it cannot.
  *
  * A refusal used to exist only as a returned string. Most callers throw it
@@ -594,12 +632,15 @@ export async function autoLinkBilledStudyForWorklist(
   if (preview || result.linked || result.reason === ROW_NOT_FOUND) return result;
 
   try {
-    await db.insert(radiologyAuditLogTable).values({
-      worklistId,
-      action: "AUTO_LINK_REFUSED",
-      actor,
-      details: JSON.stringify({ reason: result.reason ?? "no reason returned" }),
-    });
+    const details = JSON.stringify({ reason: result.reason ?? "no reason returned" });
+    if (!(await refusalAlreadyRecorded(worklistId, details))) {
+      await db.insert(radiologyAuditLogTable).values({
+        worklistId,
+        action: "AUTO_LINK_REFUSED",
+        actor,
+        details,
+      });
+    }
   } catch (err) {
     // A row is not left unlinked because its explanation failed to write, and a
     // backfill run must not abort halfway on one bad insert.
