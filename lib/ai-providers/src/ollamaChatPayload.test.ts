@@ -39,6 +39,29 @@ describe("buildOllamaChatPayload — overnight MRI native /api/chat", () => {
   });
 });
 
+describe("buildOllamaChatPayload — structured-output enforcement (`format`)", () => {
+  it("sends a JSON Schema object verbatim when the caller passes one", () => {
+    const schema = { type: "object", properties: { findings: { type: "array" } }, required: ["findings"] };
+    const body = buildOllamaChatPayload({ model: "gemma3:12b", prompt: "draft", images: [], format: schema });
+    // Identity, not a re-serialisation: what the caller hands over is what decode
+    // must obey, so a mutated or projected-away copy would show up here.
+    expect(body.format).toBe(schema);
+  });
+
+  it("sends bare json mode for a server that cannot take a schema", () => {
+    const body = buildOllamaChatPayload({ model: "gemma3:12b", prompt: "draft", images: [], format: "json" });
+    expect(body.format).toBe("json");
+  });
+
+  it("omits the key entirely when the caller asks for no enforcement", () => {
+    // The absence is the shape the overnight lane used until 26 Nov, and every
+    // existing caller (chat, OCR, transcription) must keep it: adding `format`
+    // here would force JSON on answers that are meant to be prose.
+    const body = buildOllamaChatPayload({ model: "gemma3:12b", prompt: "draft", images: [] });
+    expect("format" in body).toBe(false);
+  });
+});
+
 describe("stripThinkBlocks", () => {
   it("removes <think>…</think> even when think=false was ignored", () => {
     const raw = "<think>long reasoning about edema</think>\n{\"findings\":[]}";
@@ -81,5 +104,26 @@ describe("OllamaProvider.query posts native /api/chat payload", () => {
     expect(r.success).toBe(true);
     expect(r.text).not.toMatch(/<think>/i);
     expect(r.text).toContain("limited review");
+  });
+});
+
+describe("diagnostics.formatSent — which enforcement the answer is evidence about", () => {
+  const originalFetch = global.fetch;
+  afterEach(() => { global.fetch = originalFetch; });
+
+  async function queryWith(format?: string | Record<string, unknown>) {
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ message: { content: "{\"impression\":[\"x\"]}" } }),
+    })) as unknown as typeof fetch;
+    const p = await createAiProvider("ollama", undefined, "http://192.168.1.250:11434");
+    const r = await p!.query({ model: "gemma3:12b", prompt: "MRI draft", images: [], format });
+    return r.diagnostics?.formatSent;
+  }
+
+  it("reports schema, json, or nothing — the three states a scoreboard reads", async () => {
+    expect(await queryWith({ type: "object" })).toBe("schema");
+    expect(await queryWith("json")).toBe("json");
+    expect(await queryWith(undefined)).toBe(null);
   });
 });

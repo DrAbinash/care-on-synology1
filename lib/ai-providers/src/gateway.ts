@@ -14,7 +14,7 @@
 import type { RequiredCapabilities, ProviderChoice } from "./capabilityLogic";
 import { withTimeout } from "./circuitLogic";
 import {
-  validateProvisionalReport, emptyProvisionalReport, projectSchemaForProvider,
+  validateProvisionalReport, emptyProvisionalReport,
   type ProvisionalReport,
 } from "./reportContract";
 
@@ -93,12 +93,20 @@ export async function requestStructuredReport(
   }
 
   let attempts = 0;
+  // The contract reason is the difference between "the model answered in prose"
+  // and "the model answered in JSON that broke a rule", and it used to be thrown
+  // away: it reached recordHealth but not the degraded draft, so every empty
+  // overnight draft carried the same sentence. Zod issue messages name expected
+  // and received TYPES, never values, so nothing clinical rides in here.
+  let lastContractFailure: string | null = null;
   for (const choice of chain) {
     if ((await d.circuitState(choice.provider)) === "open") continue; // breaker open — skip
 
-    // schema projection per provider (passed to the SDK layer in a later phase;
-    // server-side validation below is the authoritative gate).
-    projectSchemaForProvider(choice.provider);
+    // No schema is projected onto the call here: the result used to be computed
+    // and dropped on the floor, which read like enforcement. Structured-output
+    // enforcement is the caller's job, and `defaultDeps.call` — the only path
+    // that would carry it — has no production caller (the overnight provider
+    // injects its own). Validation below is the authoritative gate either way.
 
     for (let retry = 0; retry < maxAttempts; retry++) {
       attempts++;
@@ -116,6 +124,7 @@ export async function requestStructuredReport(
         }
         const validation = validateProvisionalReport(resp.text, req.studyInstanceUid);
         if (!validation.ok || !validation.data) {
+          lastContractFailure = `${choice.provider}/${choice.model}: ${(validation.errors ?? ["contract validator reported no reason"]).join("; ")}`;
           await d.recordHealth({ provider: choice.provider, model: choice.model, isSuccess: false, latencyMs, errorMessage: `contract: ${(validation.errors ?? []).join("; ")}` });
           continue; // invalid contract — try next attempt/provider
         }
@@ -136,7 +145,16 @@ export async function requestStructuredReport(
     }
   }
 
-  return degraded(req, null, null, null, attempts, "all providers failed/invalid — deterministic-only");
+  return degraded(
+    req,
+    null,
+    null,
+    null,
+    attempts,
+    lastContractFailure
+      ? `all providers failed/invalid — deterministic-only; last contract failure — ${lastContractFailure}`
+      : "all providers failed/invalid — deterministic-only",
+  );
 }
 
 function degraded(

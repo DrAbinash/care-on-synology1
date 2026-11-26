@@ -113,26 +113,87 @@ export interface SchemaProjection {
   schema: Record<string, unknown>;
 }
 
-const JSON_SCHEMA: Record<string, unknown> = {
+/**
+ * The provisional-report contract as a JSON Schema, for backends that constrain
+ * decoding (Ollama `format`, OpenAI json_schema, Gemini responseSchema).
+ *
+ * It used to describe only the four top-level keys, which tells a model nothing
+ * about what goes INSIDE `findings` — the shape the validator actually rejects.
+ * This mirrors `provisionalReportSchema` field-for-field so the enforcement and
+ * the authoritative server-side gate agree, and so a rejected draft says which
+ * rule broke instead of "could not be parsed".
+ *
+ * `studyContext` is deliberately NOT required: `validateProvisionalReport`'s
+ * repair pass fills it from the request's own UID, and making the model invent a
+ * UID it was never given is exactly the fabrication rule 2 forbids.
+ */
+export const PROVISIONAL_REPORT_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
-    studyContext: { type: "object" },
-    findings: { type: "array" },
-    measurements: { type: "array" },
-    impression: { type: "array" },
+    studyContext: {
+      type: "object",
+      properties: {
+        studyInstanceUid: { type: "string" },
+        modality: { type: "string" },
+        imageCount: { type: "integer" },
+      },
+      required: ["studyInstanceUid"],
+    },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          key: { type: "string" },
+          text: { type: "string" },
+          laterality: { type: "string", enum: ["left", "right", "bilateral", "none"] },
+          negated: { type: "boolean" },
+          evidence: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                findingKey: { type: "string" },
+                evidenceType: { type: "string", enum: ["image", "measurement", "heatmap"] },
+                seriesInstanceUid: { type: "string" },
+                sopInstanceUid: { type: "string" },
+                frameNumber: { type: "integer" },
+                measurementRef: { type: "string" },
+                confidence: { type: "number" },
+              },
+              required: ["findingKey", "evidenceType"],
+            },
+          },
+        },
+        required: ["key", "text"],
+      },
+    },
+    measurements: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          value: { type: "number" },
+          unit: { type: "string" },
+        },
+        required: ["id", "value", "unit"],
+      },
+    },
+    impression: { type: "array", items: { type: "string" } },
   },
-  required: ["studyContext", "findings"],
+  required: ["findings", "impression"],
 };
 
 export function projectSchemaForProvider(provider: string): SchemaProjection {
   switch (provider) {
     case "openai":
-      return { mode: "openai-json-schema", schema: JSON_SCHEMA };
+      return { mode: "openai-json-schema", schema: PROVISIONAL_REPORT_JSON_SCHEMA };
     case "gemini":
-      return { mode: "gemini-response-schema", schema: JSON_SCHEMA };
+      return { mode: "gemini-response-schema", schema: PROVISIONAL_REPORT_JSON_SCHEMA };
     case "ollama":
-      return { mode: "ollama-format", schema: JSON_SCHEMA };
+      return { mode: "ollama-format", schema: PROVISIONAL_REPORT_JSON_SCHEMA };
     default:
-      return { mode: "none", schema: JSON_SCHEMA };
+      return { mode: "none", schema: PROVISIONAL_REPORT_JSON_SCHEMA };
   }
 }

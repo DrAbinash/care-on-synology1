@@ -48,7 +48,11 @@ const h = vi.hoisted(() => ({
 
 vi.mock("@workspace/db", () => ({ db: {} }));
 vi.mock("@workspace/crypto", () => ({ decryptSecret: (s: string) => s }));
-vi.mock("@workspace/ai-providers", () => ({
+vi.mock("@workspace/ai-providers", async (importOriginal) => ({
+  // Spread of the real module: the provider now imports the provisional-report
+  // JSON Schema from here, and a mock that omits it fails at the call rather
+  // than proving anything about what was sent.
+  ...(await importOriginal<Record<string, unknown>>()),
   generateAiResponse: (...args: unknown[]) => h.generateAiResponse(...args),
   requestStructuredReport: (...args: unknown[]) => h.requestStructuredReport(...args),
   defaultModelForProvider: (provider: string, vision = false) =>

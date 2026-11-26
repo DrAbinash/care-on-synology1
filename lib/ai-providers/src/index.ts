@@ -284,6 +284,16 @@ export interface AiQueryOptions {
   think?: boolean;
   temperature?: number;
   /**
+   * Ollama native `format`: either the string "json" or a JSON Schema object,
+   * which switches on constrained decoding server-side.
+   *
+   * Without it Ollama generates free text, and a prompt that merely ASKS for JSON
+   * is a request, not a guarantee. The overnight vision lane sent no `format` while
+   * its contract validator rejected anything that was not JSON — which is how 7
+   * studies on 26 Nov came back provider-OK in ~28 s and still held no findings.
+   */
+  format?: string | Record<string, unknown>;
+  /**
    * Optional AbortController timeout for the provider HTTP call.
    * When unset, the call has no provider-level AbortSignal (callers / proxies
    * may still impose their own limits). Do not silently default this — draft
@@ -312,6 +322,13 @@ export interface AiQueryDiagnostics {
   thinkSent?: boolean | null;
   /** Value of think when sent (null if not sent). */
   thinkValue?: boolean | null;
+  /**
+   * Which structured-output enforcement rode the outbound Ollama body:
+   * "schema" (a JSON Schema was sent), "json" (bare json mode) or null (nothing).
+   * This is the field that tells the clinic whether an empty draft was the model
+   * answering in prose or answering in JSON that failed a rule.
+   */
+  formatSent?: "schema" | "json" | null;
   /** Length of message.thinking if Ollama returned one (not the text). */
   thinkingLength?: number | null;
   /** Ollama timing/eval counters when present (nanoseconds for durations). */
@@ -713,6 +730,8 @@ export function buildOllamaChatPayload(opts: AiQueryOptions): Record<string, unk
   };
   // Always send think when the caller sets it (overnight MRI: false).
   if (opts.think !== undefined) body.think = opts.think;
+  // Ollama enforces `format` while decoding; a prompt sentence does not.
+  if (opts.format !== undefined) body.format = opts.format;
   if (Object.keys(options).length > 0) body.options = options;
   return body;
 }
@@ -843,6 +862,12 @@ class OllamaProvider implements AiProvider {
       timeoutMsConfigured,
       thinkSent: opts.think !== undefined,
       thinkValue: opts.think !== undefined ? opts.think : null,
+      formatSent:
+        opts.format === undefined
+          ? null
+          : typeof opts.format === "string"
+            ? "json"
+            : "schema",
       requestBodyBytes: null,
       requestedNumCtx,
     });
@@ -1256,6 +1281,12 @@ export async function generateAiResponse(
     /** Optional provider HTTP AbortSignal timeout (ms). */
     timeoutMs?: number;
     /**
+     * Ollama native `format` — "json" or a JSON Schema object. Forwarded to the
+     * provider arm; ignored by cloud providers, which get their own json-mode
+     * handling.
+     */
+    format?: string | Record<string, unknown>;
+    /**
      * Explicit clinic/trial opt-in for cloud image egress.
      * DEFAULT deny for all non-ollama providers (Qwen/DeepSeek/OpenAI identical).
      */
@@ -1508,6 +1539,7 @@ export async function generateAiResponse(
     numCtx: options?.numCtx,
     think: options?.think,
     temperature: options?.temperature,
+    format: options?.format,
     // The already-resolved deadline, so the arm cannot resolve a different one
     // from the number this function reports in `execution.timeoutMs`.
     timeoutMs,
