@@ -46,6 +46,19 @@
 #   viewer restart cannot damage. So 12 is reported and logged and left for a
 #   person, and the guard keeps running.
 #
+#   WHY rc=4 WAS NOT A DEAD END AFTER 2026-11-26
+#   For 40 minutes at 03:00 IST the guard printed exactly this line — "a
+#   different reason", with no reason in it — while the clinic was data-dead. The
+#   reason was addressing, not DNS: care-db and care-redis had been recreated
+#   outside compose and landed on each other's pinned addresses, so the API's
+#   /etc/hosts pointed at the wrong machine, every service NAME still resolved,
+#   and the only honest line in the whole stack was /api/healthz answering 503
+#   {"status":"degraded","db":"unreachable"}. The recovery script now reads that
+#   body on the rc=4 path and prints the pinned/live table with the compose
+#   commands that heal it. Exit stays 4 — printing the diagnosis is the change,
+#   not taking a new action: recreating the clinic database unattended is a way
+#   to lose patient data, which is what disarming this guard exists to prevent.
+#
 #   WHAT THIS GUARD ACTUALLY DID ON 2026-11-22, and why rc=11 exists
 #   The paragraph this one replaces claimed that when the docker socket does not
 #   answer the script "reports UNKNOWN and exits 9 without touching anything".
@@ -257,7 +270,7 @@ case "$rc" in
       log "LOCK-STUCK — $streak ticks in a row blocked, which is longer than any real deploy takes. Either a deploy is genuinely running or the lock is stale, and if it is stale this guard can no longer help the clinic. Its holder's pid is in /tmp/care-deploy.lock/pid; only if that pid is dead: rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock"
     fi
     ;;
-  4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it" ;;
+  4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it. One of those reasons is now named in the recovery log: grep the newest recover-*.log in $GUARD_DIR for 'reports its DATABASE unreachable'. If it is there, every service name resolved but care-db and care-redis had been recreated outside compose and moved onto each other's pinned addresses, so the api dials Redis on 5432 and Postgres on 6379 while every tile reads Up (healthy). That log prints the pinned/live table and the compose commands that heal it; it does not run them, because recreating the clinic database is not an unattended job." ;;
   9) log "rc=9 — the DNS probe could not run while the daemon serves; read the recovery log, no action taken" ;;
   11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  $STALLED_DAEMON  (read-only: it prints this MainPID's own age against the load bound and what it would do), then  $STALLED_DAEMON --act  only past the bound. The bound is 4,500 s by default, not the 2,400 s it used to be: deliberate restarts measure 18-33 min but unattended crash starts were measured at 41m45s, 61m15s and 64m19s; escalating inside one of those restarts the hour-long clock from zero. Daemon-journal dumps taken at each new start are in $GUARD_DIR. Recovery log in $GUARD_DIR" ;;
   12) log "rc=12 — the ERP is answering again but the PACS viewer still will not serve /dicom-web, so studies will not open. NOT disarmed: the billing desk is protected and this is not a database fault. Inside ${CLINIC_PEAK_HOURS_START:-08:00}–${CLINIC_PEAK_HOURS_END:-18:00} IST this guard does NOT restart Orthanc either, because a restart cuts a console push mid-exam — the recovery log prints the one command that does it by hand, and the first tick outside the window runs it alone. Read the imaging lines at the end of the recovery log, and docker logs --tail 80 care-ohif" ;;

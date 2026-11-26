@@ -727,6 +727,57 @@ fi
 
 if [ -z "${MISSING// /}" ] && [ "$PACS_STATE" != "missing" ]; then
   warn "No service name is missing, so this is NOT the live-restore DNS defect."
+  # The other half of "a different reason", learned at 03:00 IST on 2026-11-26.
+  # The ERP was data-dead while every line printed above said healthy: care-db and
+  # care-redis had been recreated outside compose, so they moved onto each other's
+  # pinned addresses while care-api kept the /etc/hosts entries compose had written
+  # for it — the api was dialling Redis on 5432 and Postgres on 6379. A NAME that
+  # resolves is not a NAME that reaches the right machine, and with static pins
+  # there is no DNS left to fail, which is precisely why all four probes above
+  # passed and the guard reported rc=4 for 40 minutes. So ask the API what it
+  # thinks of its own database, and if it says unreachable, print the pairs.
+  hz_body="$(curl -s --max-time 12 "$BASE/api/healthz" 2>/dev/null || true)"
+  if printf '%s' "$hz_body" | grep -q '"db"[[:space:]]*:[[:space:]]*"unreachable"'; then
+    warn "The API reports its DATABASE unreachable while every service name resolves. That is the pinned addresses, not DNS."
+    api_hosts="$(timeout 12 docker exec "$API_CONTAINER" cat /etc/hosts 2>/dev/null || true)"
+    mismatch=""
+    for pair in "db $DB_CONTAINER" "redis $REDIS_CONTAINER"; do
+      pn="${pair%% *}"
+      pc="${pair#* }"
+      pin="$(printf '%s\n' "$api_hosts" | awk -v n="$pn" \
+        '{ for (i = 2; i <= NF; i++) if ($i == n) { print $1; exit } }')"
+      live="$(di_q --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$pc" | head -1)"
+      created="unknown"
+      case "$(di_q --format '{{json .NetworkSettings.Networks}}' "$pc")" in
+        *'"IPAMConfig":null'*) created="no — recreated outside compose" ;;
+        *'"IPAMConfig"'*) created="yes" ;;
+      esac
+      printf '  %-12s pinned=%-16s live=%-16s created-by-compose=%s\n' \
+        "$pc" "${pin:-unreadable}" "${live:-unreadable}" "$created" | tee -a "$LOG"
+      if [ -n "$pin" ] && [ -n "$live" ] && [ "$pin" != "$live" ]; then
+        mismatch="$mismatch $pc"
+      fi
+    done
+    if [ -n "${mismatch// /}" ]; then
+      printf '  %s: the live address is not the one the API dials for it.%s\n' "${mismatch# }" "$NC" | tee -a "$LOG"
+      printf '  Recreate the pair through compose (measured on this box 2026-11-26: under a\n' | tee -a "$LOG"
+      printf '  minute, and the api recovers without a restart):\n' | tee -a "$LOG"
+      printf '    mkdir -p %s\n' "$DEPLOY_LOCK_DIR" | tee -a "$LOG"
+      printf '    docker stop -t 20 %s %s && docker rm %s %s\n' \
+        "$DB_CONTAINER" "$REDIS_CONTAINER" "$DB_CONTAINER" "$REDIS_CONTAINER" | tee -a "$LOG"
+      printf '    docker compose -p %s up -d --no-deps db\n' "$PROJECT_NAME" | tee -a "$LOG"
+      printf '    docker compose -p %s up -d --no-deps redis\n' "$PROJECT_NAME" | tee -a "$LOG"
+      printf '    rm -f %s/pid && rmdir %s\n' "$DEPLOY_LOCK_DIR" "$DEPLOY_LOCK_DIR" | tee -a "$LOG"
+      printf '  Stop BOTH before starting either: recreating one alone asks the engine to give it the\n' | tee -a "$LOG"
+      printf '  address the other still holds, and that is refused. This script will not do it for you:\n' | tee -a "$LOG"
+      printf '  recreating the clinic database is not an unattended job. Exit stays 4.\n' | tee -a "$LOG"
+    else
+      printf '  The pins and the live addresses agree (or could not be read), so this is a database\n' | tee -a "$LOG"
+      printf '  fault and not an addressing one. Read:  docker logs --tail 60 %s\n' "$DB_CONTAINER" | tee -a "$LOG"
+      printf '  and if the database is the fault, stop and call the owner.\n' | tee -a "$LOG"
+    fi
+    exit 4
+  fi
   printf '  Do not let this script restart services blind. Read:\n' | tee -a "$LOG"
   printf '    docker logs --tail 80 %s\n    docker logs --tail 40 %s\n' "$API_CONTAINER" "$DB_CONTAINER" | tee -a "$LOG"
   if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
