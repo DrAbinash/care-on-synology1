@@ -98,6 +98,24 @@ describe("detectContextEdgeTruncation", () => {
     ).toBe(false);
   });
 
+  it("still says answer budget when the window was ALSO reached at the same time", () => {
+    // The shape that makes the guard above load-bearing: 12,600 prompt tokens plus a full
+    // 4,096-token answer does cross num_ctx, so `prompt_eval + eval >= num_ctx` alone would
+    // call this the window. It is not — the model used every token it asked for, so the
+    // budget is the limit that actually bound and raising the ceiling is the only reading
+    // that would not be wrong twice.
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 4096,
+        numPredict: 4096,
+        promptEvalCount: 12_600,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(false);
+  });
+
   it("is false without the input counter, rather than guessing at a cause", () => {
     expect(
       detectContextEdgeTruncation({
@@ -188,6 +206,25 @@ describe("classifyResourceFailure — window full vs answer budget spent", () =>
     expect(r.detail).toContain("num_predict budget exhausted");
     expect(r.detail).toContain("prompt_eval=7300");
     expect(r.detail).toContain("num_ctx=16384");
+  });
+
+  it("does not re-route to the window when both limits were reached", () => {
+    // The detector is consulted BEFORE the answer-budget branch, so this is the one place
+    // where getting the tie-break wrong would silently rename the thinking-only drafts —
+    // the 1,699 rows whose fix is a bigger ceiling or a model that does not think.
+    const r = classifyResourceFailure({
+      success: true,
+      httpStatus: 200,
+      responseLength: 0,
+      evalCount: 4096,
+      numPredict: 4096,
+      thinkingLength: 19_900,
+      finishReason: "length",
+      promptEvalCount: 12_600,
+      numCtx: 16_384,
+    });
+    expect(r.code).toBe("OUTPUT_BUDGET_EXHAUSTED");
+    expect(r.detail).not.toContain("context window full");
   });
 
   it("does not reach for the window when the producer sent no input counter", () => {
