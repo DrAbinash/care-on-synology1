@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/fetchApi";
 import PageHeader from "@/components/PageHeader";
@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
-import { ChevronDown, ChevronRight, Plus, Trash2, Pencil, X, Save } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Trash2, Pencil, X, Save, Maximize2, Minimize2, Heading } from "lucide-react";
 import type { QuickFinding, QuickStudyTab, QuickMeasurement, QuickProtocol, QuickClinicalHistoryChip } from "@/components/radiology/QuickFindingsPanel";
 import StructuredQuestionsEditor from "@/components/radiology/StructuredQuestionsEditor";
 import { MacroBoxEditor, type ChocolateEditorState } from "@/components/radiology/zai-workspace/chocolate-box-macros";
@@ -19,6 +19,14 @@ import {
 } from "@/lib/findingsMacros";
 import { buildReportingStudyContext } from "@/lib/reportingStudyContext";
 import type { Modality } from "@/lib/zai-workspace/types";
+import {
+  boxCapPx,
+  insertSubTitleAt,
+  protocolTextPreviewHtml,
+  PROTOCOL_BOX_SIZES,
+  type ProtocolBoxField,
+} from "@/lib/protocolAuthoring";
+import { headingsInFindings } from "@/lib/reportSubHeadings";
 import {
   conflictGroupWordsMissingFromText,
   resolvedOwnershipMode,
@@ -65,6 +73,75 @@ const EMPTY_CHIP = {
 };
 
 /**
+ * A protocol/authoring box that shows the whole text it holds.
+ *
+ * These boxes used to be fixed 40–80 px slits, so a complete study's normals —
+ * twelve lines for a brain — were readable only by scrolling inside a two-line
+ * window while writing them. The box grows with its content up to a cap (a card
+ * that never stops growing pushes the rest of the catalogue off the page) and
+ * Expand drops the cap so the whole finding is on screen at once.
+ */
+function AuthoringBox(props: {
+  field: ProtocolBoxField;
+  value: string;
+  onChange: (value: string) => void;
+  expanded: boolean;
+  areaRef?: RefObject<HTMLTextAreaElement | null>;
+  placeholder?: string;
+}) {
+  const { field, value, onChange, expanded, placeholder } = props;
+  const own = useRef<HTMLTextAreaElement | null>(null);
+  const ref = props.areaRef ?? own;
+  const { minPx } = PROTOCOL_BOX_SIZES[field];
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const cap = boxCapPx(field, expanded, window.innerHeight);
+    // +2 for the border, which `height` includes under Tailwind's border-box.
+    el.style.height = `${Math.max(minPx, Math.min(el.scrollHeight + 2, cap))}px`;
+  }, [ref, field, value, minPx, expanded]);
+  return (
+    <Textarea
+      ref={ref}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className="text-sm leading-6 resize-none"
+      style={{ minHeight: minPx, overflowY: "auto" }}
+      data-testid={`protocol-box-${field}`}
+    />
+  );
+}
+
+/** One press: grow this box to the viewport, or fit it back to its content. */
+function ExpandToggle({ field, expanded, onToggle }: {
+  field: ProtocolBoxField;
+  expanded: boolean;
+  onToggle: (field: ProtocolBoxField) => void;
+}) {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      data-testid={`expand-${field}`}
+      className="h-6 gap-1 px-2 text-[10px] text-muted-foreground hover:text-foreground"
+      onClick={() => onToggle(field)}
+      title={expanded ? "Fit this box back to the page" : "Use the whole screen to write"}
+    >
+      {expanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+      {expanded ? "Collapse" : "Expand"}
+    </Button>
+  );
+}
+
+/** The checklist is stored as JSON but authored as one item per line. */
+function checklistTextOf(p: { checklistText?: string; checklistJson: string }): string {
+  if (p.checklistText !== undefined) return p.checklistText;
+  try { return (JSON.parse(p.checklistJson) as string[]).join("\n"); } catch { return ""; }
+}
+
+/**
  * The three columns the write API already accepts but this page never showed: which report section a
  * box writes, the clinical concept it owns, and the modality it is offered under. `concept` is what
  * decides impression-worthiness and which scaffold normals a box may retire, so a converted or
@@ -87,6 +164,30 @@ export default function RadiologyQuickSelectSettings() {
   const [macroEditor, setMacroEditor] = useState<ChocolateEditorState | null>(null);
   const [macroTick, setMacroTick] = useState(0);
   const trayRef = useRef<HTMLDivElement | null>(null);
+  const [expandedBox, setExpandedBox] = useState<Record<ProtocolBoxField, boolean>>({
+    checklist: false, techniqueText: false, normalText: false, recommendationText: false,
+  });
+  const normalAreaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const toggleBox = (field: ProtocolBoxField) =>
+    setExpandedBox((p) => ({ ...p, [field]: !p[field] }));
+
+  /**
+   * Sub-title at the caret. The button is a shortcut for the convention, not a
+   * new format: an own-line `Label:` is what `findingsDocument.ts` already parses
+   * on all four output surfaces, and it saves with the protocol row.
+   */
+  function insertProtocolSubTitle() {
+    if (!editingProtocol) return;
+    const el = normalAreaRef.current;
+    const caret = el ? el.selectionStart : editingProtocol.normalText.length;
+    const next = insertSubTitleAt(editingProtocol.normalText, caret);
+    setEditingProtocol({ ...editingProtocol, normalText: next.text });
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(next.caret, next.caret);
+    });
+  }
 
   const { data, isLoading } = useQuery<QuickSelectData>({
     queryKey: ["radiology-quick-select"],
@@ -626,26 +727,95 @@ export default function RadiologyQuickSelectSettings() {
             <p className="text-[10px] text-amber-600">Only one protocol can be the default per study — saving this will clear the default flag on any other protocol in {editingProtocol.studyType || "this study"}.</p>
           )}
           <div>
-            <Label className="text-[11px]">Checklist items (one per line — the radiologist confirms each by selecting a matching finding)</Label>
-            <Textarea
-              value={editingProtocol.checklistText ?? (() => { try { return (JSON.parse(editingProtocol.checklistJson) as string[]).join("\n"); } catch { return ""; } })()}
-              onChange={(e) => setEditingProtocol({ ...editingProtocol, checklistText: e.target.value, checklistJson: JSON.stringify(e.target.value.split("\n").map((l) => l.trim()).filter(Boolean)) })}
-              className="text-sm min-h-[80px]"
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <Label className="text-[11px]">Checklist items (one per line — the radiologist confirms each by selecting a matching finding)</Label>
+              <ExpandToggle field="checklist" expanded={expandedBox.checklist} onToggle={toggleBox} />
+            </div>
+            <AuthoringBox
+              field="checklist"
+              value={checklistTextOf(editingProtocol)}
+              expanded={expandedBox.checklist}
+              onChange={(v) => setEditingProtocol({
+                ...editingProtocol,
+                checklistText: v,
+                checklistJson: JSON.stringify(v.split("\n").map((l) => l.trim()).filter(Boolean)),
+              })}
               placeholder={"Skull\nExtra-axial hemorrhage\nSubdural\nEpidural\nSAH"}
             />
           </div>
           <div>
-            <Label className="text-[11px]">Technique (auto-fills Technique if empty)</Label>
-            <Textarea value={editingProtocol.techniqueText} onChange={(e) => setEditingProtocol({ ...editingProtocol, techniqueText: e.target.value })} className="text-sm min-h-[44px]" />
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <Label className="text-[11px]">Technique (auto-fills Technique if empty)</Label>
+              <ExpandToggle field="techniqueText" expanded={expandedBox.techniqueText} onToggle={toggleBox} />
+            </div>
+            <AuthoringBox
+              field="techniqueText"
+              value={editingProtocol.techniqueText}
+              expanded={expandedBox.techniqueText}
+              onChange={(v) => setEditingProtocol({ ...editingProtocol, techniqueText: v })}
+            />
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              Technique prints as one paragraph — a <code className="rounded bg-muted px-1">Label:</code> line
+              here stays plain text. Sub-titles work in the normal paragraph below.
+            </p>
           </div>
           <div>
-            <Label className="text-[11px]">Normal paragraph ("+ normals" one-click button text)</Label>
-            <Textarea value={editingProtocol.normalText} onChange={(e) => setEditingProtocol({ ...editingProtocol, normalText: e.target.value })} className="text-sm min-h-[52px]" />
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <Label className="text-[11px]">Normal paragraph ("+ normals" one-click button text)</Label>
+              <div className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 gap-1 px-2 text-[10px]"
+                  data-testid="insert-subtitle-normalText"
+                  onClick={insertProtocolSubTitle}
+                  title="Start a sub-title at the caret. Type your heading in place of SUB-TITLE — it prints bold and underlined, and saves with the protocol."
+                >
+                  <Heading size={11} /> Sub-title
+                </Button>
+                <ExpandToggle field="normalText" expanded={expandedBox.normalText} onToggle={toggleBox} />
+              </div>
+            </div>
+            <AuthoringBox
+              field="normalText"
+              areaRef={normalAreaRef}
+              value={editingProtocol.normalText}
+              expanded={expandedBox.normalText}
+              onChange={(v) => setEditingProtocol({ ...editingProtocol, normalText: v })}
+              placeholder={"Brain:\nNormal grey-white differentiation.\n\nPosterior fossa:\nNormal."}
+            />
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              A line that is only <code className="rounded bg-muted px-1">Brain:</code> is a sub-title — the
+              report prints it bold and underlined, and the text under it becomes that section. Nothing else
+              about this box changes: it still saves as one paragraph.
+            </p>
+            {headingsInFindings(editingProtocol.normalText).length > 0 && (
+              <div className="mt-1 rounded-md border bg-white p-2" data-testid="protocol-normal-preview">
+                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  How it prints
+                </p>
+                <div
+                  className="text-[13px] leading-6 text-foreground"
+                  dangerouslySetInnerHTML={{ __html: protocolTextPreviewHtml(editingProtocol.normalText) }}
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  Headings shown upper-cased; the report’s own heading-case setting decides that.
+                </p>
+              </div>
+            )}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             <div>
-              <Label className="text-[11px]">Recommendation (auto-merged into Recommendation)</Label>
-              <Textarea value={editingProtocol.recommendationText} onChange={(e) => setEditingProtocol({ ...editingProtocol, recommendationText: e.target.value })} className="text-sm min-h-[40px]" />
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <Label className="text-[11px]">Recommendation (auto-merged into Recommendation)</Label>
+                <ExpandToggle field="recommendationText" expanded={expandedBox.recommendationText} onToggle={toggleBox} />
+              </div>
+              <AuthoringBox
+                field="recommendationText"
+                value={editingProtocol.recommendationText}
+                expanded={expandedBox.recommendationText}
+                onChange={(v) => setEditingProtocol({ ...editingProtocol, recommendationText: v })}
+              />
             </div>
             <div>
               <Label className="text-[11px]">Required measurements (comma list, checked against Findings text)</Label>
