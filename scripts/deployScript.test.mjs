@@ -1590,6 +1590,125 @@ const SCENARIOS = [
     expect: { rc: 0, out: ["DEPLOYMENT COMPLETE", "prune: simulated death"],
       lockAfter: "absent" },
   }],
+
+  // ── P: the pinned address the running stack actually holds ────────────────
+  // Measured on the clinic's box at 03:00 IST on 2026-11-26. An outage recovery
+  // had recreated care-db and care-redis without compose, so the override's pins
+  // never reached them and the allocator handed the pair each other's address.
+  // care-api — created WITH the override — kept dialling the pins, which meant it
+  // was talking to Redis on 5432 and Postgres on 6379. Every container reported
+  // Up (healthy) and /erp/ served 200; the migration pre-flight was the thing that
+  // noticed, and it blamed a healthy database for 60 seconds. These scenarios
+  // cover the gate's whole decision table: the drift it must stop, the same drift
+  // under --check, the healthy box it must keep out of the way, and the three
+  // states where it simply cannot see (no entry, no hosts file, no container).
+  ["P1-db-and-redis-are-on-each-others-addresses-so-nothing-is-deployed", {
+    state: { "ip-care-db": "192.168.112.2", "ip-care-redis": "192.168.112.3",
+      "ipam-care-db": '{"bridge":{"IPAMConfig":null,"NetworkID":"n"}}',
+      "ipam-care-redis": '{"bridge":{"IPAMConfig":null,"NetworkID":"n"}}' },
+    expect: { rc: 1,
+      out: ["A pinned address has drifted",
+            // Both halves of the lie, side by side: what the api dials, and what
+            // is actually there to answer.
+            "db: care-api dials 192.168.112.3, care-db answers on 192.168.112.2",
+            "redis: care-api dials 192.168.112.2, care-redis answers on 192.168.112.3",
+            "carry no IPAMConfig entry",
+            "Nothing has been deployed",
+            // The recovery that was rehearsed and measured that same night.
+            "docker compose -p care-erp-github up -d --no-deps db",
+            "Stop BOTH before starting either"],
+      // Before the checkout moves and before the engine is handed anything: the
+      // migration check is the step this gate exists to precede.
+      notCalls: ["git merge", CHECK, BUILD, MIG, VERIFY, UP],
+      notOut: ["DEPLOYMENT COMPLETE"],
+      // The refusal's own commands are executed by the harness against a real
+      // seeded lock, so "we documented the recovery" is a measured claim here: the
+      // last printed lock hint must clear `/tmp/care-deploy.lock/pid` AND the
+      // directory. And this stop, like every stop before the cutover, has to give
+      // the lock back — a leaked lock disarms the recovery guard.
+      recoveryClearsLock: true, lockAfter: "absent" },
+  }],
+
+  ["P2-a-rehearsal-predicts-the-drift-instead-of-stopping", {
+    args: ["--check"],
+    state: { "ip-care-db": "192.168.112.2", "ip-care-redis": "192.168.112.3" },
+    expect: { rc: 0,
+      out: ["A real run would STOP right here: a pinned address has drifted",
+            "db: care-api dials 192.168.112.3, care-db answers on 192.168.112.2",
+            "REHEARSAL COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"],
+      notCalls: [BUILD, MIG, VERIFY, UP, PIN] },
+  }],
+
+  ["P3-the-pins-hold-and-the-deploy-is-not-stopped", {
+    // The healthy box, which is what this clinic is right now (measured read-only
+    // on the NAS: care-db on .3, care-redis on .2, every IPAMConfig populated).
+    // A gate that stops here is worse than the fault it guards, so the assertion
+    // runs both ways: the two green lines are printed, the questions were actually
+    // asked of the engine, and the deploy goes all the way through.
+    expect: { rc: 0,
+      out: ["db pinned to 192.168.112.3 by care-api, and care-db holds it",
+            "redis pinned to 192.168.112.2 by care-api, and care-redis holds it",
+            "DEPLOYMENT COMPLETE"],
+      calls: ["exec care-api cat /etc/hosts",
+              "inspect -f {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} care-db",
+              "inspect -f {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} care-redis"],
+      // One hosts read, not two: the pairs share a dialler, and re-reading it per
+      // pair is a second `docker exec` on a box whose engine is the thing under
+      // watch. The count is the proof the cache was kept.
+      callCounts: { "exec care-api cat /etc/hosts": 1 },
+      order: ["exec care-api cat /etc/hosts", CHECK, BUILD, UP] },
+  }],
+
+  ["P4-a-box-with-no-pins-is-reported-and-deploys", {
+    // Before the override there was nothing in /etc/hosts and no gate could say
+    // anything. "No entry" must read as "nothing is pinned", never as a mismatch
+    // against an empty expectation — that would stop every deploy on a box that
+    // has never had a pin.
+    state: { "hosts-file": "127.0.0.1 localhost\n" },
+    expect: { rc: 0,
+      out: ['care-api\'s /etc/hosts has no "db" entry — nothing is pinned there',
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED", "has drifted"],
+      notCalls: ["inspect -f {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} care-db"] },
+  }],
+
+  ["P5-an-api-whose-hosts-file-cannot-be-read-is-a-warning-not-a-stop", {
+    // The api is the container being deployed: it may be mid-restart, or the
+    // engine may answer with nothing. An EMPTY hosts read is modelled here rather
+    // than a non-zero exec because the stub's `exec` arm answers every call from
+    // one state file — a global exec failure would also silence the backup-age and
+    // migration reads further down, and this scenario is about the gate, not about
+    // the rest of the run. Not being able to look is not evidence of a fault, and a
+    // gate that stops here would stop the deploy that a wedged api needs.
+    state: { "hosts-file": "" },
+    expect: { rc: 0,
+      out: ["Could not read care-api's /etc/hosts", "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"] },
+  }],
+
+  ["P6-a-container-with-no-address-is-compared-with-nothing", {
+    // care-redis not on the network at all (or an engine that answers with an
+    // empty address): the gate says which half it could not read and carries on.
+    state: { "ip-care-redis": "" },
+    expect: { rc: 0,
+      out: ["Could not read care-redis's address",
+            "db pinned to 192.168.112.3 by care-api, and care-db holds it",
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["✗ DEPLOYMENT STOPPED"] },
+  }],
+
+  ["P7-a-drift-without-the-compose-tell-still-stops", {
+    // The null IPAMConfig is the WHY, and it is not always there to be seen: a
+    // container could hold the wrong address for another reason. The gate must act
+    // on the address mismatch alone, and must not invent a cause it did not read.
+    state: { "ip-care-db": "192.168.112.2" },
+    expect: { rc: 1,
+      out: ["db: care-api dials 192.168.112.3, care-db answers on 192.168.112.2",
+            "Nothing has been deployed"],
+      notOut: ["carry no IPAMConfig entry"],
+      notCalls: [CHECK, BUILD, UP] },
+  }],
 ];
 
 // ── Mutants ──────────────────────────────────────────────────────────────────
@@ -2111,6 +2230,53 @@ const MUTANTS = [
     from: "{{range .Containers}}{{.IPv4Address}} {{end}}",
     to:   "{{range .NothingAtAll}}{{.IPv4Address}} {{end}}", count: 1,
     killedBy: ["X5-a-network-docker-allocated-itself-is-still-probed"] },
+
+  // ── PG: the pinned address the stack actually holds ───────────────────────
+  // The 26 Nov failure was not a missing container or a dead daemon: every tile
+  // said healthy while the api dialled Redis on 5432. Each mutant takes one of
+  // the five decisions that gate makes and puts back the version that let it
+  // happen — including the two that would make a working gate refuse a healthy
+  // clinic, which is the other way this family of gates earns a reputation for
+  // lying and gets switched off.
+  { id: "PG1", note: "the pin-drift gate never runs",
+    from: '  info "2b/6  Pinned addressing"\n  pinned_address_drift\n', to: '', count: 1,
+    killedBy: ["P1-db-and-redis-are-on-each-others-addresses-so-nothing-is-deployed",
+               "P3-the-pins-hold-and-the-deploy-is-not-stopped"] },
+
+  { id: "PG2", note: "a drifted pin is reported and the deploy continues anyway",
+    from: '  die "A pinned address has drifted, so ${API_CONTAINER} is dialling the wrong container." \\',
+    to:   '  warn "A pinned address has drifted, so ${API_CONTAINER} is dialling the wrong container." \\',
+    count: 1,
+    killedBy: ["P1-db-and-redis-are-on-each-others-addresses-so-nothing-is-deployed",
+               "P7-a-drift-without-the-compose-tell-still-stops"] },
+
+  { id: "PG3", note: "the drift is compared against itself, so nothing can ever disagree",
+    from: '    if [ "$want" = "$have" ]; then', to: '    if [ "$want" = "$want" ]; then', count: 1,
+    killedBy: ["P1-db-and-redis-are-on-each-others-addresses-so-nothing-is-deployed"] },
+
+  { id: "PG4", note: "the comparison is inverted, so the healthy clinic is refused",
+    from: '    if [ "$want" = "$have" ]; then', to: '    if [ "$want" != "$have" ]; then', count: 1,
+    killedBy: ["P3-the-pins-hold-and-the-deploy-is-not-stopped",
+               "P2-a-rehearsal-predicts-the-drift-instead-of-stopping"] },
+
+  { id: "PG5", note: "a hosts file that cannot be read stops the deploy",
+    from: '      warn "Could not read ${hoster}\'s /etc/hosts, so the pin check could not ask what it dials \\"${name}\\"."\n      continue',
+    to:   '      die "Could not read ${hoster}\'s /etc/hosts." "The pin check cannot see, so the deploy stops."',
+    count: 1,
+    killedBy: ["P5-an-api-whose-hosts-file-cannot-be-read-is-a-warning-not-a-stop"] },
+
+  { id: "PG6", note: "the compose-created tell is required, so a drift with a populated IPAMConfig slips",
+    from: '  [ -n "$drifted" ] || return 0',
+    to:   '  [ -n "$outside" ] || return 0', count: 1,
+    killedBy: ["P7-a-drift-without-the-compose-tell-still-stops"] },
+
+  { id: "PG7", note: "the api's address is read from the dialler instead of the peer",
+    from: 'have="$(docker inspect -f \'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}\' "$peer"',
+    to:   'have="$(docker inspect -f \'{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}\' "$hoster"',
+    count: 1,
+    killedBy: ["P1-db-and-redis-are-on-each-others-addresses-so-nothing-is-deployed",
+               "P3-the-pins-hold-and-the-deploy-is-not-stopped",
+               "P6-a-container-with-no-address-is-compared-with-nothing"] },
 
   // ── RI: "what is deployed now" is the containers' answer, not Git's ───────
   // The heading every operator reads first. Each mutant puts back one of the
