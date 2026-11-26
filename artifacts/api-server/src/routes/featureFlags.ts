@@ -90,7 +90,35 @@ router.patch("/:key", requireAdminRole, async (req: StaffAuthRequest, res) => {
 
   const [existing] = await db.select().from(featureFlagsTable).where(eq(featureFlagsTable.key, key)).limit(1);
   if (!existing) {
-    res.status(404).json({ error: `Unknown feature flag: ${key}` });
+    // The registry is code-backed, so a declared key names a switch that real code
+    // reads. Creating the row here is the supported way to turn it on when the seed
+    // never landed — a deployed database skips any migration file it has already
+    // recorded as "current" (docker/db-patch-entrypoint.sh _ledger_state), so a row
+    // its original batch missed cannot be added by re-running that batch. Stopping at
+    // 404 instead meant the flag read OFF with no way to switch it on and no message
+    // saying so. The wired and dependency gates above already ran, so an inert flag
+    // still cannot be enabled and a flag cannot be enabled ahead of its dependencies.
+    if (registryEntry) {
+      const [created] = await db
+        .insert(featureFlagsTable)
+        .values({
+          key,
+          enabled,
+          description: registryEntry.purpose,
+          updatedBy: req.staffSession?.subjectName ?? "system",
+          updatedAt: new Date(),
+        })
+        .returning();
+
+      invalidateFeatureFlagCache();
+      void redisDel("feature-flags:all");
+      res.json({ ...created, wired: isWired(key) });
+      return;
+    }
+
+    res.status(404).json({
+      error: `No row for "${key}" and no code declares it — nothing in the product reads this key, so there is nothing to turn on.`,
+    });
     return;
   }
 

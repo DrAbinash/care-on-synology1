@@ -2,8 +2,12 @@ import { describe, expect, test, vi, beforeEach } from "vitest";
 
 // Ticket T0.1 coverage: GET is unauthenticated-agnostic (auth is enforced by
 // the requireStaffAuth mount in routes/index.ts, not re-tested here), PATCH
-// validates its body, 404s on an unknown key, and — critically — is gated by
-// requireAdminRole regardless of the caller's per-user permissions array.
+// validates its body, 404s on a key nothing declares, and — critically — is
+// gated by requireAdminRole regardless of the caller's per-user permissions
+// array.
+//
+// Phase 10 adds the other half of PATCH's answer to a missing row: a key the
+// radiology registry declares gets created, a key nobody reads stays a 404.
 //
 // Follows the same no-HTTP-server technique already used in
 // clinicSettings.test.ts: reach into the Express Router's internal stack to
@@ -15,6 +19,7 @@ let selectOneResult: typeof allRows;
 let limitQueue: Array<typeof allRows> = [];
 let updateSetCalls: Record<string, unknown>[];
 let updatedRow: (typeof allRows)[number] | null;
+let insertCalls: Record<string, unknown>[];
 
 vi.mock("@workspace/db", () => ({
   db: {
@@ -37,6 +42,14 @@ vi.mock("@workspace/db", () => ({
             returning: async () => (updatedRow ? [{ ...updatedRow, ...vals }] : []),
           }),
         };
+      },
+    }),
+    // What PATCH reaches when the declared key has no row: drizzle writes the values and
+    // RETURNING gives the row back, so echoing `vals` is the faithful stand-in.
+    insert: () => ({
+      values: (vals: Record<string, unknown>) => {
+        insertCalls.push(vals);
+        return { returning: async () => [{ ...vals }] };
       },
     }),
   },
@@ -119,6 +132,7 @@ describe("PATCH /api/feature-flags/:key", () => {
     limitQueue = [];
     updatedRow = selectOneResult[0];
     updateSetCalls = [];
+    insertCalls = [];
     invalidateFeatureFlagCache.mockClear();
   });
 
@@ -195,7 +209,7 @@ describe("PATCH /api/feature-flags/:key", () => {
     expect(invalidateFeatureFlagCache).not.toHaveBeenCalled();
   });
 
-  test("404s on an unknown key, never touches the DB update path", async () => {
+  test("404s, naming the key, when no row exists and no code declares the flag", async () => {
     selectOneResult = []; // no row found for this key
     const { default: featureFlagsRouter } = await import("./featureFlags");
     const handler = getRouteHandler(featureFlagsRouter, "patch", "/:key");
@@ -204,7 +218,84 @@ describe("PATCH /api/feature-flags/:key", () => {
     await handler(req, res);
 
     expect(res.statusCode).toBe(404);
+    expect(String(res.body?.error ?? "")).toMatch(/ff_does_not_exist/);
     expect(updateSetCalls).toHaveLength(0);
+    // The insert path below is only for keys the registry declares; inventing a row for a
+    // key nothing reads would turn the flag list into a wish list.
+    expect(insertCalls).toHaveLength(0);
+  });
+
+  // Phase 10 — a declared key whose seed never landed. Eleven ff_radiology_usg_* rows are
+  // absent from a deployed database and `add_radiology_feature_flags.sql` can never re-run
+  // (docker/db-patch-entrypoint.sh skips files the ledger already recorded "current"), so
+  // the old 404 was a dead end: the flag read OFF, nothing said so, and no switch existed.
+  test("creates the row when a declared, wired flag has none, and reports it", async () => {
+    selectOneResult = []; // no row for this key
+    const { default: featureFlagsRouter } = await import("./featureFlags");
+    const handler = getRouteHandler(featureFlagsRouter, "patch", "/:key");
+    const req = { params: { key: "ff_radiology_usg_ob_canonical" }, body: { enabled: true }, staffSession: { subjectName: "Dr. Admin" } };
+    const res = makeRes();
+    await handler(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.enabled).toBe(true);
+    expect(res.body.wired).toBe(true);
+    expect(insertCalls).toHaveLength(1);
+    expect(insertCalls[0]).toMatchObject({
+      key: "ff_radiology_usg_ob_canonical",
+      enabled: true,
+      updatedBy: "Dr. Admin",
+    });
+    expect(insertCalls[0].updatedAt).toBeInstanceOf(Date);
+    // The description comes from the registry, so an admin sees what they just turned on
+    // instead of a blank row they cannot interpret later.
+    const { RADIOLOGY_FLAG_REGISTRY } = await import("../lib/radiologyFeatureFlagRegistry");
+    const entry = RADIOLOGY_FLAG_REGISTRY.find((e) => e.key === "ff_radiology_usg_ob_canonical");
+    expect(insertCalls[0].description).toBe(entry?.purpose);
+    expect(updateSetCalls).toHaveLength(0);
+    expect(invalidateFeatureFlagCache).toHaveBeenCalledTimes(1);
+  });
+
+  test("stamps 'system' as updatedBy when creating a row without a session name", async () => {
+    selectOneResult = [];
+    const { default: featureFlagsRouter } = await import("./featureFlags");
+    const handler = getRouteHandler(featureFlagsRouter, "patch", "/:key");
+    const req = { params: { key: "ff_radiology_usg_report_to_pacs" }, body: { enabled: true }, staffSession: {} };
+    const res = makeRes();
+    await handler(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(insertCalls[0]).toMatchObject({ updatedBy: "system" });
+  });
+
+  test("will not create a row for a declared flag that is not wired", async () => {
+    selectOneResult = [];
+    const { default: featureFlagsRouter } = await import("./featureFlags");
+    const handler = getRouteHandler(featureFlagsRouter, "patch", "/:key");
+    const req = { params: { key: "ff_radiology_render_v2" }, body: { enabled: true }, staffSession: { subjectName: "Dr. Admin" } };
+    const res = makeRes();
+    await handler(req, res);
+
+    expect(res.statusCode).toBe(400);
+    expect(String(res.body?.error ?? "")).toMatch(/not wired/i);
+    expect(insertCalls).toHaveLength(0);
+    expect(updateSetCalls).toHaveLength(0);
+    expect(invalidateFeatureFlagCache).not.toHaveBeenCalled();
+  });
+
+  test("still refuses on unmet dependencies when the flag has no row yet", async () => {
+    const core = { key: "ff_radiology_structured_core", enabled: false, description: "core", updatedBy: null, updatedAt: "2026-01-01T00:00:00.000Z" };
+    limitQueue = [[core]]; // dep lookup; the flag's own row select then finds nothing
+    selectOneResult = [];
+    const { default: featureFlagsRouter } = await import("./featureFlags");
+    const handler = getRouteHandler(featureFlagsRouter, "patch", "/:key");
+    const req = { params: { key: "ff_radiology_catalog" }, body: { enabled: true }, staffSession: { subjectName: "Dr. Admin" } };
+    const res = makeRes();
+    await handler(req, res);
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body?.missingDependencies).toEqual(["ff_radiology_structured_core"]);
+    expect(insertCalls).toHaveLength(0);
   });
 
   test("falls back to 'system' as updatedBy if the session name is missing", async () => {

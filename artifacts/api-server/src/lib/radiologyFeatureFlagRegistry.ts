@@ -238,3 +238,39 @@ export function validateFlagDependencies(liveFlags: Record<string, boolean>): Fl
 export function safeEnableOrder(): string[] {
   return [...RADIOLOGY_FLAG_REGISTRY].sort((a, b) => a.enableOrder - b.enableOrder).map((e) => e.key);
 }
+
+export interface FlagSeedDrift {
+  /**
+   * Declared in this registry, absent from `feature_flags`. Reads OFF everywhere
+   * (`isFeatureEnabledServer` defaults an unknown key to false), and a flag with no
+   * row cannot be switched on through the admin surface at all: PATCH 404s before it
+   * reaches the dependency check, and GET lists rows only, so it is not in the list.
+   */
+  notSeeded: { key: string; wired: boolean; enableOrder: number }[];
+  /**
+   * Rows in `feature_flags` that no registry entry describes. Nothing reads them
+   * wrongly — they simply carry no purpose, dependency or wired fact, so the Flight
+   * Deck cannot say what turning one on does. Reported, never a fault by itself.
+   */
+  unregistered: string[];
+}
+
+/**
+ * The two ways the registry and the table can disagree. Both are silent today:
+ * `radiologyOpsHealth.test.ts` proves the registry against the SQL that seeds it, but
+ * a database can still be missing a row whose migration batch was recorded as
+ * applied, and a gate can still read a key through a named constant, which the
+ * literal-only source pin does not see (`ff_radiology_ai`, `ff_radiology_impression_engine`).
+ */
+export function flagSeedDrift(liveKeys: Iterable<string>): FlagSeedDrift {
+  const present = new Set(liveKeys);
+  const declared = new Set(RADIOLOGY_FLAG_REGISTRY.map((e) => e.key));
+  return {
+    notSeeded: RADIOLOGY_FLAG_REGISTRY.filter((e) => !present.has(e.key)).map((e) => ({
+      key: e.key,
+      wired: e.wired,
+      enableOrder: e.enableOrder,
+    })),
+    unregistered: [...present].filter((k) => !declared.has(k)).sort(),
+  };
+}
