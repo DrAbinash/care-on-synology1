@@ -47,6 +47,20 @@ const RECOVERY = join(REPO, "recover-after-daemon-restart.sh");
 const GUARD = join(REPO, "recover-guard.sh");
 const STALLED = join(REPO, "recover-stalled-daemon.sh");
 
+/**
+ * The last commit whose `recover-after-daemon-restart.sh` vouched for the imaging
+ * stack from `pacs_settings` instead of asking it — the script the clinic was
+ * actually running when the blast-radius change shipped. Its copy is committed as
+ * a fixture under its own sha so the "before" of the then/now comparison below is
+ * a fixed artefact rather than a ref that CI resolves differently per leg; the
+ * short and long form of the name are derived from this one constant.
+ */
+const BEFORE_IMAGING_LEG_SHA = "8003740ae59a0a89301a3ee8457bf90dd6407818";
+const BEFORE_IMAGING_LEG_RECOVERY = join(
+  REPO, "scripts", "pacsBlastRadiusFixtures",
+  `recover-after-daemon-restart.${BEFORE_IMAGING_LEG_SHA.slice(0, 9)}.sh`,
+);
+
 /** Every daemon start ever measured that was legitimate (2026-11-22). */
 const MEASURED_STARTS_S = {
   deliberate: [1074, 1984],         // 17 m 54 s and 33 m 04 s
@@ -728,8 +742,22 @@ describe("the ERP half on a box with no imaging stack", { timeout: TEST_TIMEOUT_
   });
 
   test("says exactly what the script that shipped said, for the same clinic", async () => {
-    const before = gitShow("origin/main", "recover-after-daemon-restart.sh");
-    if (before === null) return; // no git here: the assertions above still stand
+    // The "before" is a committed copy of the script the clinic actually ran, not
+    // a ref. `git show origin/main:recover-after-daemon-restart.sh` resolved to two
+    // different things on the two CI legs, and both were wrong: on a push-to-main
+    // run the checkout is depth 1 at the pushed commit, so origin/main WAS the new
+    // script, the pair collapsed onto itself and the last assertion could never
+    // hold; on a pull_request run there is no origin/main at all, so gitShow
+    // returned null and every assertion below was silently skipped — which is how
+    // this test was green on its PR and red on the pushes it produced.
+    const before = readFileSync(BEFORE_IMAGING_LEG_RECOVERY, "utf8");
+    // Where history is available — a real clone, not CI's depth-1 checkout — the
+    // committed copy is proved byte-identical to that commit, so editing the
+    // fixture to make an assertion pass is caught rather than rewarded.
+    const pinned = gitShow(BEFORE_IMAGING_LEG_SHA, "recover-after-daemon-restart.sh");
+    if (pinned !== null) {
+      expect(before, "the fixture must stay the script as it shipped").toBe(pinned);
+    }
 
     const current = await buildWorld(scenario);
     const now = run(current.recoveryScriptPath, ["--fix"], current.env);
