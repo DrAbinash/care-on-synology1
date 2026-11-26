@@ -63,9 +63,16 @@
  *   exit-11 assertions, and runs that on both hosts.
  *
  *   The guard's rc=4 line needs no such thing and is tested unconditionally.
+ *
+ *   One asymmetry that only bites on Linux: `[ -S ]` asks about the socket's PATH,
+ *   so the shared fixture must be created outside the per-test temp sweep. Run
+ *   45790994787 (CI, 26 Nov) passed its first scenario and exited 11 on the next ten
+ *   because `afterEach` unlinked the socket out from under a live listener — the
+ *   last describe pins that structure, since this host disarms the line and so
+ *   cannot show the failure at all.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -260,6 +267,15 @@ function daemonSocketsWork() {
 // same path. Nothing connects to it — the stubbed curl never opens it.
 let daemonListener = null;
 let daemonSocketPath = null;
+// Deliberately NOT registered with `temp()`: that list is swept by `afterEach`, and
+// sweeping it takes the socket FILE with it (the listener keeps its fd, but the
+// path is gone, and `[ -S ]` asks about the path). Measured on CI 2026-11-26 —
+// run 45790994787: the first scenario passed and the next ten exited 11, because
+// the daemon-serve probe could no longer see a socket at that address. It is
+// invisible on a Windows box, where the same line is disarmed anyway, so a socket
+// that outlives one test is only ever proven on Linux. Cleaned in `afterAll`, after
+// the listener is closed.
+let daemonSocketDir = null;
 
 /** The single line in the script that decides whether the daemon serves. */
 const SOCKET_TEST_LINE = '  [ -S "${DOCKER_SOCKET:-/var/run/docker.sock}" ] || return 1';
@@ -280,19 +296,29 @@ function disarmSocketTest(text) {
 
 beforeAll(async () => {
   if (!daemonSocketsWork()) return;
-  const dir = temp("recovery-daemon-");
-  daemonSocketPath = toPosix(join(dir, "docker.sock"));
+  daemonSocketDir = mkdtempSync(join(tmpdir(), "recovery-daemon-"));
+  daemonSocketPath = toPosix(join(daemonSocketDir, "docker.sock"));
   await new Promise((res, rej) => {
     daemonListener = net.createServer();
     daemonListener.once("error", rej);
     daemonListener.listen(daemonSocketPath, res);
   });
+  // Fail here, loudly, rather than in nine scenarios: this is the one harness
+  // assumption a Linux runner can break silently.
+  if (!bashSees(daemonSocketPath, "-S")) {
+    throw new Error(`the harness made a socket at ${daemonSocketPath} and bash will not accept it`);
+  }
 });
 
 afterAll(() => {
   if (daemonListener) {
     daemonListener.close();
     daemonListener = null;
+  }
+  if (daemonSocketDir) {
+    rmSync(daemonSocketDir, { recursive: true, force: true });
+    daemonSocketDir = null;
+    daemonSocketPath = null;
   }
 });
 
@@ -372,6 +398,10 @@ function buildBox() {
   if (!daemonSocketsWork()) {
     writeFileSync(target, disarmSocketTest(readFileSync(target, "utf8")));
     bypassed = true;
+  } else if (!existsSync(daemonSocketPath)) {
+    // Without this the run just exits 11 nine times and the message is about the
+    // daemon, which is a lie about the harness.
+    throw new Error(`the shared daemon socket is gone (${daemonSocketPath}) — something is sweeping it between tests`);
   }
 
   const bashRoot = bashPath(root);
@@ -723,5 +753,34 @@ describe("recover-guard.sh's rc=4 line", () => {
 
     expect(out).toMatch(/rc=4/);
     expect(out).not.toMatch(/reports its DATABASE unreachable/);
+  });
+});
+
+describe("the harness's own socket outlives every test", () => {
+  /**
+   * This pins the harness, not the shipped script, and it exists because the defect
+   * it guards is invisible on this workstation. The shared daemon socket is the one
+   * fixture that must survive the whole file: `[ -S ]` asks about the PATH, so a
+   * sweep that unlinks the directory takes the daemon away from every later run
+   * while the listener keeps its fd. On Linux that turns into ten scenarios exiting
+   * 11; here the same line is disarmed, so nothing else can observe it. Asserting
+   * the structure is the only local proof available, and CI remains the runtime
+   * proof.
+   */
+  const self = readFileSync(fileURLToPath(import.meta.url), "utf8");
+
+  test("the socket dir is not registered with the per-test sweep", () => {
+    expect(self).toMatch(/daemonSocketDir = mkdtempSync\(join\(tmpdir\(\), "recovery-daemon-"\)\)/);
+    expect(self).not.toMatch(/temp\("recovery-daemon-"\)/);
+  });
+
+  test("the sweep cannot reach it", () => {
+    // `temp()` is what `afterEach` deletes, so the socket's directory must be made
+    // by mkdtempSync directly and removed in afterAll, after the listener closes.
+    expect(self).toMatch(/afterAll\(\(\) => \{[\s\S]*?daemonListener\.close\(\);[\s\S]*?rmSync\(daemonSocketDir/);
+  });
+
+  test("a missing socket is named as the harness's fault, not the daemon's", () => {
+    expect(self).toMatch(/something is sweeping it between tests/);
   });
 });
