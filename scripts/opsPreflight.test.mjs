@@ -129,6 +129,91 @@ const EMIT_SITES = {
     + 'eventType: "diagnostic_order.item_status_changed",\neventType: "diagnostic_order.created",\n',
 };
 
+/**
+ * The DSM side of the box, as `scripts/host-posture.mjs` reads it.
+ *
+ * Measured shapes from the 2026-11-26 outage probes, reduced to what the parsers
+ * need: a `Command:` value whose punctuation DSM backslash-escapes, a readable
+ * `CmdArgv:` twin, a multi-line bracket value, and the `[Line 426] get status for
+ * task [N] failed.` warning that DSM prints ahead of every block and that is not a
+ * field. The crontab is tab-separated like the real `/etc/crontab`.
+ *
+ * The root job's script path is the one this box really runs, and nothing here
+ * creates it: `rootJobsOnWritableScripts` only stats it, and on Windows `stat.mode`
+ * reports 0666 for any file that exists, so a seeded script would read as
+ * world-writable there and not on Linux. Absent is the only answer the same on both.
+ */
+const HOST_DIR = "host";
+const crontabLine = (schedule, user, command) => `${schedule}\t${user}\t${command}`;
+const HEALTHY_CRONTAB = [
+  'MAILTO=""',
+  "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/syno/sbin:/usr/syno/bin:/usr/local/sbin:/usr/local/bin",
+  crontabLine("*/5 * * * *", "root", "/volume1/docker/care-erp-github/recover-guard.sh >> /volume1/docker/care-deploy-logs/recover-guard.log 2>&1"),
+  crontabLine("45 2 * * *", "root", "/usr/syno/bin/synoschedtask --run id=16"),
+  "",
+].join("\n");
+
+/** `synoschedtask --get id=N`, verbatim in shape. */
+const HEALTHY_TASKS = {
+  1: [
+    "[Line 426] get status for task [1] failed. ",
+    "             User: [root]",
+    "               ID: [1]",
+    "             Name: [DSM Auto Update]",
+    "            State: [disabled]",
+    "            Owner: [root]",
+    "              App: [SYNO.Update Center]",
+    "          AppName: [Update Center]",
+    "             Type: [weekly]",
+    "     Days of week: [Sun,Thr]",
+    "       Start date: [0/0/0]",
+    "         Run time: [1]:[30]",
+    "     Next Trigger: [2026-11-29 01:30]",
+    "          CmdArgv: ['/usr/syno/sbin/synoupgrade' '--autoupdate']",
+    "          Command: [\\/u\\s\\r\\/s\\y\\n\\o\\/s\\b\\i\\n\\/s\\y\\n\\o\\u\\p\\g\\r\\a\\d\\e\\ \\-\\-\\a\\u\\t\\o\\u\\p\\d\\a\\t\\e]",
+    "",
+  ].join("\n"),
+  16: [
+    "               ID: [16]",
+    "             Name: [hope ERP nightly dump]",
+    "            State: [enabled]",
+    "            Owner: [root]",
+    "              App: [SYNO.SDS.TaskScheduler.Script]",
+    "          AppName: [#common:command_line#]",
+    "             Type: [daily]",
+    "       Start date: [0/0/0]",
+    "         Run time: [2]:[45]",
+    "     Next Trigger: [2026-11-27 02:45]",
+    "          CmdArgv: []",
+    "          Command: [docker exec hope_hospital_db \\",
+    "pg_dump -U postgres -d hospital_erp -Fc \\",
+    "> /volume1/docker/backups/postgres/hope/hope_erp_$(date +%F_%H-%M).dump]",
+    "",
+  ].join("\n"),
+};
+
+/** Counts, not layers: `docker system df` is never run by this gate, and the
+ *  numbers here are the box's measured ones (26 Nov evening, after #1460). */
+const lines = (n, make) => Array.from({ length: n }, (_, i) => make(i)).join("\n");
+const HEALTHY_DOCKER = {
+  images: lines(82, (i) => `img${String(i).padStart(3, "0")}`),
+  dangling: lines(2, (i) => `dang${i}`),
+  tags: [
+    "care-erp-github-api:latest",
+    "care-erp-github-web:latest",
+    "care-erp-github-api:rollback-20261126T184512Z",
+    "care-erp-github-web:rollback-20261126T184512Z",
+    "care-erp-github-api:rollback-20261125T211804Z",
+    "hope-hospital-api:latest",
+  ].join("\n"),
+  containers: lines(42, (i) => `ctr${String(i).padStart(3, "0")}`),
+  exited: lines(7, (i) => `exi${i}`),
+  volumes: lines(410, (i) => `vol${String(i).padStart(4, "0")}`),
+};
+// Task Scheduler blocks the box answers, rewritable per case by `seedTree`.
+let hostTasks = HEALTHY_TASKS;
+let hostDocker = HEALTHY_DOCKER;
+
 /** What an operator who has actually done the work records. Dates are relative
  *  to the frozen NOW so freshness is exercised, not assumed. */
 const HEALTHY_EVIDENCE = {
@@ -222,6 +307,10 @@ function write(rel, text) {
  *   sidecarLines — replacement `.meta` lines (the job's `bytes=` line is still appended)
  *   evidence     — replacement ops-evidence.json object (null to remove it)
  *   ledger       — filenames the migration ledger claims are applied
+ *   crontab      — replacement /etc/crontab text (null to make it unreadable)
+ *   tasks        — replacement `synoschedtask --get` block map, keyed by id
+ *   docker       — replacement census answers (null = docker did not answer)
+ *   cores        — names to write into the fake volume root, stamped `coreAgeDays`
  */
 function seedTree(knobs = {}) {
   const env = { ...ENV_TEMPLATE, ...(knobs.env ?? {}) };
@@ -235,6 +324,25 @@ function seedTree(knobs = {}) {
   write("migrations/20260101_a.sql", "CREATE TABLE public.thing (id int);\n");
   write("migrations/20260102_b.sql", "CREATE INDEX thing_id ON public.thing (id);\n");
   for (const [f, body] of Object.entries(knobs.emitSites ?? EMIT_SITES)) write(f, body);
+
+  // The host surfaces `scripts/host-posture.mjs` reads. The router answers the
+  // scheduler from `hostTasks`, which is reset here rather than passed in, so the
+  // 20 per-id probes a run makes all see one fixture.
+  hostTasks = knobs.tasks ?? HEALTHY_TASKS;
+  if (knobs.crontab === null) rmSync(path.join(root, HOST_DIR, "crontab"), { force: true });
+  else write(path.join(HOST_DIR, "crontab"), knobs.crontab ?? HEALTHY_CRONTAB);
+  write(path.join(HOST_DIR, "synoinfo.conf"), knobs.synoinfo ?? 'enable_pkg_autoupdate_all="no"\npkg_autoupdate_all="no"\npkg_autoupdate_important="no"\n');
+  mkdirSync(path.join(root, HOST_DIR, "volume1"), { recursive: true });
+  for (const c of knobs.cores ?? []) {
+    // Either a bare name (stamped `coreAgeDays`) or a [name, ageDays] pair, so one
+    // fixture can hold a crash from this month beside one from before the cut.
+    const [name, age] = Array.isArray(c) ? c : [c, knobs.coreAgeDays ?? 90];
+    const full = path.join(root, HOST_DIR, "volume1", name);
+    writeFileSync(full, "synthetic core bytes");
+    const when = new Date(NOW - age * 86_400_000);
+    utimesSync(full, when, when);
+  }
+  hostDocker = knobs.docker === null ? null : (knobs.docker ?? HEALTHY_DOCKER);
 
   artifactPath = path.join(backupDir, "caredeoghar_20261014_030000.sql.gz");
   writeFileSync(artifactPath, Buffer.from("synthetic gzip bytes"));
@@ -314,6 +422,22 @@ function router(over = {}) {
     // The money gate: every statement carries `financial-integrity:<id>` in a comment,
     // and the healthy box answers each with a marked zero row.
     "financial-integrity:": { stdout: "FI|0|\n" },
+    // The host posture rows. Same ordering rule as above — the more specific
+    // filter first, or the unfiltered answer is returned for the filtered call
+    // and every count reads the same.
+    "synoschedtask --get id=": (joined) => {
+      const id = Number(/id=(\d+)/.exec(joined)?.[1]);
+      const text = hostTasks[id];
+      // DSM exits non-zero with no block for an id that does not exist, which is
+      // how `collect()` distinguishes "no such task" from "empty task".
+      return text === undefined ? { code: 1, stdout: "" } : { stdout: text };
+    },
+    "docker images -q --filter": () => (hostDocker ? { stdout: hostDocker.dangling } : { code: 127, stdout: "", missing: true }),
+    "docker images -q": () => (hostDocker ? { stdout: hostDocker.images } : { code: 127, stdout: "", missing: true }),
+    "docker images --format": () => (hostDocker ? { stdout: hostDocker.tags } : { code: 127, stdout: "", missing: true }),
+    "docker ps -aq --filter": () => (hostDocker ? { stdout: hostDocker.exited } : { code: 127, stdout: "", missing: true }),
+    "docker ps -aq": () => (hostDocker ? { stdout: hostDocker.containers } : { code: 127, stdout: "", missing: true }),
+    "docker volume ls -q": () => (hostDocker ? { stdout: hostDocker.volumes } : { code: 127, stdout: "", missing: true }),
     ...over,
   };
   return (cmd, args) => {
@@ -333,7 +457,17 @@ function router(over = {}) {
 function makeCtx(extra = {}) {
   return makeContext({
     repo: root,
-    env: { BACKUP_DIR: backupDir, DATABASE_URL, ...(extra.env ?? {}) },
+    // The PREFLIGHT_* knobs pin the host surfaces scripts/host-posture.mjs reads to
+    // the seeded tree. Without them a run would read the machine it happens to sit
+    // on — and a GitHub runner has its own /etc/crontab, which is not this box.
+    env: {
+      BACKUP_DIR: backupDir,
+      DATABASE_URL,
+      PREFLIGHT_CRONTAB: path.join(root, HOST_DIR, "crontab"),
+      PREFLIGHT_SYNOINFO: path.join(root, HOST_DIR, "synoinfo.conf"),
+      PREFLIGHT_VOLUME_ROOT: path.join(root, HOST_DIR, "volume1"),
+      ...(extra.env ?? {}),
+    },
     exec: extra.exec ?? router(),
     statfs: extra.statfs ?? (() => ({ blocks: 1000, bavail: 400 })),
     now: () => NOW,
@@ -1657,5 +1791,115 @@ describe("L1–L6 — the DSM nightly dump lineages, each directory judged alone
     expect(row.status).toBe(NOT_APPLICABLE);
     expect(row.detail).toContain("/volume1/docker/backups/postgres/care");
     expect(report.verdict).toBe(READY);
+  });
+});
+
+describe("H1–H5 — the host rows: what this box will do to itself tonight", () => {
+  // These four rows exist because of a measured outage: DSM's own `DSM Auto Update`
+  // task rebooted the NAS at 01:30 on 2026-11-26 and the ERP stayed down until a
+  // person raised it at 02:44 IST. Nothing the gate read could have said so — every
+  // other check looks at the checkout, the database or the stack, and the reboot
+  // lived in /etc/crontab and in /usr/syno/bin/synoschedtask.
+  //
+  // The cases below are the real fixture, not a paraphrase: `Command:` arrives
+  // backslash-escaped with `CmdArgv: []`, so an implementation that trusted the
+  // escaped field alone would never match /synoupgrade/ — and every other test in
+  // this file pins the two knobs that keep a GitHub runner's own /etc/crontab out of
+  // the answer (see makeCtx).
+  test("H1 the control box answers PASS on all four, from measurements it names", () => {
+    const { by, report } = build();
+    for (const id of ["host.dsm_reboot_window", "host.night_tasks", "host.crash_cores", "host.data_root_census"]) {
+      expect(by[id].status, `${id}: ${by[id].detail}`).toBe(PASS);
+    }
+    // Each row has to say what it saw, or a PASS and an unexamined box look alike.
+    expect(by["host.dsm_reboot_window"].detail).toMatch(/none enabled/i);
+    expect(by["host.dsm_reboot_window"].detail).toMatch(/DSM Auto Update: disabled/);
+    expect(by["host.night_tasks"].detail).toMatch(/hope ERP nightly dump @daily 02:45/);
+    expect(by["host.crash_cores"].detail).toMatch(/no \*\.core/);
+    expect(by["host.data_root_census"].detail).toMatch(/82 images \(2 dangling\)/);
+    expect(by["host.data_root_census"].detail).toMatch(/3 rollback tag\(s\)/);
+    expect(by["host.data_root_census"].detail).toMatch(/7 exited of 42 containers/);
+    expect(report.verdict).toBe(READY);
+  });
+
+  test("H2 an enabled auto-update task is FAIL, names its next trigger, and blocks READY", () => {
+    const enabled = HEALTHY_TASKS[1].replace("State: [disabled]", "State: [enabled]");
+    const { by, report } = build({ tasks: { 1: enabled, 16: HEALTHY_TASKS[16] } });
+    const row = by["host.dsm_reboot_window"];
+    expect(row.status).toBe(FAIL);
+    expect(row.detail).toMatch(/DSM Auto Update is enabled/);
+    expect(row.detail).toMatch(/weekly Sun,Thr 01:30/);
+    expect(row.detail).toMatch(/next trigger 2026-11-29 01:30/);
+    expect(row.detail).toMatch(/synoupgrade --autoupdate/);
+    expect(row.remediation).toMatch(/Update & Restore/);
+    expect(report.verdict).toBe(NOT_READY);
+    expect(report.blocking.join("\n")).toContain("host.dsm_reboot_window");
+    // Non-critical by decision: this row tells the operator the box is unsafe to
+    // deploy onto; it must not also masquerade as a missing-evidence verdict.
+    expect(row.critical).toBe(false);
+    expect(renderText(report)).toMatch(/↳ .*Update & Restore/);
+  });
+
+  test("H2b package auto-update flags are reported, never invented", () => {
+    const { by } = build({
+      tasks: { 1: HEALTHY_TASKS[1].replace("State: [disabled]", "State: [enabled]"), 16: HEALTHY_TASKS[16] },
+      synoinfo: 'enable_pkg_autoupdate_all="yes"\npkg_autoupdate_all="yes"\npkg_autoupdate_important="no"\n',
+    });
+    expect(by["host.dsm_reboot_window"].detail).toMatch(/enable_pkg_autoupdate_all=yes, pkg_autoupdate_all=yes/);
+    expect(by["host.dsm_reboot_window"].detail).not.toMatch(/pkg_autoupdate_important=yes/);
+  });
+
+  test("H3 an image build scheduled inside the night band is FAIL — it is a measured stall cause", () => {
+    const { by, report } = build({
+      crontab: [
+        HEALTHY_CRONTAB.trimEnd(),
+        crontabLine("0 3 * * *", "root", "/usr/local/bin/docker build -t care-erp /volume1/docker/care-erp-github"),
+        "",
+      ].join("\n"),
+    });
+    const row = by["host.night_tasks"];
+    expect(row.status).toBe(FAIL);
+    expect(row.detail).toMatch(/scheduled IMAGE BUILD\(s\) inside the band/);
+    expect(row.remediation).toMatch(/stalled daemon/);
+    expect(report.verdict).toBe(NOT_READY);
+  });
+
+  test("H4 a core dump written this month is FAIL: the box has been crashing", () => {
+    const { by, report } = build({ cores: [["@node.synology_r1000.core.gz", 11], ["@Orthanc.synology_r1000.core.gz", 120]] });
+    const row = by["host.crash_cores"];
+    expect(row.status).toBe(FAIL);
+    expect(row.detail).toMatch(/2 core dump\(s\)/);
+    expect(row.detail).toMatch(/newest node 11\.0 days ago/);
+    expect(row.detail).toMatch(/1 written inside 30 days/);
+    expect(row.remediation).toMatch(/operator's call/);
+    expect(report.verdict).toBe(NOT_READY);
+  });
+
+  test("H4b a box whose crashes all predate the cut is PASS, not a clean bill either way", () => {
+    const { by } = build({ cores: [["@node.synology_r1000.core.gz", 45]] });
+    expect(by["host.crash_cores"].status).toBe(PASS);
+    expect(by["host.crash_cores"].detail).toMatch(/1 core dump\(s\)/);
+    expect(by["host.crash_cores"].detail).toMatch(/0 written inside 30 days/);
+  });
+
+  test("H5 a box with no DSM at all is four UNKNOWNs, and READY is still reachable", () => {
+    // The laptop and CI case, and the one that decides whether this whole leg is
+    // usable: host facts are unreadable off the NAS, so they must report unknown
+    // WITHOUT holding the deployment verdict hostage. Four UNKNOWNs that are not
+    // critical leave READY intact; four FAILs would stop every deploy on a box that
+    // has nothing to do with this one.
+    const { by, report } = build(
+      { crontab: null, tasks: {}, docker: null },
+      {},
+      { env: { PREFLIGHT_VOLUME_ROOT: path.join(root, "no-such-volume") } },
+    );
+    for (const id of ["host.dsm_reboot_window", "host.night_tasks", "host.crash_cores", "host.data_root_census"]) {
+      expect(by[id].status, `${id}: ${by[id].detail}`).toBe(UNKNOWN);
+      expect(by[id].critical, `${id} must not be critical`).toBe(false);
+    }
+    expect(by["host.data_root_census"].detail).toMatch(/docker did not answer/);
+    expect(by["host.data_root_census"].remediation).toMatch(/system df/);
+    expect(report.verdict).toBe(READY);
+    expect(report.counts.UNKNOWN).toBe(4);
   });
 });

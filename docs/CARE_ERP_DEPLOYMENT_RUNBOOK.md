@@ -138,6 +138,100 @@ Two environment caveats, both deliberate:
   Override the expected names with `CARE_COMPOSE_PROJECT` / `CARE_DB_VOLUME` if a box
   ever legitimately differs — never by editing the constants.
 
+### 1a-i. The four `host.*` rows — what this box will do to itself tonight
+
+Every other row asks about the repository, the database or the stack. These four ask
+about the machine, and they were written because of a measured outage:
+
+```
+2026-11-26  01:40:25  DSM rewrote its own /etc/VERSION
+            01:49:12  the box booted
+            01:52:17  dockerd answered
+            02:20     the four ERP containers were still `exited`
+            02:44 IST a person with a root shell raised them
+```
+
+The cause is printed by a tool nothing in this repository ran:
+
+```
+$ /usr/syno/bin/synoschedtask --get id=1
+             Name: [DSM Auto Update]      State: [enabled]      Type: [weekly]
+     Days of week: [Sun,Thr]              Run time: [1]:[30]
+     Next Trigger: [2026-11-29 01:30]
+          CmdArgv: ['/usr/syno/sbin/synoupgrade' '--autoupdate']
+```
+
+That trigger fires in the same window every deploy of this project has ever used.
+
+| Row | What it reads | What makes it FAIL |
+|---|---|---|
+| `host.dsm_reboot_window` | `synoschedtask --get id=1…20` plus every `/etc/crontab` line | an **enabled** reboot-capable task (`synoupgrade`, `--autoupdate`, `reboot`, `shutdown`) or a crontab line that runs one directly. Package auto-update flags from `/etc/synoinfo.conf` are named on the same line |
+| `host.night_tasks` | the same two schedulers, merged so a crontab line and its task block count once | a scheduled **image build** inside 00:00–06:00, or a root crontab job whose script is world-writable. Otherwise it enumerates: what fires at night, what runs all night as a probe, what deletes data, what exists but is disabled |
+| `host.crash_cores` | a readdir + stat of the volume root — no `du`, no `find`, nothing under `/volume1/@docker` | any `*.core.gz` newer than `PREFLIGHT_CORE_MAX_AGE_DAYS` (30). A core is a process that died, not a log line |
+| `host.data_root_census` | counts from `docker images/ps/volume ls` only. **`docker system df` is never run** — that walk is a measured stall cause here (2026-11-22: 69 dockerd threads in D; 2026-11-26: 854) | only its own measured ceilings: 20 dangling images, 10 rollback tags, 10 exited containers |
+
+All four are **non-critical**: a laptop has no `/etc/crontab` and no `synoschedtask`, so
+they answer UNKNOWN there and leave the verdict alone. `host.data_root_census` reads
+UNKNOWN rather than reporting `0 images` when docker does not answer — the same lie that
+let a watchdog print "healthy" for 45 dead minutes. The census is also useful at 21:00
+with no deploy in mind, so the same code runs standalone:
+
+```sh
+node scripts/host-posture.mjs          # the census, as text
+node scripts/host-posture.mjs --json   # machine-readable
+```
+
+**What the rows said on the box, measured 2026-11-26 evening.** They are FAIL/FAIL/FAIL/PASS
+there, and each one is a decision for a person, not a repair this gate may make:
+
+* **Item 1 — stop DSM rebooting on its own schedule.** DSM Control Panel → *Update &
+  Restore* → set DSM updates to notify-only, and clear package auto-update for
+  Container Manager (`enable_pkg_autoupdate_all=yes`, `pkg_autoupdate_all=yes` are both on).
+  Re-read `synoschedtask --get id=1` afterwards and confirm `State: [disabled]`.
+  **The backup tasks are separate entries — do not disable those by mistake.**
+* **Item 3 — take `/volume1/@docker` out of DSM's indexing path.** `/volume1/@docker` is
+  `drwx--x---` and `is_share=no`, so it is not a share to un-check; the walkers are
+  package indexers on `/volume1` itself — measured running: `synoelasticd` (Synology
+  Drive), `synofoto-thumbnail-provider` (Photos), `cloud-vmtouchd`. The evidence they are
+  worth excluding is the crash set: 47 root-owned core dumps, 2.51 GiB, including
+  `synocontentextr` on 15 Nov — the content extractor dying while reading this volume.
+  Exclude the volume from Indexing/Photos/Drive in the DSM UI; that is a package screen,
+  not a repository change.
+* **Item 5 — name the night.** Nine Task Scheduler entries exist **disabled** (every
+  SnapshotReplication and HyperBackup job among them), so a census built from enabled
+  jobs alone would have hidden them; `/etc/crontab` writes a `synoschedtask --run id=N`
+  line only for enabled tasks, which is why the tool probes ids 1–20 rather than trusting
+  the crontab's list. Enabled in the band: the two nightly dumps (02:15 care, 02:45 hope,
+  each with its own `find … -mtime +60 -delete` retention), a 03:25 Thursday security
+  scan, and the telrad backup at 05:00. All-night probes: `container-watchdog.sh` and
+  `recover-guard.sh` (*/5 min, root), `docker-daemon-probe.sh` (*/5 min, `abinash`) and
+  `nas-io-monitor/probe.sh` (every 5 min 00:00–23:55). Two of those four were opened and
+  read rather than assumed: `container-watchdog.sh` logs an *unhealthy* container and
+  deliberately does not restart it, and `docker-daemon-probe.sh` only appends to a log.
+* **Item 6 — the data root is a measurement, not a to-do.** It is smaller than it was:
+  123 images / 20 dangling on 26 Nov morning, **82 / 2** by the evening, because
+  `deploy-synology.sh`'s own post-build prune (#1460) went live. The cleanup that remains
+  is `scripts/nas-prune-dangling.sh`, and it stays a human decision: it refuses to run
+  while the ERP is unhealthy, never names a volume, and needs a verified backup in front
+  of it. This row reports the census; it never prunes.
+* **Item 4 — building images on the box is not fixed here, and pretending otherwise
+  would be worse.** The measured association is direct: the 26 Nov 01:52 dockerd stall
+  began during an image build, and `host.night_tasks` will now FAIL on a *scheduled*
+  build so nobody adds one by accident. Removing the build itself is a change of
+  architecture, not of configuration — the checkout would have to stop being the runtime
+  directory, which needs an image source (a registry the NAS pulls from, or artifacts
+  from CI) and credentials only the owner can create. Scope, in the order it has to
+  happen: (a) choose and create the registry, (b) publish `api`/`web`/`schema-verify`
+  images to it from CI, (c) a deploy becomes `git fetch` + `docker pull` +
+  `compose up -d`, which also deletes the prune problem above. Every step needs a
+  decision and a secret from a person; nothing in this repository can make either.
+* **One finding that is neither a row nor a decision.** `/etc/crontab` runs
+  `/volume1/docker/care-studio/nightly-backup.sh` as **root at 02:00**, and that file is
+  `-rwxrwxrwx` owned by `abinash`. Anyone with a shell on the NAS therefore owns the
+  02:00 root job, and the script itself does `rsync --delete` and copies a `.env` into
+  its destination. `host.night_tasks` FAILs on exactly this shape (root job + world-writable
+  script); the fix is `chmod 750` and a second look at where that `.env` lands.
+
 ## 1. Standard deploy (automated)
 The repo ships `deploy-synology.sh`, which does exactly:
 ```sh
@@ -436,7 +530,7 @@ cd /volume1/docker/care-erp-github/care-on-synology1
 
 | # | Step | Command | Stop the deploy if |
 |---|---|---|---|
-| 1 | Pre-deployment checks | `node scripts/ops-preflight.mjs` (all 28 checks; the four below are the ones a deploy most often fails on. One of the 28, `hope.route`, answers NOT_APPLICABLE unless you set `PREFLIGHT_CHECK_HOPE_ROUTE=1` — see §14a for why a pre-launch peer's network is opt-in) · `df -h /volume1` · `docker compose config --quiet` · `node scripts/check-migration-order.cjs` · `node scripts/check-env-secrets.mjs --file .env` · `node scripts/financial-integrity.mjs` | the preflight says `NOT_READY`, disk is under 10 % free, compose cannot interpolate its own variables, the migration order gate reports a violation, a guarded secret is weak, or a money invariant disagrees with its own rows (`financial.money_identity`, `financial.day_close_identity` — see §6b). `INSUFFICIENT_EVIDENCE` is not a green light either — it means a critical check could not be run, most often the restore proof or a money check with no reachable database |
+| 1 | Pre-deployment checks | `node scripts/ops-preflight.mjs` (all 32 checks; the four below are the ones a deploy most often fails on. One of the 32, `hope.route`, answers NOT_APPLICABLE unless you set `PREFLIGHT_CHECK_HOPE_ROUTE=1` — see §14a for why a pre-launch peer's network is opt-in) · `df -h /volume1` · `docker compose config --quiet` · `node scripts/check-migration-order.cjs` · `node scripts/check-env-secrets.mjs --file .env` · `node scripts/financial-integrity.mjs` | the preflight says `NOT_READY`, disk is under 10 % free, compose cannot interpolate its own variables, the migration order gate reports a violation, a guarded secret is weak, or a money invariant disagrees with its own rows (`financial.money_identity`, `financial.day_close_identity` — see §6b). `INSUFFICIENT_EVIDENCE` is not a green light either — it means a critical check could not be run, most often the restore proof or a money check with no reachable database |
 | 2 | Git revision verification | `git fetch origin main` · `git rev-parse origin/main` · `git log --name-only --diff-filter=A $(cat .git-deployed 2>/dev/null \|\| echo HEAD)..origin/main -- migrations/*.sql lib/db/drizzle/` | the SHA you are about to deploy is not the one you reviewed, or a new SQL file appeared that nobody read. Record the SHA: `echo "<sha>" > .git-deployed` after step 9 passes |
 | 3 | Database backup, then prove it restores | `bash scripts/synology-nas-backup.sh` · `bash scripts/verify-backup-restore.sh /volume1/backups/caredeoghar` | either exits non-zero. `verify-backup-restore.sh` restores the real artifact into a **throwaway** container with `ON_ERROR_STOP=1`, refuses a dump that is not schema-complete, and fails if `patients` or `bills` landed empty — that is the only evidence that counts, because `deploy-synology.sh` takes **no** backup itself (§10.3) and the next step resets the working tree and recreates every container. If the artifact is encrypted, pass the passphrase through the environment — never on the command line. Full procedure, including the before/after proof that production was not touched: `docs/CARE_ERP_CLINIC_READINESS_CHECKS.md` §B |
 | 4 | Historical migration-ledger audit | `docker compose run --rm --no-deps schema-verify node scripts/audit-migration-ledger.mjs --json=output/ledger-audit-$(date +%F).json` | it prints any `RECORDED_BUT_ABSENT`, `CRITICAL_TABLE_MISSING` or `CRITICAL_COLUMN_MISSING`. This is the step that finds a migration the ledger recorded as applied but Postgres never finished — the condition #955 prevents but cannot undo. It is read-only by construction (`default_transaction_read_only=on`, `SELECT`/`SHOW` only). See `docs/MIGRATION_LEDGER_AUDIT.md`, and `docs/CARE_ERP_CLINIC_READINESS_CHECKS.md` §A for the target-verification pre-flight and how to read each finding |
