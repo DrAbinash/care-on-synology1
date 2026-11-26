@@ -27,11 +27,13 @@ import {
   carriedAccessionWrite,
 } from "./accessionProvenance";
 import { calculateMatchScore, normalizeAccessionKey, type DicomInput } from "./matchingEngine";
+import { isNonExamBillLine, preferExamBillLines } from "./nonExamBillLines";
 import { isApprovedMatchDecision, pickUniqueRow } from "../radiologyIdentity";
 import { billLinkPoolModalityCondition } from "./mwlReturnLegSql";
 import {
   NAME_REFERRAL_AUTO_DAY_RADIUS,
   capNameReferralAutoScore,
+  nameReferralAutoLinkPool,
   rankBillCandidate,
   selectUniqueNameReferralAutoLink,
   studyDateSearchWindow,
@@ -61,10 +63,19 @@ const ROW_NOT_FOUND = "worklist row not found";
 const AUTO_LINK_UNIQUE_GAP = 20;
 
 export function selectUniqueAutoLinkCandidate(
-  candidates: Array<{ studyId: number; points: number; score: string }>,
+  candidates: Array<{
+    studyId: number;
+    points: number;
+    score: string;
+    /** Booked add-on line (`MRI CONTRAST`, `PEN DRIVE`): set aside, not removed. */
+    nonExamBillLine?: boolean;
+  }>,
   minGap = AUTO_LINK_UNIQUE_GAP,
 ): { studyId: number; points: number; score: string } | null {
-  const eligible = [...candidates].sort((a, b) => b.points - a.points);
+  const eligible = preferExamBillLines(
+    candidates,
+    (c) => c.nonExamBillLine === true,
+  ).sort((a, b) => b.points - a.points);
   if (eligible.length === 0) return null;
   if (eligible.length === 1) return eligible[0]!;
   const top = eligible[0]!;
@@ -113,6 +124,9 @@ type StudyJoinRow = {
   age: string;
   sex: string | null;
   testName: string;
+  // Not the name: `MRI CONTRAST` and `MRI NECK (PLAIN WITH CONTRAST)` are both
+  // real rows and only one of them is a booked add-on. See nonExamBillLines.ts.
+  testCode: string;
   billNumber: string | null;
   billCreatedAt: Date | null;
 };
@@ -175,6 +189,7 @@ const studySelect = {
   age: sql<string>`concat(${patientsTable.ageValue}, ' ', ${patientsTable.ageUnit})`,
   sex: patientsTable.gender,
   testName: testsTable.name,
+  testCode: testsTable.code,
   billNumber: billsTable.billNumber,
   billCreatedAt: billsTable.createdAt,
 };
@@ -386,7 +401,12 @@ async function attemptAutoLink(
       .orderBy(desc(radiologyStudiesTable.createdAt))
       .limit(50);
 
-    const eligible: { studyId: number; points: number; score: string }[] = [];
+    const eligible: Array<{
+      studyId: number;
+      points: number;
+      score: string;
+      nonExamBillLine: boolean;
+    }> = [];
     for (const s of studies as StudyJoinRow[]) {
       const match = calculateMatchScore(dicomInput, {
         id: s.id,
@@ -404,7 +424,12 @@ async function attemptAutoLink(
       });
       if (match.score === "RED") continue;
       if (match.points < AUTO_LINK_MIN_POINTS) continue;
-      eligible.push({ studyId: s.id, points: match.points, score: match.score });
+      eligible.push({
+        studyId: s.id,
+        points: match.points,
+        score: match.score,
+        nonExamBillLine: isNonExamBillLine(s.testCode),
+      });
     }
 
     const best = selectUniqueAutoLinkCandidate(eligible);
@@ -484,6 +509,7 @@ async function attemptAutoLink(
         age: String(s.age || ""),
         sex: s.sex,
         testName: s.testName,
+        testCode: s.testCode,
         modality: s.modality,
         accessionNumber: s.accessionNumber,
         billNumber: s.billNumber,
@@ -497,7 +523,11 @@ async function attemptAutoLink(
 
   const nameBest = selectUniqueNameReferralAutoLink(ranked);
   if (!nameBest) {
-    const eligibleCount = ranked.filter((r) => r.autoLinkEligible).length;
+    // Counted on the pool the selector chose from, not on every eligible row: a
+    // film with one examination and one booked add-on has an unambiguous answer,
+    // and telling the operator it is ambiguous is what sends them to Match Center
+    // to resolve a tie that does not exist.
+    const eligibleCount = nameReferralAutoLinkPool(ranked).length;
     return {
       linked: false,
       reason:

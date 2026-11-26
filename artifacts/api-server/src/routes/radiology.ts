@@ -3287,6 +3287,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
       age: sql`concat(${patientsTable.ageValue}, ' ', ${patientsTable.ageUnit})`,
       sex: patientsTable.gender,
       testName: testsTable.name,
+      testCode: testsTable.code,
       billNumber: billsTable.billNumber,
       billCreatedAt: billsTable.createdAt,
     };
@@ -3335,6 +3336,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         age: String(s.age || ""),
         sex: s.sex as string | null,
         testName: s.testName,
+        testCode: s.testCode,
         modality: s.modality,
         accessionNumber: s.accessionNumber,
         billNumber: s.billNumber as string | null,
@@ -3364,6 +3366,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         billCreatedAt: rank.billCreatedAt,
         minutesFromArrival: rank.minutesFromArrival,
         examRegionMatch: rank.examRegionMatch,
+        nonExamBillLine: rank.nonExamBillLine,
       };
     });
 
@@ -3374,6 +3377,12 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         const bs = b.suggestable && b.lane === "name_referral" ? 1 : 0;
         if (bs !== as) return bs - as;
       }
+      // A booked add-on line reads below every examination, so the primary entry
+      // is what the operator sees first. The same rule decides the auto-link pool
+      // (lib/pacs/nonExamBillLines.ts): one film, two 90/GREEN lines, and the
+      // screen and the matcher must not disagree about which one is the study.
+      // Ordering only — the add-on stays listed, and linkable.
+      if (a.nonExamBillLine !== b.nonExamBillLine) return a.nonExamBillLine ? 1 : -1;
       if (b.matchPoints !== a.matchPoints) return b.matchPoints - a.matchPoints;
       return arrivalProximityTiebreak(a, b);
     });
@@ -3393,6 +3402,7 @@ radiologyRouter.get("/pacs-worklist/:id/matching-candidates", async (req, res) =
         billCreatedAt: c.billCreatedAt,
         minutesFromArrival: c.minutesFromArrival,
         examRegionMatch: c.examRegionMatch,
+        nonExamBillLine: c.nonExamBillLine,
       })),
       5,
     );
