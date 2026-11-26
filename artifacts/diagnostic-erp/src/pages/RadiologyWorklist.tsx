@@ -830,6 +830,14 @@ export default function RadiologyWorklist() {
     setDateTo(to);
     setDateWindowExplicit(true);
   }
+  // A typed patient name is an archive lookup, not "today's work", so the
+  // implicit two-day few-clicks window must not veto it. Measured 2026-11-26:
+  // searching PUNAM on the MRI queue returned 0 rows because her newest MRI sat
+  // four days outside a window the page had set for itself. A window the
+  // operator actually chose (preset or typed) is a decision and still wins.
+  const windowSuppressedBySearch = search.trim() !== "" && !dateWindowExplicit;
+  const effectiveDateFrom = windowSuppressedBySearch ? "" : dateFrom;
+  const effectiveDateTo = windowSuppressedBySearch ? "" : dateTo;
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
   const [showSentinel, setShowSentinel] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
@@ -877,8 +885,8 @@ export default function RadiologyWorklist() {
   const overnightMode = aiDraftFilter === "overnight";
   const includeOrthanc = shouldIncludeOrthanc({
     enabled: searchOrthanc,
-    dateFrom,
-    dateTo,
+    dateFrom: effectiveDateFrom,
+    dateTo: effectiveDateTo,
     search,
     windowExplicit: dateWindowExplicit,
   });
@@ -888,8 +896,8 @@ export default function RadiologyWorklist() {
     modality: modalityFilter,
     status: statusFilter,
     search: search.trim(),
-    dateFrom,
-    dateTo,
+    dateFrom: effectiveDateFrom,
+    dateTo: effectiveDateTo,
     orthanc: includeOrthanc,
   };
 
@@ -901,8 +909,8 @@ export default function RadiologyWorklist() {
         modality: modalityFilter !== "all" ? modalityFilter : undefined,
         status: statusFilter !== "all" ? statusFilter : undefined,
         search: search.trim() || undefined,
-        dateFrom: dateFrom || undefined,
-        dateTo: dateTo || undefined,
+        dateFrom: effectiveDateFrom || undefined,
+        dateTo: effectiveDateTo || undefined,
         orthanc: includeOrthanc,
       });
       // No console output here, deliberately: the 30s poll runs in production
@@ -1216,8 +1224,8 @@ export default function RadiologyWorklist() {
 
     // Date filter uses DICOM study scan date (studyDate), not ERP received time.
     if (!overnightMode || overnightAgeChip === "custom") {
-      if (dateFrom || dateTo) {
-        if (!studyDateInRange(e.studyDate, e.createdAt, dateFrom, dateTo)) return false;
+      if (effectiveDateFrom || effectiveDateTo) {
+        if (!studyDateInRange(e.studyDate, e.createdAt, effectiveDateFrom, effectiveDateTo)) return false;
       }
     }
 
@@ -1366,6 +1374,23 @@ export default function RadiologyWorklist() {
   const trulyEmpty = entries.length === 0 && !isLoading;
   const filteredEmpty = entries.length > 0 && tableRows.length === 0;
   const unlinkedPacsCount = entries.filter((e) => e.studyId == null).length;
+
+  // A zero row count is a filter result, not a fault. The text here used to read
+  // "Check auth token / filters above" for every zero — a real 401 already gets
+  // its own red panel above, so the sentence only ever sent the operator hunting
+  // a token while a quiet two-day window was the actual cause (measured
+  // 2026-11-26: one patient's name on the MRI queue = 0 rows, the same name
+  // without the window = 5). Say what is filtering and what to widen.
+  const activeSearchText = search.trim();
+  const activeWindowLabel = windowSuppressedBySearch
+    ? "all dates (the default window pauses while you search)"
+    : effectiveDateFrom || effectiveDateTo
+      ? `${effectiveDateFrom || "the beginning"} to ${effectiveDateTo || "today"}`
+      : "all dates";
+  const emptyStateReason =
+    (countData?.totalRows ?? 0) === 0
+      ? "The radiology_worklist table is empty. Push a study via your DICOM agent / Conquest PACS to see entries here."
+      : `${activeSearchText ? `No study matches "${activeSearchText}"` : "No study matches the current filters"} — ${modalityFilter === "all" ? "all modalities" : `${modalityFilter} only`}, ${activeWindowLabel}. ${countData?.totalRows} studies exist in the database, so nothing failed: widen the dates or modality, or tick "Search Orthanc archive".`;
 
   async function autoLinkUnlinkedBills() {
     const ids = entries.filter((e) => e.studyId == null && e.id > 0).map((e) => e.id).slice(0, 80);
@@ -1573,6 +1598,85 @@ export default function RadiologyWorklist() {
                   onChange={(e) => setSearchInput(e.target.value)}
                 />
               </div>
+              {/* The date window sits with the search box it scopes. It used to be
+                  the last item in a flex-nowrap toolbar, so the control that decides
+                  which days exist was the first thing pushed off-screen. */}
+              <div className="flex items-center gap-1 shrink-0" data-testid="worklist-quick-date-presets">
+                {quickDatePresets().map((p) => {
+                  // A paused window is shown as unpressed: the chip would otherwise
+                  // claim the list is narrowed to two days while it is showing all of them.
+                  const active =
+                    !windowSuppressedBySearch &&
+                    activeDatePresetLabel(dateFrom, dateTo) === p.label;
+                  return (
+                    <Button
+                      key={p.label}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "outline"}
+                      className="h-7 text-[11px] px-2"
+                      aria-pressed={active}
+                      onClick={() => setDatePreset(p.from(), p.to())}
+                    >
+                      {p.label}
+                    </Button>
+                  );
+                })}
+              </div>
+
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="h-7 px-2 text-[11px] gap-1 shrink-0">
+                    <CalendarDays className="h-3 w-3" />
+                    {windowSuppressedBySearch
+                      ? "All dates"
+                      : effectiveDateFrom || effectiveDateTo
+                        ? `${effectiveDateFrom ? effectiveDateFrom.slice(5) : "…"}→${effectiveDateTo ? effectiveDateTo.slice(5) : "…"}`
+                        : "Dates"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-auto p-2">
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="date"
+                      value={dateFrom}
+                      onChange={(e) => { setDateFrom(e.target.value); setDateWindowExplicit(true); }}
+                      className="h-7 w-[118px] text-xs"
+                    />
+                    <span className="text-muted-foreground text-[10px]">→</span>
+                    <Input
+                      type="date"
+                      value={dateTo}
+                      onChange={(e) => { setDateTo(e.target.value); setDateWindowExplicit(true); }}
+                      className="h-7 w-[118px] text-xs"
+                    />
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {DATE_PRESETS.map((p) => (
+                      <Button
+                        key={p.label}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-[10px] px-1.5"
+                        onClick={() => setDatePreset(p.from(), p.to())}
+                      >
+                        {p.label}
+                      </Button>
+                    ))}
+                  </div>
+                  <label className="mt-2 flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={searchOrthanc}
+                      onChange={(e) => setSearchOrthanc(e.target.checked)}
+                      className="h-3 w-3"
+                      data-testid="search-orthanc-archive"
+                    />
+                    Search Orthanc archive (back dates)
+                  </label>
+                </PopoverContent>
+              </Popover>
               <Select value={statusFilter} onValueChange={setStatusFilter}>
                 <SelectTrigger className="h-7 w-[118px] text-xs">
                   <Filter className="h-3 w-3 mr-1 text-muted-foreground" />
@@ -1683,7 +1787,7 @@ export default function RadiologyWorklist() {
                   </Button>
                 </PopoverContent>
               </Popover>
-              {(statusFilter !== "all" || modalityFilter !== "all" || lockFilter !== "all" || aiDraftFilter !== "all" || aiComposeFilter !== "all" || sortAiCompose || overnightAgeChip !== "last_24h" || overnightStatusChip !== "all" || search || dateFrom || dateTo) && (
+              {(statusFilter !== "all" || modalityFilter !== "all" || lockFilter !== "all" || aiDraftFilter !== "all" || aiComposeFilter !== "all" || sortAiCompose || overnightAgeChip !== "last_24h" || overnightStatusChip !== "all" || search || effectiveDateFrom || effectiveDateTo) && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -1706,87 +1810,12 @@ export default function RadiologyWorklist() {
                     setOvernightStatusChip("all");
                     setDateFrom("");
                     setDateTo("");
+                    setDateWindowExplicit(false);
                   }}
                 >
                   Clear
                 </Button>
               )}
-
-              {/* The two windows the day actually turns on sit outside the popover,
-                  so they cost one click. Every other preset, and the raw pickers,
-                  stay in the Dates popover below — this is an addition, not a move.
-                  A chip lights up when the list is already showing that window,
-                  including when the same pair was typed by hand. */}
-              <div className="ml-auto flex items-center gap-1 shrink-0" data-testid="worklist-quick-date-presets">
-                {quickDatePresets().map((p) => {
-                  const active = activeDatePresetLabel(dateFrom, dateTo) === p.label;
-                  return (
-                    <Button
-                      key={p.label}
-                      type="button"
-                      size="sm"
-                      variant={active ? "secondary" : "outline"}
-                      className="h-7 text-[11px] px-2"
-                      aria-pressed={active}
-                      onClick={() => setDatePreset(p.from(), p.to())}
-                    >
-                      {p.label}
-                    </Button>
-                  );
-                })}
-              </div>
-
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button variant="outline" size="sm" className="h-7 px-2 text-[11px] gap-1 shrink-0">
-                    <CalendarDays className="h-3 w-3" />
-                    {dateFrom || dateTo
-                      ? `${dateFrom ? dateFrom.slice(5) : "…"}→${dateTo ? dateTo.slice(5) : "…"}`
-                      : "Dates"}
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-auto p-2">
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      type="date"
-                      value={dateFrom}
-                      onChange={(e) => { setDateFrom(e.target.value); setDateWindowExplicit(true); }}
-                      className="h-7 w-[118px] text-xs"
-                    />
-                    <span className="text-muted-foreground text-[10px]">→</span>
-                    <Input
-                      type="date"
-                      value={dateTo}
-                      onChange={(e) => { setDateTo(e.target.value); setDateWindowExplicit(true); }}
-                      className="h-7 w-[118px] text-xs"
-                    />
-                  </div>
-                  <div className="mt-2 flex flex-wrap gap-1">
-                    {DATE_PRESETS.map((p) => (
-                      <Button
-                        key={p.label}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 text-[10px] px-1.5"
-                        onClick={() => setDatePreset(p.from(), p.to())}
-                      >
-                        {p.label}
-                      </Button>
-                    ))}
-                  </div>
-                  <label className="mt-2 flex items-center gap-1.5 text-[10px] text-muted-foreground cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={searchOrthanc}
-                      onChange={(e) => setSearchOrthanc(e.target.checked)}
-                      className="h-3 w-3"
-                      data-testid="search-orthanc-archive"
-                    />
-                    Search Orthanc archive (back dates)
-                  </label>
-                </PopoverContent>
-              </Popover>
 
               {Object.entries(STATUS_CONFIG).map(([key, cfg]) => {
                 const count = entries.filter((e) => e.status === key).length;
@@ -1964,12 +1993,7 @@ export default function RadiologyWorklist() {
               <div className="flex flex-col items-center justify-center flex-1 py-16 gap-3 text-muted-foreground">
                 <ScanSearch className="h-12 w-12" />
                 <p className="text-base font-semibold">No PACS studies found</p>
-                <p className="text-sm max-w-md text-center">
-                  {(countData?.totalRows ?? 0) === 0
-                    ? "The radiology_worklist table is empty. Push a study via your DICOM agent / Conquest PACS to see entries here."
-                    : `DB has ${countData?.totalRows} rows but API returned 0. Check auth token / filters above.`
-                  }
-                </p>
+                <p className="text-sm max-w-md text-center">{emptyStateReason}</p>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1986,10 +2010,14 @@ export default function RadiologyWorklist() {
                 <p className="text-xs">
                   {entries.length} loaded
                   {countData?.totalRows != null ? ` · ${countData.totalRows} total in database` : ""}.
-                  {includeOrthanc ? " Orthanc archive included." : ""}
-                  {" "}Try clearing search, widening dates, or enabling Orthanc archive.
+                  Showing {modalityFilter === "all" ? "all modalities" : `${modalityFilter} only`} over{" "}
+                  {activeWindowLabel}
+                  {activeSearchText ? ` for "${activeSearchText}"` : ""}.{" "}
+                  {includeOrthanc
+                    ? " Orthanc archive included."
+                    : " Orthanc archive not searched — tick it under Dates for back dates."}
                 </p>
-                <Button variant="outline" size="sm" className="mt-2" onClick={() => { setSearch(""); setSearchInput(""); setStatusFilter("all"); setModalityFilter("all"); setLockFilter("all"); setAiDraftFilter("all"); setAiComposeFilter("all"); setSortAiCompose(false); setOvernightAgeChip("last_24h"); setOvernightStatusChip("all"); setDateFrom(""); setDateTo(""); }}>
+                <Button variant="outline" size="sm" className="mt-2" onClick={() => { setSearch(""); setSearchInput(""); setStatusFilter("all"); setModalityFilter("all"); setLockFilter("all"); setAiDraftFilter("all"); setAiComposeFilter("all"); setSortAiCompose(false); setOvernightAgeChip("last_24h"); setOvernightStatusChip("all"); setDateFrom(""); setDateTo(""); setDateWindowExplicit(false); }}>
                   Clear All Filters
                 </Button>
               </div>
