@@ -16,8 +16,10 @@
  *   `__acute__` → underline   (changed — it used to duplicate bold)
  *
  * Changing `__` matters for existing text, so it was measured rather than assumed:
- * no `__word__` run exists in the shipped report content, the composer's seed
- * migrations, or the ERP's own source, and the composer STRIPS both shapes from a
+ * no `__…__` run reaches a renderer anywhere — 0 hits in the composer's `.sql` seed
+ * migrations, and every non-test occurrence in the repo's own source is a code
+ * identifier (`__global__`, `__proto__`, `__all__`) or a comment, never a field
+ * value — and the composer STRIPS both shapes from a
  * model draft before it can reach a report (`reportComposer/types.ts:EMPHASIS_RE`),
  * so no stored or model-authored text carries either mark in production. A radiologist
  * who typed `__…__` meaning bold gets an underline instead, which is the same
