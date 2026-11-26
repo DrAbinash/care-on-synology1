@@ -310,6 +310,14 @@ export async function fireRadiologyJobTick(opts: {
   return fireOvernightAiTick(opts);
 }
 
+/**
+ * The re-entrancy latch is owned here, in a `finally` every exit passes
+ * through. It used to sit inside the drain body, whose operator-paused and
+ * fail-closed returns leave through a `try` that has only a `catch` — so the
+ * flag stayed true for the life of the process, every later tick answered
+ * "in_flight" before stamping the heartbeat, and a paused lane read as a dead
+ * worker that un-pausing could not revive.
+ */
 export async function fireOvernightAiTick(opts: {
   canary?: boolean;
   jobId?: number;
@@ -322,6 +330,21 @@ export async function fireOvernightAiTick(opts: {
     return { requeuedStale: 0, ran: [], skipped: "in_flight" };
   }
   overnightAiTickInFlight = true;
+  try {
+    return await overnightAiTickOnce(opts);
+  } finally {
+    overnightAiTickInFlight = false;
+  }
+}
+
+async function overnightAiTickOnce(opts: {
+  canary?: boolean;
+  jobId?: number;
+}): Promise<{
+  requeuedStale: number;
+  ran: Array<{ id: number; operationType: string; outcome: string }>;
+  skipped?: string;
+}> {
   const peak = isClinicPeakHours();
   let aiMax = 1;
   let dueAi = 0;
@@ -414,8 +437,6 @@ export async function fireOvernightAiTick(opts: {
       error: err instanceof Error ? err.message : String(err),
     });
     throw err;
-  } finally {
-    overnightAiTickInFlight = false;
   }
 }
 
