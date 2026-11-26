@@ -1,9 +1,14 @@
-import { describe, it, expect } from "vitest";
-import { worstStatus, statusFromPersistedCheck, jobsComponentStatus, migrationsComponentStatus, type OpsStatus } from "./radiologyOpsHealth";
+import { describe, expect, it } from "vitest";
+import {
+  worstStatus, statusFromPersistedCheck, jobsComponentStatus, migrationsComponentStatus,
+  featureFlagsComponentStatus, type OpsStatus,
+} from "./radiologyOpsHealth";
 import { startupHealth, type StartupState } from "./startupState";
 import { classifyRecipeRows } from "./auditVerification";
 import { evaluateBackupFile } from "./restoreVerification";
-import { RADIOLOGY_FLAG_REGISTRY, validateFlagDependencies, safeEnableOrder } from "./radiologyFeatureFlagRegistry";
+import {
+  RADIOLOGY_FLAG_REGISTRY, validateFlagDependencies, safeEnableOrder, flagSeedDrift,
+} from "./radiologyFeatureFlagRegistry";
 
 // Ticket BEND-1 Phases 4/7/8/9/10 — the pure derivations behind the ops
 // surface. (Database-backed behavior is proven by the PG verification run.)
@@ -209,6 +214,154 @@ describe("Phase 10 — feature-flag registry", () => {
       ff_radiology_structured_final: true,
     })).toEqual([]);
     expect(validateFlagDependencies({})).toEqual([]); // all off = valid
+  });
+});
+
+describe("Phase 10 — the registry against the rows that exist", () => {
+  /** Every declared key present and disabled: the state a correctly seeded database is in. */
+  function liveAllSeeded(): Record<string, boolean> {
+    return Object.fromEntries(RADIOLOGY_FLAG_REGISTRY.map((e) => [e.key, false]));
+  }
+
+  it("a complete table drifts in neither direction", () => {
+    const drift = flagSeedDrift(RADIOLOGY_FLAG_REGISTRY.map((e) => e.key));
+    expect(drift.notSeeded).toEqual([]);
+    expect(drift.unregistered).toEqual([]);
+  });
+
+  it("a declared key with no row is notSeeded and an unknown row is unregistered", () => {
+    // ff_radiology_catalog is the real case: declared, wired, and measured with no row in
+    // production on 2026-11-26 even though add_radiology_feature_flags.sql:23 inserts it — a
+    // file the ledger has recorded as "current" never runs again. ff_radiology_ai is the
+    // reverse: a row that exists, gates every AI path, and has no registry entry.
+    const keys = RADIOLOGY_FLAG_REGISTRY.map((e) => e.key).filter((k) => k !== "ff_radiology_catalog");
+    const drift = flagSeedDrift([...keys, "ff_radiology_ai"]);
+    expect(drift.notSeeded.map((d) => d.key)).toEqual(["ff_radiology_catalog"]);
+    expect(drift.unregistered).toEqual(["ff_radiology_ai"]);
+  });
+
+  it("notSeeded carries the wired fact, because that is what decides the status", () => {
+    const empty = flagSeedDrift([]);
+    expect(empty.notSeeded).toHaveLength(RADIOLOGY_FLAG_REGISTRY.length);
+    const byKey = Object.fromEntries(empty.notSeeded.map((d) => [d.key, d.wired]));
+    expect(byKey.ff_radiology_catalog).toBe(true); // PATCH 404s — no switch to turn on
+    expect(byKey.ff_radiology_render_v2).toBe(false); // inert — nothing reaches it anyway
+  });
+
+  it("a wired flag with no row degrades the component and names itself", () => {
+    const live = liveAllSeeded();
+    delete live.ff_radiology_usg_cine; // wired, and no other flag depends on it
+    const c = featureFlagsComponentStatus(live);
+    expect(c.status).toBe("DEGRADED");
+    expect(c.detail).toMatch(/cannot be turned on/);
+    expect(c.detail).toContain("ff_radiology_usg_cine");
+    expect((c.data?.notSeeded as Array<{ key: string }>).map((d) => d.key)).toEqual(["ff_radiology_usg_cine"]);
+  });
+
+  it("an inert flag with no row is named, not treated as a fault", () => {
+    const live = liveAllSeeded();
+    delete live.ff_radiology_render_v2;
+    const c = featureFlagsComponentStatus(live);
+    expect(c.status).toBe("HEALTHY");
+    expect(c.detail).toMatch(/not seeded and not wired: ff_radiology_render_v2/);
+  });
+
+  it("both kinds of missing row are reported at once, so neither hides the other", () => {
+    const live = liveAllSeeded();
+    delete live.ff_radiology_usg_cine;
+    delete live.ff_radiology_render_v2;
+    const detail = featureFlagsComponentStatus(live).detail;
+    expect(detail).toMatch(/1 wired flag\(s\) have no row.*ff_radiology_usg_cine/);
+    expect(detail).toMatch(/1 declared flag\(s\) not seeded and not wired: ff_radiology_render_v2/);
+  });
+
+  it("a row the registry does not describe is named, and stays a fact not a fault", () => {
+    // ff_radiology_ai is gated through a named constant (clinicalConfigService.ts:37), which
+    // the literal-only source pin does not see — so the Flight Deck is the only place it can
+    // be surfaced at all.
+    const c = featureFlagsComponentStatus({ ...liveAllSeeded(), ff_radiology_ai: true });
+    expect(c.status).toBe("HEALTHY");
+    expect(c.detail).toMatch(/1 row\(s\) the registry does not describe: ff_radiology_ai/);
+    expect(c.data?.unregistered).toEqual(["ff_radiology_ai"]);
+  });
+
+  it("a full table reads healthy and counts every declared flag", () => {
+    const c = featureFlagsComponentStatus(liveAllSeeded());
+    expect(c.status).toBe("HEALTHY");
+    expect(c.detail.startsWith(`0/${RADIOLOGY_FLAG_REGISTRY.length} radiology flags enabled`)).toBe(true);
+    expect(c.detail).not.toMatch(/no row|not seeded|does not describe/);
+  });
+
+  it("a dependency violation still degrades, row drift or not", () => {
+    const c = featureFlagsComponentStatus({ ff_radiology_structured_final: true });
+    expect(c.status).toBe("DEGRADED");
+    expect(c.detail).toMatch(/dependency violations: ff_radiology_structured_final missing ff_radiology_structured_d1_draft/);
+  });
+});
+
+describe("Phase 10 — every declared flag is seeded by a migration (source pin)", () => {
+  // The registry's own docstring claims it is the one code-backed list of the flags the
+  // database seeds. Eleven ff_radiology_usg_* keys were added to it with no INSERT anywhere,
+  // and a twelfth (ff_radiology_catalog) has an INSERT that a deployed database cannot re-run.
+  // Nothing caught either, because the check that existed compared the registry with code
+  // literals, not with the SQL. This pins the missing half.
+  async function keysSeededByMigrations(): Promise<Set<string>> {
+    const { readFileSync, readdirSync } = await import("node:fs");
+    const { join, dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const dir = join(dirname(fileURLToPath(import.meta.url)), "../../../../migrations");
+    const seeded = new Set<string>();
+    for (const file of readdirSync(dir).filter((f: string) => f.endsWith(".sql")).sort()) {
+      // Comments are stripped before scanning. A key named in prose seeds nothing, and
+      // aaaa_bootstrap_feature_flags.sql is the live example: its only
+      // "INSERT INTO feature_flags ... 'ff_radiology_ai'" text is a comment quoting the
+      // migration whose ordering it had to fix. add_radiology_ai_rag_flag.sql:6 records the
+      // same failure one level up — that flag "existed only as a manual INSERT in
+      // docs/CARE_RAG_KNOWLEDGE_PACKAGING.md", which is how a default silently never was.
+      const body = readFileSync(join(dir, file), "utf8")
+        .replace(/\r\n/g, "\n")
+        .replace(/--[^\n]*/g, "");
+      for (const ins of body.matchAll(/INSERT INTO (?:public\.)?feature_flags/gi)) {
+        const rest = body.slice((ins.index ?? 0) + ins[0].length);
+        // A statement runs to ON CONFLICT, or to a semicolon that ends a line: a bare `;`
+        // also sits inside some flag descriptions.
+        const stop = rest.search(/ON CONFLICT|;\s*(?:\n|$)/);
+        const stmt = stop === -1 ? rest : rest.slice(0, stop);
+        for (const key of stmt.matchAll(/'(ff_[a-z0-9_]+)'/g)) seeded.add(key[1]);
+      }
+    }
+    return seeded;
+  }
+
+  it("each registry key is inserted by some migration, and the scan is not vacuous", async () => {
+    const seeded = await keysSeededByMigrations();
+    const missing = RADIOLOGY_FLAG_REGISTRY.map((e) => e.key).filter((k) => !seeded.has(k));
+    expect(missing, `declared with no seed: ${missing.join(", ")}`).toEqual([]);
+    // Non-degeneracy: a key nobody seeds must still be absent from the scan, and the scan
+    // must have found far more than the registry itself (non-radiology flags live here too).
+    expect(seeded.has("ff_not_a_real_key")).toBe(false);
+    expect(seeded.size).toBeGreaterThan(RADIOLOGY_FLAG_REGISTRY.length);
+  });
+
+  it("the healing seed stays disabled and cannot re-enable an operator's switch", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve, dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const sqlText = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), "../../../../migrations/zzzzzzzzzzzzzzzzzzzzzzzzzzz_seed_declared_radiology_flags.sql"),
+      "utf8",
+    ).replace(/\r\n/g, "\n");
+    // Assert on the statement, not the file: this migration's own header explains why
+    // DO UPDATE is the wrong choice, and a guard that reads that prose as SQL would pass
+    // by failing.
+    const body = sqlText.replace(/--[^\n]*/g, "");
+    // enabled is never written, so every row lands on the table default (false) and the
+    // migration cannot switch anything on by itself.
+    expect(body).toMatch(/INSERT INTO feature_flags \(key, description\) VALUES/);
+    expect(body).not.toMatch(/INSERT INTO feature_flags \([^)]*enabled/i);
+    // DO UPDATE would silently switch a flag back on under an operator who turned it off.
+    expect(body).toMatch(/ON CONFLICT \(key\) DO NOTHING/);
+    expect(body).not.toMatch(/DO UPDATE/i);
   });
 });
 

@@ -23,7 +23,7 @@ import { latestOpsCheck } from "./auditVerification";
 import { jobBacklogCounts } from "./radiologyJobs";
 import { RADIOLOGY_JOB_HANDLERS } from "./radiologyJobHandlers";
 import { redeliveryBacklog } from "./redeliveryObligations";
-import { RADIOLOGY_FLAG_REGISTRY, validateFlagDependencies } from "./radiologyFeatureFlagRegistry";
+import { RADIOLOGY_FLAG_REGISTRY, flagSeedDrift, validateFlagDependencies } from "./radiologyFeatureFlagRegistry";
 import { runConsistencyChecks } from "./radiologyConsistency";
 
 export type OpsStatus = "HEALTHY" | "DEGRADED" | "UNHEALTHY" | "UNKNOWN";
@@ -83,6 +83,46 @@ export interface OpsHealthComponent {
   data?: Record<string, unknown>;
 }
 
+/**
+ * Feature-flag component, from the ff_radiology_* rows as they exist right now.
+ *
+ * A dependency violation has always degraded here. A declared flag with no row now
+ * degrades too, but only when the registry says it is wired, because absent is not
+ * "off, with a switch available" — it is "no switch exists": GET lists rows only, so
+ * the flag is not even in the admin list, and PATCH answered `Unknown feature flag`,
+ * the same words a key nothing declares gets. Inert declared keys
+ * (wired:false) and rows the registry does not describe are named in the detail
+ * without moving the status: neither is a fault on its own, and both are things an
+ * operator has to be able to see before trusting "N/31 enabled".
+ */
+export function featureFlagsComponentStatus(live: Record<string, boolean>): OpsHealthComponent {
+  const violations = validateFlagDependencies(live);
+  const enabled = Object.entries(live).filter(([, v]) => v).map(([k]) => k);
+  const drift = flagSeedDrift(Object.keys(live));
+  const unreachable = drift.notSeeded.filter((d) => d.wired);
+  const inert = drift.notSeeded.filter((d) => !d.wired);
+
+  const parts = [`${enabled.length}/${RADIOLOGY_FLAG_REGISTRY.length} radiology flags enabled`];
+  if (violations.length > 0) {
+    parts.push(`dependency violations: ${violations.map((v) => `${v.key} missing ${v.missingDependencies.join("+")}`).join("; ")}`);
+  }
+  if (unreachable.length > 0) {
+    parts.push(`${unreachable.length} wired flag(s) have no row, so they cannot be turned on: ${unreachable.map((d) => d.key).join(", ")}`);
+  }
+  if (inert.length > 0) {
+    parts.push(`${inert.length} declared flag(s) not seeded and not wired: ${inert.map((d) => d.key).join(", ")}`);
+  }
+  if (drift.unregistered.length > 0) {
+    parts.push(`${drift.unregistered.length} row(s) the registry does not describe: ${drift.unregistered.join(", ")}`);
+  }
+
+  return {
+    status: violations.length > 0 || unreachable.length > 0 ? "DEGRADED" : "HEALTHY",
+    detail: parts.join(" | "),
+    data: { enabled, violations, notSeeded: drift.notSeeded, unregistered: drift.unregistered },
+  };
+}
+
 export interface RadiologyOpsHealth {
   overall: OpsStatus;
   ranAt: string;
@@ -134,15 +174,7 @@ export async function buildRadiologyOpsHealth(opts: { maskTopology: boolean }): 
     const rows = await db.select().from(featureFlagsTable).where(like(featureFlagsTable.key, "ff_radiology_%"));
     const live: Record<string, boolean> = {};
     for (const r of rows) live[r.key] = r.enabled;
-    const violations = validateFlagDependencies(live);
-    const enabled = Object.entries(live).filter(([, v]) => v).map(([k]) => k);
-    components.featureFlags = {
-      status: violations.length > 0 ? "DEGRADED" : "HEALTHY",
-      detail: violations.length > 0
-        ? `dependency violations: ${violations.map((v) => `${v.key} missing ${v.missingDependencies.join("+")}`).join("; ")}`
-        : `${enabled.length}/${RADIOLOGY_FLAG_REGISTRY.length} radiology flags enabled`,
-      data: { enabled, violations },
-    };
+    components.featureFlags = featureFlagsComponentStatus(live);
   } catch (err) {
     components.featureFlags = { status: "UNKNOWN", detail: `flags unreadable: ${err instanceof Error ? err.message : String(err)}` };
   }
