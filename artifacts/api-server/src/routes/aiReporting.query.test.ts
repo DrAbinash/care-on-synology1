@@ -27,8 +27,13 @@ let pacsSettingsQueries: number;
  * `pacs_settings` rows the fake dispatcher hands back. Empty by default, because
  * two existing cases assert that `fetchStudyImages` short-circuits when the
  * clinic has no Orthanc configured; the egress-preview pixel cases fill it.
+ *
+ * `key` is load-bearing, not decoration: the Orthanc address is resolved by name
+ * from this row set, so a fixture that sets only `value` describes a settings table
+ * with an unlabelled URL — a shape no clinic has, and one that would let the wrong
+ * key win the resolution unnoticed.
  */
-let pacsRows: Array<{ value: string }> = [];
+let pacsRows: Array<{ key?: string; value: string }> = [];
 const { masterAiFlagState } = vi.hoisted(() => ({
   masterAiFlagState: { enabled: true },
 }));
@@ -96,10 +101,20 @@ vi.mock("../lib/featureFlags", () => ({
     key === "ff_radiology_ai" ? masterAiFlagState.enabled : false,
 }));
 
+// The Orthanc resolver lives in `lib/ai/studyImageFetch`, which takes
+// `pacsSettingsTable` from `@workspace/db/schema` while the fake dispatcher lives in the
+// `@workspace/db` mock — the same shared-identity reason as the canal draft and the two
+// binding tables below. Two objects would mean the resolver silently sees an empty
+// settings table, which is precisely the production shape this file now tests for: the
+// fixture would pass by looking like a clinic with no Orthanc.
+const { pacsSettingsTableStub } = vi.hoisted(() => ({
+  pacsSettingsTableStub: { key: "key", category: "category", value: "value" },
+}));
+
 vi.mock("@workspace/db", () => {
   const aiProviderSettingsTable = { provider: "provider", settingsJson: "settings_json" };
   const aiPromptTemplatesTable = { name: "name", isActive: "is_active", promptContent: "prompt_content", id: "id" };
-  const pacsSettingsTable = { key: "key", category: "category", value: "value" };
+  const pacsSettingsTable = pacsSettingsTableStub;
   const patientsTable = identityFixtures.patientTable;
   const aiReportingAuditLogsTable = { marker: "ai_reporting_audit_logs" };
   const aiReportingDraftsTable = { marker: "ai_reporting_drafts" };
@@ -122,12 +137,30 @@ vi.mock("@workspace/db", () => {
           return [];
         };
         const limitChain = { limit: async () => resolve() };
-        return {
-          where: () => ({
-            ...limitChain,
-            orderBy: () => limitChain,
-          }),
+        // Drizzle's builder IS the query: `await db.select().from(t)` returns the rows
+        // without a `.limit()` or `.where()` ever being called, and the Orthanc resolver
+        // does exactly that. Without a `then` here the resolver received the builder
+        // object and `rows.find` was not a function — a fake that only shapes like the
+        // driver for the calls the first author happened to write.
+        const chain: Record<string, unknown> = {
+          ...limitChain,
+          orderBy: () => chain,
+          where: () => chain,
+          then: (
+            onFulfilled?: (rows: unknown[]) => unknown,
+            onRejected?: (reason: unknown) => unknown,
+          ) => Promise.resolve(resolve()).then(onFulfilled, onRejected),
         };
+        // A `where` on `pacs_settings` cannot be modelled here: the predicate is a SQL
+        // fragment, so the fake would have to guess it — and guessing returned rows for
+        // ANY key. That is how the pre-fix single-key read of `orthanc_base_url` passed a
+        // test about `orthanc_url`, reading back the other key's value. Fail loudly
+        // instead: nothing in this route filters that table any more, and if something
+        // starts to, the suite says so rather than agreeing with it.
+        if (table === pacsSettingsTable) chain.where = () => {
+          throw new Error("vitest: pacs_settings has no modelled key filter — resolve Orthanc through lib/ai/studyImageFetch, as the route does");
+        };
+        return chain;
       },
     }),
     insert: (table: unknown) => ({
@@ -178,6 +211,7 @@ vi.mock("@workspace/db", () => {
 });
 
 vi.mock("@workspace/db/schema", () => ({
+  pacsSettingsTable: pacsSettingsTableStub,
   radiologyWorklistTable: identityFixtures.worklistTable,
   radiologyReportDraftsTable: canalDraftState.table,
 }));
@@ -1168,7 +1202,7 @@ describe("POST /api/ai-reporting/egress-preview — say what would actually leav
   ]);
 
   function orthancServing(seriesCount: number) {
-    pacsRows = [{ value: "http://orthanc.internal:9000" }];
+    pacsRows = [{ key: "orthanc_base_url", value: "http://orthanc.internal:9000" }];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: unknown) => {
@@ -1448,5 +1482,113 @@ describe("POST /api/ai-reporting/draft — the canonical canal record is checked
     expect(String(res.body.draft)).toContain("L4-L5");
     expect(res.body.validation.errors).not.toContain("canal_measurement_mutation");
     expect(generateAiResponse).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("POST /api/ai-reporting/query — the Orthanc address this clinic actually has", () => {
+  // Measured in production 2026-11-26, on a real press of "Generate Draft Report" in
+  // the viewer's AI Assistant: the model answered 5,740 characters of sequence-wise
+  // MRI-brain findings in 106 s and the audit row filed `num_images = 0`. Not a slow
+  // answer — an answer with no films in it. The cause is one line: this path resolved
+  // the study's frames from the single `pacs_settings` key `orthanc_base_url`, and this
+  // clinic has no such row (count = 0); its address is in `orthanc_url` /
+  // `orthanc_dicomweb_url`. So the resolver returned null, `fetchStudyImages`
+  // short-circuited before any request, and the examination name became the only
+  // evidence the model had. Census: every audit row the interactive lane has ever
+  // filed — 408 of them, since 12 Aug — carries zero images, while the same study's
+  // DICOMweb endpoint served 15 series and a 6,976-byte JPEG. The overnight drafts
+  // were never affected because they already resolve through `studyImageFetch`.
+  //
+  // A text-only draft is not a report. It is a guess in radiology vocabulary, and it
+  // is the reason no Composer report here has ever been good enough to sign.
+
+  const JPEG = Buffer.from([
+    0xff, 0xd8, ...Array.from({ length: 300 }, (_, i) => (i * 7) % 251), 0xff, 0xd9,
+  ]);
+
+  function orthancRows(rows: Array<{ key: string; value: string }>, seriesCount: number) {
+    pacsRows = rows;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown) => {
+        const url = String(input);
+        const json = (data: unknown) =>
+          new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+        if (url.endsWith("/rendered")) {
+          return new Response(new Uint8Array(JPEG), { headers: { "content-type": "image/jpeg" } });
+        }
+        if (url.endsWith("/instances")) {
+          return json([{ "00080018": { Value: ["1.2.840.20261019.instance.1"] } }]);
+        }
+        if (url.endsWith("/series")) {
+          return json(
+            Array.from({ length: seriesCount }, (_, i) => ({
+              "0020000E": { Value: [`1.2.840.20261019.series.${i}`] },
+            })),
+          );
+        }
+        return json([]);
+      }),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function pressGenerateDraft() {
+    bindStudyRow({ studyInstanceUID: "1.2.840.20261019.1" });
+    nextAnswer(generateAiResponse, "FINDINGS: No acute intracranial abnormality.");
+    const res = makeRes();
+    await queryHandler(
+      makeReq({
+        promptText: "Provide a detailed radiology report for this MRI Brain study.",
+        provider: "ollama",
+        studyInstanceUID: "1.2.840.20261019.1",
+        maxImages: 2,
+      }),
+      res,
+    );
+    return res;
+  }
+
+  test("the frames reach the model when the clinic's URL is in orthanc_url", async () => {
+    orthancRows([{ key: "orthanc_url", value: "http://192.0.2.10:8042" }], 3);
+    const res = await pressGenerateDraft();
+
+    expect(res.statusCode).toBe(200);
+    const images = generateAiResponse.mock.calls[0][2] as string[];
+    expect(images.length, "the model got no pixels, so its answer was a guess from the exam name").toBe(2);
+    expect(res.body.numImages).toBe(2);
+    expect(Number(auditInserts.at(-1)?.numImages)).toBe(2);
+  });
+
+  test("orthanc_dicomweb_url resolves to one /dicom-web, not two", async () => {
+    // The settings row is the full DICOMweb path, and this route builds
+    // `${base}/dicom-web` itself. Reusing the overnight resolver only works because
+    // that resolver strips the suffix first; a naive append would ask a URL that
+    // answers 404 and file the result as "the study has no images".
+    orthancRows([{ key: "orthanc_dicomweb_url", value: "http://192.0.2.10:8042/dicom-web" }], 2);
+    const res = await pressGenerateDraft();
+
+    expect(res.statusCode).toBe(200);
+    const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
+    expect(urls.every((u) => u.startsWith("http://192.0.2.10:8042/dicom-web/"))).toBe(true);
+    expect(urls.filter((u) => u.includes("/dicom-web/dicom-web"))).toEqual([]);
+    expect((generateAiResponse.mock.calls[0][2] as string[]).length).toBe(2);
+  });
+
+  test("a clinic with no Orthanc row at all still answers, and says it sent nothing", async () => {
+    // The fix must not turn a PACS-less installation into an error: it keeps the
+    // text-only answer and keeps `num_images = 0` honest, which is what the screen
+    // warns about. What changed is only that a configured clinic can no longer
+    // silently look unconfigured.
+    orthancRows([], 0);
+    const res = await pressGenerateDraft();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.numImages).toBe(0);
+    expect((generateAiResponse.mock.calls[0][2] as string[]).length).toBe(0);
+    expect(fetch as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
   });
 });

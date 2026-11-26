@@ -49,7 +49,15 @@ export function orthancAuthHeaders(): Record<string, string> {
   return { Authorization: "Basic " + Buffer.from(`${user}:${pass}`).toString("base64") };
 }
 
-async function getOrthancBaseUrl(): Promise<string | null> {
+/**
+ * The clinic's Orthanc origin, from the settings rows that actually exist.
+ *
+ * Exported because the interactive draft lane had its own single-key read of
+ * `orthanc_base_url` and this clinic keeps its address in `orthanc_url` /
+ * `orthanc_dicomweb_url`, so that lane resolved nothing and sent no pixels.
+ * Two resolvers for one address is how that stayed invisible; one owner now.
+ */
+export async function getOrthancBaseUrl(): Promise<string | null> {
   const rows = await db
     .select({ key: pacsSettingsTable.key, value: pacsSettingsTable.value, category: pacsSettingsTable.category })
     .from(pacsSettingsTable);
