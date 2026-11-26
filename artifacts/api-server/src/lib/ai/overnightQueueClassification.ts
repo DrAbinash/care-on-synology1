@@ -7,12 +7,14 @@ import {
   deriveRadiologyJobConsumerHealth,
   getRadiologyJobConsumerHeartbeat,
 } from "../radiologyJobConsumerHeartbeat";
-import { getOvernightOpsControls } from "./clinicalConfigService";
+import { getOvernightOpsControls, getSchedulerConfig } from "./clinicalConfigService";
 import { countLegacyBacklogHold, type LegacyBacklogCounts } from "./legacyBacklogHold";
+import type { OvernightOpsControls } from "./overnightOpsControls";
 import {
-  resolveLegacyHoldClaimFilter,
-  type OvernightOpsControls,
-} from "./overnightOpsControls";
+  describeOvernightClaimWindow,
+  resolveOvernightClaimWindow,
+  type OvernightClaimWindow,
+} from "./overnightClaimWindow";
 import { AI_SHADOW_PIPELINE_JOB } from "./shadowPipeline";
 
 export interface OvernightQueueClassification {
@@ -20,19 +22,26 @@ export interface OvernightQueueClassification {
   held: boolean;
   holdBefore: string | null;
   explicitlyReleased: boolean;
+  /** The gates the drain enforces on its next poll. */
+  claimWindow: OvernightClaimWindow;
+  /** Human label for the window these counts were taken under. */
+  claimWindowLabel: string;
   heldLegacyPending: number;
   heldLegacyRetrying: number;
+  outOfWindowPending: number;
+  outOfWindowRetrying: number;
   eligiblePending: number;
   eligibleRetrying: number;
   /** Convenience: held pending+retrying */
   heldLegacyDue: number;
+  /** Convenience: due rows the study-age window excludes from claiming */
+  outOfWindowDue: number;
   /** Convenience: eligible pending+retrying due */
   eligibleDue: number;
   running: number;
   queueDepth: number;
   releasedAllowlistSize: number;
   legacy: LegacyBacklogCounts;
-  claimFilter: { holdBefore: string; releasedJobIds: number[] } | null;
 }
 
 /**
@@ -41,25 +50,35 @@ export interface OvernightQueueClassification {
  */
 export async function getOvernightQueueClassification(): Promise<OvernightQueueClassification> {
   const ops = await getOvernightOpsControls();
-  const legacy = await countLegacyBacklogHold(ops);
+  const sched = await getSchedulerConfig();
+  const age = {
+    studyAgeWindow: sched.studyAgeWindow,
+    studyAgeCustomFrom: sched.studyAgeCustomFrom,
+    studyAgeCustomTo: sched.studyAgeCustomTo,
+  };
+  const claimWindow = resolveOvernightClaimWindow({ ops, ...age });
+  const legacy = await countLegacyBacklogHold(ops, age);
   const backlog = await jobBacklogCounts([AI_SHADOW_PIPELINE_JOB]);
-  const claimFilter = resolveLegacyHoldClaimFilter(ops);
   return {
     ops,
     held: legacy.held,
     holdBefore: legacy.holdBefore,
     explicitlyReleased: ops.legacyHoldExplicitlyReleased === true,
+    claimWindow,
+    claimWindowLabel: describeOvernightClaimWindow(claimWindow),
     heldLegacyPending: legacy.heldPending,
     heldLegacyRetrying: legacy.heldRetrying,
+    outOfWindowPending: legacy.outOfWindowPending,
+    outOfWindowRetrying: legacy.outOfWindowRetrying,
     eligiblePending: legacy.eligiblePending,
     eligibleRetrying: legacy.eligibleRetrying,
     heldLegacyDue: legacy.heldPending + legacy.heldRetrying,
+    outOfWindowDue: legacy.outOfWindowPending + legacy.outOfWindowRetrying,
     eligibleDue: legacy.eligiblePending + legacy.eligibleRetrying,
     running: backlog.running,
     queueDepth: backlog.pending,
     releasedAllowlistSize: legacy.releasedAllowlistSize,
     legacy,
-    claimFilter,
   };
 }
 
@@ -75,5 +94,7 @@ export function consumerHealthFromClassification(
     nightWindow,
     eligibleDueAi: c.eligibleDue,
     heldLegacyDue: c.heldLegacyDue,
+    outOfWindowDue: c.outOfWindowDue,
+    claimWindowLabel: c.claimWindowLabel,
   });
 }

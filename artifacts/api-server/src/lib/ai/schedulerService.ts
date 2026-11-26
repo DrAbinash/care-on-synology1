@@ -25,7 +25,7 @@ import { resolveRadiologyStudyId } from "../canonicalStudy";
 import { decideScheduling, isWithinNightWindow, type Priority } from "./aiScheduler";
 import { logger } from "../logger";
 import { istHourMinute } from "../istDate";
-import { isStudyInAgeWindow } from "./studyAgeWindow";
+import { isStudyInAgeWindow, selectReprocessAdmissions } from "./studyAgeWindow";
 import {
   cancelQueuedShadowJobs,
   duplicateEnqueueReason,
@@ -433,27 +433,48 @@ export async function runNightBatch(
 
 /** Scheduled Reprocessing: re-enqueue recent studies; the pipeline's inputHash
  *  dedup makes it a no-op unless model/prompt/pack/rules versions changed. */
-export async function runScheduledReprocessing(limit = 50): Promise<{ considered: number; enqueued: number }> {
-  if (!(await isFeatureEnabledServer(AI_MASTER_FLAG))) return { considered: 0, enqueued: 0 };
+export async function runScheduledReprocessing(limit = 50): Promise<{
+  considered: number;
+  enqueued: number;
+  skippedWindow: number;
+  studyAgeWindow: string;
+}> {
+  if (!(await isFeatureEnabledServer(AI_MASTER_FLAG))) {
+    return { considered: 0, enqueued: 0, skippedWindow: 0, studyAgeWindow: "all" };
+  }
+  const cfg = await getSchedulerConfig();
   const rows = await db
-    .select({ uid: aiProcessingManifestsTable.studyInstanceUid })
+    .select({
+      uid: aiProcessingManifestsTable.studyInstanceUid,
+      createdAt: aiProcessingManifestsTable.createdAt,
+    })
     .from(aiProcessingManifestsTable)
     .orderBy(desc(aiProcessingManifestsTable.createdAt))
     .limit(limit);
-  const seen = new Set<string>();
+  // The weekly reprocess enqueue used to ignore the Study age window, so it kept
+  // admitting rows the drain is not allowed to claim — a backlog that grows while
+  // the worker correctly idles. Filter at the door, and report the count.
+  const { uids, considered, skippedWindow } = selectReprocessAdmissions(rows, {
+    window: cfg.studyAgeWindow,
+    customFrom: cfg.studyAgeCustomFrom,
+    customTo: cfg.studyAgeCustomTo,
+  });
   let enqueued = 0;
-  for (const r of rows) {
-    if (seen.has(r.uid)) continue;
-    seen.add(r.uid);
+  for (const uid of uids) {
     const res = await scheduleStudy({
-      studyInstanceUid: r.uid,
+      studyInstanceUid: uid,
       manualRequest: true,
       arrivalSignature: "reprocess",
       skipDuplicates: false,
     });
     if (res.enqueued) enqueued++;
   }
-  return { considered: seen.size, enqueued };
+  return {
+    considered,
+    enqueued,
+    skippedWindow,
+    studyAgeWindow: cfg.studyAgeWindow,
+  };
 }
 
 /** Learning aggregation: summarize radiologist feedback (no auto-retrain). */
@@ -574,6 +595,9 @@ export async function getOvernightDiagnostics() {
   let heldLegacyRetrying = 0;
   let eligiblePending = 0;
   let eligibleRetrying = 0;
+  let outOfWindowPending = 0;
+  let outOfWindowRetrying = 0;
+  let claimWindowLabel = "";
   let legacyHoldState: "HELD" | "RELEASED" | "unknown" = "unknown";
   try {
     stats = await overnightQueueStats();
@@ -586,10 +610,15 @@ export async function getOvernightDiagnostics() {
       heldLegacyRetrying = c.heldLegacyRetrying;
       eligiblePending = c.eligiblePending;
       eligibleRetrying = c.eligibleRetrying;
+      outOfWindowPending = c.outOfWindowPending;
+      outOfWindowRetrying = c.outOfWindowRetrying;
+      claimWindowLabel = c.claimWindowLabel;
       legacyHoldState = c.held ? "HELD" : "RELEASED";
-      // dueNow for health = eligible only when hold is active
-      if (c.claimFilter) dueAi = c.eligibleDue;
-      claimPreview = await peekOvernightAiClaim({ preferNewest: false, legacyHold: c.claimFilter });
+      // dueNow for health = what the drain may actually claim: the hold and the
+      // study-age window both remove rows, and counting them here would make an
+      // intentional exclusion look like a stalled worker.
+      dueAi = c.eligibleDue;
+      claimPreview = await peekOvernightAiClaim({ preferNewest: false, claimWindow: c.claimWindow });
     } catch {
       claimPreview = await peekOvernightAiClaim({ preferNewest: false });
     }
@@ -603,6 +632,8 @@ export async function getOvernightDiagnostics() {
     nightWindow,
     eligibleDueAi: eligiblePending + eligibleRetrying,
     heldLegacyDue: heldLegacyPending + heldLegacyRetrying,
+    outOfWindowDue: outOfWindowPending + outOfWindowRetrying,
+    claimWindowLabel: claimWindowLabel || undefined,
   });
   const peak = isClinicPeakHours();
   let localAiReachable = false;
@@ -666,6 +697,9 @@ export async function getOvernightDiagnostics() {
     heldLegacyRetrying,
     eligiblePending,
     eligibleRetrying,
+    outOfWindowPending,
+    outOfWindowRetrying,
+    claimWindowLabel,
     legacyHoldState,
     staleRunning: stats.staleRunning,
     oldestQueuedAt: stats.oldestQueuedAt,
@@ -694,17 +728,20 @@ export async function getOvernightDiagnostics() {
       lastOutcome: hb.lastOutcome,
       lastError: hb.lastError ?? stats.lastError,
       dueNow: dueAi,
+      outOfWindowDue: outOfWindowPending + outOfWindowRetrying,
       pending: stats.queueDepth,
       running: stats.running,
       peak,
     }),
     meaning: {
       queueDepth: "dicom_retry_queue rows with operation_type=ai_shadow_pipeline and status pending|retrying (all ages/modalities)",
-      dueNow: "eligible (post–legacy-hold) pending|retrying jobs that are due now",
+      dueNow: "eligible (post–legacy-hold and post–study-age-window) pending|retrying jobs that are due now — exactly what the drain may claim",
       heldLegacyPending: "pre-cutover pending rows excluded from claim (intentional hold)",
       heldLegacyRetrying: "pre-cutover retrying rows excluded from claim (intentional hold)",
-      eligiblePending: "claimable pending rows (post-cutover or allowlisted)",
-      eligibleRetrying: "claimable retrying rows (post-cutover or allowlisted)",
+      outOfWindowPending: "pending rows older than the study age window — queued, but the drain will not claim them until the window is widened",
+      outOfWindowRetrying: "retrying rows older than the study age window",
+      eligiblePending: "claimable pending rows (post-cutover, in window, or allowlisted)",
+      eligibleRetrying: "claimable retrying rows (post-cutover, in window, or allowlisted)",
       worklistQueued: "Overnight AI Drafts filter: worklist rows in the selected age chip whose latest shadow job maps to QUEUED (not the full backlog)",
     },
   };
@@ -719,6 +756,7 @@ function describeOvernightFirstStop(input: {
   lastOutcome: string | null;
   lastError: string | null;
   dueNow: number;
+  outOfWindowDue: number;
   pending: number;
   running: number;
   peak: boolean;
@@ -733,6 +771,11 @@ function describeOvernightFirstStop(input: {
   if (input.consumer === "STALE") return "drain_tick_stale_or_hung";
   if (input.consumer === "STARVED") return "claim_returned_no_row_despite_due_jobs";
   if (input.consumer === "HELD_LEGACY") return "legacy_backlog_held_no_eligible_due";
+  // Checked before the backoff case: with the window applied dueNow is 0 too, and
+  // "waiting on next_retry_at" would send ops to the wrong setting.
+  if (input.consumer === "OUT_OF_WINDOW" || (input.dueNow === 0 && input.outOfWindowDue > 0)) {
+    return "study_age_window_excludes_due_jobs";
+  }
   if (input.dueNow === 0 && input.pending > 0) return "jobs_waiting_on_next_retry_at_backoff";
   if (input.lastRan > 0 && input.lastOutcome && input.lastOutcome !== "success") {
     return `handler_failed:${(input.lastError ?? input.lastOutcome).slice(0, 120)}`;

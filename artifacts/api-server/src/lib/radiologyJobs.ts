@@ -24,6 +24,10 @@ import {
   resolveStaleRunningMs, DEFAULT_STALE_RUNNING_MS,
   type RadiologyJobStatus,
 } from "./radiologyJobRules";
+import {
+  buildOvernightClaimSql,
+  type OvernightClaimWindow,
+} from "./ai/overnightClaimWindow";
 
 export interface RadiologyJobRow {
   id: number;
@@ -52,10 +56,10 @@ export interface RadiologyTickOpts {
   /** Canary: prefer newest eligible job. Ignored when jobId is set. */
   preferNewest?: boolean;
   /**
-   * When set (and jobId is not), overnight_ai claims only jobs with
-   * created_at >= holdBefore OR id in releasedJobIds. Explicit jobId bypasses.
+   * Overnight_ai claim gates: legacy cutover hold + the operator's study age window,
+   * resolved together by resolveOvernightClaimWindow. Explicit jobId bypasses.
    */
-  legacyHold?: { holdBefore: string; releasedJobIds: number[] } | null;
+  claimWindow?: OvernightClaimWindow | null;
   /** Per-operation-type stale windows for the reclaim pass (see DEFAULT_STALE_RUNNING_MS). */
   staleMsByType?: Record<string, number>;
   /** Fallback stale window for types not listed in staleMsByType. */
@@ -143,7 +147,7 @@ function executeRows<T>(res: unknown): T[] {
 async function claimNextJob(
   workerId: string,
   handledTypes: string[],
-  opts: Pick<RadiologyTickOpts, "claimStrategy" | "jobId" | "preferNewest" | "legacyHold"> = {},
+  opts: Pick<RadiologyTickOpts, "claimStrategy" | "jobId" | "preferNewest" | "claimWindow"> = {},
 ): Promise<RadiologyJobRow | null> {
   if (handledTypes.length === 0) return null;
   return db.transaction(async (tx) => {
@@ -159,27 +163,13 @@ async function claimNextJob(
       claimedId = executeRows<{ id: number }>(res)[0]?.id ?? null;
     } else if (opts.claimStrategy === "overnight_ai") {
       const newest = opts.preferNewest === true;
-      const hold = opts.legacyHold ?? null;
-      const legacyHoldSql = hold
-        ? (() => {
-            const holdBefore = new Date(hold.holdBefore);
-            const released = hold.releasedJobIds;
-            const releasedSql =
-              released.length === 0
-                ? sql`false`
-                : sql`q.id IN (${sql.join(
-                    released.map((id) => sql`${id}`),
-                    sql`, `,
-                  )})`;
-            return sql`AND (q.created_at >= ${holdBefore} OR (${releasedSql}))`;
-          })()
-        : sql``;
+      const claimGateSql = buildOvernightClaimSql(opts.claimWindow);
       const res = await tx.execute(sql`
         SELECT q.id FROM dicom_retry_queue q
         WHERE q.status IN ('pending', 'retrying')
           AND q.operation_type IN (${sql.join(handledTypes.map((t) => sql`${t}`), sql`, `)})
           AND (q.next_retry_at IS NULL OR q.next_retry_at <= NOW())
-          ${legacyHoldSql}
+          ${claimGateSql}
           AND (
             q.payload->>'studyInstanceUid' IS NULL
             OR NOT EXISTS (
@@ -371,7 +361,7 @@ export async function runRadiologyJobTick(
     claimStrategy: opts.claimStrategy,
     jobId: opts.jobId,
     preferNewest: opts.preferNewest,
-    legacyHold: opts.jobId != null ? null : opts.legacyHold ?? null,
+    claimWindow: opts.jobId != null ? null : opts.claimWindow ?? null,
   };
 
   // Pre-compute which types are at capacity so we don't claim them.
@@ -553,7 +543,7 @@ export async function getRadiologyJobById(id: number): Promise<{
 export async function peekOvernightAiClaim(opts: {
   preferNewest?: boolean;
   jobId?: number;
-  legacyHold?: { holdBefore: string; releasedJobIds: number[] } | null;
+  claimWindow?: OvernightClaimWindow | null;
 } = {}): Promise<{
   id: number;
   status: string;
@@ -578,21 +568,7 @@ export async function peekOvernightAiClaim(opts: {
     };
   }
   const newest = opts.preferNewest === true;
-  const hold = opts.legacyHold ?? null;
-  const legacyHoldSql = hold
-    ? (() => {
-        const holdBefore = new Date(hold.holdBefore);
-        const released = hold.releasedJobIds;
-        const releasedSql =
-          released.length === 0
-            ? sql`false`
-            : sql`q.id IN (${sql.join(
-                released.map((id) => sql`${id}`),
-                sql`, `,
-              )})`;
-        return sql`AND (q.created_at >= ${holdBefore} OR (${releasedSql}))`;
-      })()
-    : sql``;
+  const claimGateSql = buildOvernightClaimSql(opts.claimWindow);
   const res = await db.execute(sql`
     SELECT q.id, q.status, q.retry_count AS "retryCount",
            q.payload->>'modality' AS modality,
@@ -603,7 +579,7 @@ export async function peekOvernightAiClaim(opts: {
     WHERE q.status IN ('pending', 'retrying')
       AND q.operation_type = 'ai_shadow_pipeline'
       AND (q.next_retry_at IS NULL OR q.next_retry_at <= NOW())
-      ${legacyHoldSql}
+      ${claimGateSql}
       AND (
         q.payload->>'studyInstanceUid' IS NULL
         OR NOT EXISTS (

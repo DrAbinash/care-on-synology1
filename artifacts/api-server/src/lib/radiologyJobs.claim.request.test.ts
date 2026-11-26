@@ -10,6 +10,7 @@ import { describe, expect, test, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { hasDatabaseUrl } from "../testSupport/apiTestApp";
+import type { OvernightClaimWindow } from "./ai/overnightClaimWindow";
 
 const dbAvailable = hasDatabaseUrl();
 
@@ -249,14 +250,19 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
     }).returning({ id: dicomRetryQueueTable.id });
     ids.push(oldPending[0].id, oldRetrying[0].id, fresh[0].id);
 
-    const hold = { holdBefore: holdBefore.toISOString(), releasedJobIds: [] as number[] };
+    const hold: OvernightClaimWindow = {
+      window: "all",
+      ageFrom: null,
+      holdBefore,
+      releasedJobIds: [],
+    };
 
     const blocked = await runRadiologyJobTick(
       { [holdOp]: async () => ({ ok: true }) },
       {
         maxJobs: 5,
         claimStrategy: "overnight_ai",
-        legacyHold: hold,
+        claimWindow: hold,
         workerId: `vitest-${marker}-hold-block`,
       },
     );
@@ -280,15 +286,17 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
       {
         maxJobs: 1,
         jobId: oldPending[0].id,
-        legacyHold: hold,
+        claimWindow: hold,
         workerId: `vitest-${marker}-hold-canary`,
       },
     );
     expect(canary.ran[0]?.id).toBe(oldPending[0].id);
 
     // Selective release: only allowlisted legacy retrying becomes claimable.
-    const releasedHold = {
-      holdBefore: holdBefore.toISOString(),
+    const releasedHold: OvernightClaimWindow = {
+      window: "all",
+      ageFrom: null,
+      holdBefore,
       releasedJobIds: [oldRetrying[0].id],
     };
     const afterRelease = await runRadiologyJobTick(
@@ -296,7 +304,7 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
       {
         maxJobs: 1,
         claimStrategy: "overnight_ai",
-        legacyHold: releasedHold,
+        claimWindow: releasedHold,
         workerId: `vitest-${marker}-hold-release`,
       },
     );
@@ -314,6 +322,133 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
     expect(n).toBe(3);
 
     await db.delete(dicomRetryQueueTable).where(eqCol(dicomRetryQueueTable.operationType, holdOp));
+  });
+
+  // The Study age window used to be a batch-preview rule only. The claim SQL never
+  // looked at it, so un-pausing overnight AI (or releasing the legacy backlog)
+  // replayed every row the queue had ever accumulated — 2,472 of them across 225
+  // studies on the 2026-11-26 production census. These prove the gate is in the
+  // claim itself, in both directions, on real rows.
+  test("study-age window is enforced at claim time, and window=all restores the old behaviour", async () => {
+    const { db } = await import("@workspace/db");
+    const { dicomRetryQueueTable } = await import("@workspace/db/schema");
+    const { runRadiologyJobTick } = await import("./radiologyJobs");
+    const { eq: eqCol } = await import("drizzle-orm");
+    const winOp = `vitest_age_win_${marker.slice(-8)}`;
+    const floor = new Date(Date.now() - 48 * 3600_000);
+
+    const ancient = await db.insert(dicomRetryQueueTable).values({
+      operationType: winOp,
+      entityType: "study",
+      payload: { marker: `${marker}-ancient` },
+      idempotencyKey: `vitest:${marker}-ancient`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+      createdAt: new Date(Date.now() - 30 * 86400_000),
+    }).returning({ id: dicomRetryQueueTable.id });
+    const recent = await db.insert(dicomRetryQueueTable).values({
+      operationType: winOp,
+      entityType: "study",
+      payload: { marker: `${marker}-recent` },
+      idempotencyKey: `vitest:${marker}-recent`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+      createdAt: new Date(),
+    }).returning({ id: dicomRetryQueueTable.id });
+    const ancientReleased = await db.insert(dicomRetryQueueTable).values({
+      operationType: winOp,
+      entityType: "study",
+      payload: { marker: `${marker}-ancient-released` },
+      idempotencyKey: `vitest:${marker}-ancient-released`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+      createdAt: new Date(Date.now() - 30 * 86400_000),
+    }).returning({ id: dicomRetryQueueTable.id });
+    ids.push(ancient[0].id, recent[0].id, ancientReleased[0].id);
+
+    const last48h: OvernightClaimWindow = {
+      window: "last_48h",
+      ageFrom: floor,
+      holdBefore: null,
+      releasedJobIds: [ancientReleased[0].id],
+    };
+    const ran = await runRadiologyJobTick(
+      { [winOp]: async () => ({ ok: true }) },
+      {
+        maxJobs: 5,
+        claimStrategy: "overnight_ai",
+        claimWindow: last48h,
+        workerId: `vitest-${marker}-window-gate`,
+      },
+    );
+    const ranIds = ran.ran.map((r) => r.id).sort((a, b) => a - b);
+    // the allowlisted old row is claimable, the recent row is, the plain old row is not
+    expect(ranIds).toEqual([recent[0].id, ancientReleased[0].id].sort((a, b) => a - b));
+    expect(ranIds).not.toContain(ancient[0].id);
+
+    const [stillPending] = await db
+      .select({ status: dicomRetryQueueTable.status })
+      .from(dicomRetryQueueTable)
+      .where(eqCol(dicomRetryQueueTable.id, ancient[0].id));
+    expect(stillPending.status).toBe("pending");
+
+    // Same rows, window off: the excluded row becomes claimable again, which is
+    // what makes the assertion above a gate rather than an accident of ordering.
+    const noWindow: OvernightClaimWindow = {
+      window: "all",
+      ageFrom: null,
+      holdBefore: null,
+      releasedJobIds: [],
+    };
+    const unblocked = await runRadiologyJobTick(
+      { [winOp]: async () => ({ ok: true }) },
+      {
+        maxJobs: 5,
+        claimStrategy: "overnight_ai",
+        claimWindow: noWindow,
+        workerId: `vitest-${marker}-window-off`,
+      },
+    );
+    expect(unblocked.ran.map((r) => r.id)).toContain(ancient[0].id);
+
+    await db.delete(dicomRetryQueueTable).where(eqCol(dicomRetryQueueTable.operationType, winOp));
+  });
+
+  test("the read-only peek shows the same window the claim enforces", async () => {
+    const { db } = await import("@workspace/db");
+    const { dicomRetryQueueTable } = await import("@workspace/db/schema");
+    const { peekOvernightAiClaim } = await import("./radiologyJobs");
+    const { inArray } = await import("drizzle-orm");
+    // peek is hard-scoped to ai_shadow_pipeline, so these rows must be that type.
+    // The ancient row is dated 2000-01-01 so it is the oldest pending row in the
+    // table and must be what an unfiltered (oldest-first) peek returns.
+    const ancient = await db.insert(dicomRetryQueueTable).values({
+      operationType: "ai_shadow_pipeline",
+      entityType: "study",
+      payload: { marker: `${marker}-peek-ancient`, modality: "MR" },
+      idempotencyKey: `vitest:${marker}-peek-ancient`,
+      status: "pending",
+      nextRetryAt: new Date(),
+      maxRetries: 3,
+      createdAt: new Date("2000-01-01T00:00:00.000Z"),
+    }).returning({ id: dicomRetryQueueTable.id });
+    ids.push(ancient[0].id);
+    const floor = new Date(Date.now() - 48 * 3600_000);
+
+    const unfiltered = await peekOvernightAiClaim({ preferNewest: false });
+    expect(unfiltered?.id).toBe(ancient[0].id);
+
+    const gated = await peekOvernightAiClaim({
+      preferNewest: false,
+      claimWindow: { window: "last_48h", ageFrom: floor, holdBefore: null, releasedJobIds: [] },
+    });
+    expect(gated?.id).not.toBe(ancient[0].id);
+    if (gated) expect(new Date(String(gated.createdAt)).getTime()).toBeGreaterThanOrEqual(floor.getTime());
+
+    await db.delete(dicomRetryQueueTable).where(inArray(dicomRetryQueueTable.id, [ancient[0].id]));
   });
 
   // 2026-11-23 production incident: one admin click enqueued a restore

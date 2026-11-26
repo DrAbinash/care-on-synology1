@@ -20,6 +20,7 @@ import { jobBacklogCounts, listDeadLetterJobs } from "../radiologyJobs";
 import {
   deriveRadiologyJobConsumerHealth,
   getRadiologyJobConsumerHeartbeat,
+  type RadiologyJobConsumerStatus,
 } from "../radiologyJobConsumerHeartbeat";
 
 export type VerifyStatus = "PASS" | "FAIL" | "WARNING" | "SKIPPED";
@@ -265,28 +266,44 @@ export async function runOllamaAiDraftVerify(opts: {
     const hb = getRadiologyJobConsumerHeartbeat();
     let eligibleDueAi = 0;
     let heldLegacyDue = 0;
+    let outOfWindowDue = 0;
+    let claimWindowLabel = "";
     let holdLabel = "unknown";
+    let classified: { status: RadiologyJobConsumerStatus; detail: string } | null = null;
     try {
-      const { getOvernightQueueClassification } = await import("./overnightQueueClassification");
+      const { getOvernightQueueClassification, consumerHealthFromClassification } =
+        await import("./overnightQueueClassification");
       const c = await getOvernightQueueClassification();
       eligibleDueAi = c.eligibleDue;
       heldLegacyDue = c.heldLegacyDue;
-      holdLabel = c.held ? "HELD" : c.explicitlyReleased ? "RELEASED" : "RELEASED";
+      outOfWindowDue = c.outOfWindowDue;
+      claimWindowLabel = c.claimWindowLabel;
+      holdLabel = c.held
+        ? "HELD"
+        : c.explicitlyReleased
+          ? "RELEASED"
+          : "NO HOLD CONFIGURED";
+      // Same canonical derivation the drain and the settings page report, so a
+      // "verify" verdict and the page can never disagree about why nothing ran.
+      classified = consumerHealthFromClassification(c, true);
     } catch {
       eligibleDueAi = backlog.pending;
       holdLabel = "unreadable";
     }
-    const consumer = deriveRadiologyJobConsumerHealth(hb, {
+    const consumer = classified ?? deriveRadiologyJobConsumerHealth(hb, {
       queueDepth: backlog.pending,
       running: backlog.running,
       nightWindow: true,
       eligibleDueAi,
       heldLegacyDue,
+      outOfWindowDue,
+      claimWindowLabel: claimWindowLabel || undefined,
     });
     const workerPass =
       consumer.status === "HEALTHY"
       || consumer.status === "PEAK_HOLD"
       || consumer.status === "HELD_LEGACY"
+      || consumer.status === "OUT_OF_WINDOW"
       // An operator pause is a choice, not a stalled worker: it must not read as
       // a blocking failure demanding a redeploy, because a redeploy changes nothing.
       || consumer.status === "PAUSED";
@@ -300,7 +317,7 @@ export async function runOllamaAiDraftVerify(opts: {
         : workerPass
           ? consumer.status === "HEALTHY" ? "PASS" : "WARNING"
           : "FAIL",
-      detail: `${consumer.status}: ${consumer.detail}. legacyHold=${holdLabel}; last poll ${hb.lastCronTickAt ?? "never"}; last claim ${hb.lastClaimedJobId ?? "none"}; lastRan ${hb.lastRan}; heldLegacy=${heldLegacyDue}; eligible=${eligibleDueAi}; running ${backlog.running}`,
+      detail: `${consumer.status}: ${consumer.detail}. legacyHold=${holdLabel}; last poll ${hb.lastCronTickAt ?? "never"}; last claim ${hb.lastClaimedJobId ?? "none"}; lastRan ${hb.lastRan}; heldLegacy=${heldLegacyDue}; outOfWeek=${outOfWindowDue}; eligible=${eligibleDueAi}; running ${backlog.running}`,
       remediation: consumer.status === "HEALTHY"
         ? undefined
         : consumer.status === "PAUSED"
@@ -309,7 +326,9 @@ export async function runOllamaAiDraftVerify(opts: {
           ? "The overnight ops controls could not be read, so the drain fails closed and holds every job on purpose. This is the settings read, not the deploy — check the API→Postgres path before touching the queue."
         : consumer.status === "HELD_LEGACY"
           ? "Legacy backlog is intentionally held — not starved. Release selected jobs only when ready to validate."
-        : consumer.status === "PEAK_HOLD"
+        : consumer.status === "OUT_OF_WINDOW"
+          ? `The study-age window (${claimWindowLabel || "as configured"}) excludes every due job, so the drain is idle by your setting, not by a fault. Widen it under AI Reporting Settings → Draft automation, or release specific jobs by id. Do not use 'release all' to get round it — that replays the whole backlog at once.`
+          : consumer.status === "PEAK_HOLD"
           ? "Clinic peak hours — overnight AI waits until peak ends (default 18:00 IST)"
           : consumer.status === "STARVED"
             ? "Consumer polled but claimed nothing while eligible jobs exist. Check next_retry_at, SKIP LOCKED, and GET /api/ai/overnight-diagnostics composition."
