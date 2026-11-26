@@ -68,7 +68,8 @@ maybe("composer settings seed (real Postgres)", () => {
 
   it("the row the Composer reads carries the approved 90-second ceiling", () => {
     expect(row, "no clinic_settings row exists").not.toBeNull();
-    // The resolver clamps 10–120, so 90 is what reaches the AbortSignal.
+    // The resolver clamps the stored value into COMPOSER_TIMEOUT_SECONDS_MIN–
+    // _MAX (10–300), so 90 reaches the AbortSignal untouched.
     expect(row!.timeout).toBe(90);
   });
 

@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   materializeAcceptedText,
   AI_COMPOSE_STATUS_STYLE,
@@ -8,6 +11,9 @@ import {
   DETERMINISTIC_FALLBACK_WARNING,
   computeSnapshotHashes,
   COMPOSER_MAX_SELECTED_KEY_IMAGES,
+  COMPOSER_TIMEOUT_SECONDS_MIN,
+  COMPOSER_TIMEOUT_SECONDS_DEFAULT,
+  COMPOSER_TIMEOUT_SECONDS_MAX,
   type TrackedChange,
   type ComposerInputSnapshot,
 } from "./types";
@@ -155,5 +161,78 @@ describe("the fallback reason the banner prints", () => {
     expect(
       composeDegradedReason({ validation: { provenance: { degradedReason: "ollama_timeout" } } }),
     ).toBe("ollama_timeout");
+  });
+});
+
+/**
+ * The timeout band this screen offers is a mirror of the server's, and the
+ * mirror is the defect: the Settings input used to carry `min={10} max={120}`
+ * hand-written next to a route that validated `10–120` in a third file and a
+ * resolver that clamped in a fourth. Whichever copy an edit reached last
+ * decided what an operator could ask for — and after #1440/#1442 gave the
+ * Composer a 16,384-token window measured at 107 s cold on the clinic box, the
+ * band no longer covered the request CARE itself was willing to make.
+ *
+ * The server-side behaviour is proven in
+ * `api-server/src/lib/voiceReportComposer/runtimeConfig.timeoutBand.test.ts`
+ * and `api-server/src/routes/clinicSettings.test.ts`. What is checked here is
+ * only that the client's three numbers are the server's, since the ERP cannot
+ * import them (that module pulls in the database).
+ */
+const here = dirname(fileURLToPath(import.meta.url));
+/** Normalised so a CRLF Windows checkout pins the same source as Linux CI. */
+function readSrc(rel: string): string {
+  return readFileSync(join(here, rel), "utf8").replace(/\r\n/g, "\n");
+}
+function readServer(rel: string): string {
+  return readSrc(join("../../../..", "api-server/src", rel));
+}
+
+function declaredConst(src: string, name: string): number | null {
+  // Located by prefix, not by an interpolated regex: a `d`-prefixed escape in a
+  // template literal silently matches nothing, and would report a constant that
+  // is plainly present as "the server deleted it".
+  const prefix = `export const ${name} =`;
+  const line = src.split("\n").find((l) => l.startsWith(prefix));
+  if (!line) return null;
+  const value = line.slice(prefix.length).replace(/;.*$/, "").trim();
+  return /^\d+$/.test(value) ? Number(value) : null;
+}
+
+describe("COMPOSER_TIMEOUT_SECONDS_* is a mirror of the server's band", () => {
+  const serverSrc = readServer("lib/voiceReportComposer/runtimeConfig.ts");
+
+  it("min, default and max each equal the server's declaration", () => {
+    for (const [name, clientValue] of [
+      ["COMPOSER_TIMEOUT_SECONDS_MIN", COMPOSER_TIMEOUT_SECONDS_MIN],
+      ["COMPOSER_TIMEOUT_SECONDS_DEFAULT", COMPOSER_TIMEOUT_SECONDS_DEFAULT],
+      ["COMPOSER_TIMEOUT_SECONDS_MAX", COMPOSER_TIMEOUT_SECONDS_MAX],
+    ] as const) {
+      const serverValue = declaredConst(serverSrc, name);
+      expect(serverValue, `server no longer declares ${name}`).toBe(clientValue);
+    }
+  });
+
+  it("the mirror is not a copy of the OLD band", () => {
+    // Without this, a client that reverted to 10–120 while the server kept 10–300
+    // still fails no assertion above only if the server file was edited too.
+    expect(COMPOSER_TIMEOUT_SECONDS_MAX).toBeGreaterThan(120);
+    expect(COMPOSER_TIMEOUT_SECONDS_DEFAULT).toBe(90);
+  });
+
+  it("the composer's Timeout (sec) box reads the constants instead of re-typing the range", () => {
+    const page = readSrc("../../pages/AiReportingSettings.tsx");
+    // Scoped to this one control on purpose. The same file carries a second
+    // slider — `ollamaTimeoutSeconds`, the per-action Ollama timeout — and a
+    // file-wide "no max={120} anywhere" grep reports THAT control as this
+    // change's defect. Different lane, different route bound (5–300), not
+    // covered here.
+    const at = page.indexOf('Timeout (sec)');
+    expect(at, "composer timeout input not found on the Settings screen").toBeGreaterThan(-1);
+    const box = page.slice(at, at + 700);
+    expect(box).toContain("min={COMPOSER_TIMEOUT_SECONDS_MIN}");
+    expect(box).toContain("max={COMPOSER_TIMEOUT_SECONDS_MAX}");
+    expect(box).not.toMatch(/max=\{120\}/);
+    expect(box).not.toMatch(/min=\{10\}/);
   });
 });

@@ -143,6 +143,22 @@ export type ComposerInputSnapshot = {
 export const COMPOSER_MAX_SELECTED_KEY_IMAGES = 4;
 
 /**
+ * The band the Report Composer's local timeout may be set to. Server mirror:
+ * `api-server/src/lib/voiceReportComposer/runtimeConfig.ts`
+ * (`COMPOSER_TIMEOUT_SECONDS_MIN` / `_DEFAULT` / `_MAX`), which clamps the
+ * stored row and is the band `POST /api/clinic-settings` validates against.
+ *
+ * This screen used to hard-code `min={10} max={120}` while the route refused
+ * anything above 120 — so the ceiling an operator could reach was decided by
+ * whichever copy was edited last, and a legitimate 16,384-token draft (measured
+ * at 107 s cold on the clinic box) could not be given the time it needs.
+ * `types.test.ts` pins these three numbers against the server's.
+ */
+export const COMPOSER_TIMEOUT_SECONDS_MIN = 10;
+export const COMPOSER_TIMEOUT_SECONDS_DEFAULT = 90;
+export const COMPOSER_TIMEOUT_SECONDS_MAX = 300;
+
+/**
  * The `inputHash` fields that describe the REQUEST, not the report — the
  * radiologist's own instruction, the text they had selected, the template
  * sections and any reports they supplied for a combination. Server mirror:

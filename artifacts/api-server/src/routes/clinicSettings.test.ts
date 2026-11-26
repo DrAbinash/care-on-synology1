@@ -282,6 +282,94 @@ describe("POST /api/clinic-settings/ollama — ollamaComposerNumCtx is bounded b
   });
 });
 
+/**
+ * The composer's timeout band, posted through the route the AI tab uses.
+ *
+ * `resolveComposerRuntime` now asks for up to `COMPOSER_LOCAL_MAX_NUM_CTX`
+ * (16,384) tokens and #1442 measured that draft at 107 s cold on the clinic's
+ * own box, but this route refused anything above 120 s — so the time the
+ * largest legitimate request needs was not reachable from any screen, and the
+ * clamp that would have applied it lived in a different file. Both halves are
+ * now imported from `voiceReportComposer/runtimeConfig`, and these cases use
+ * that import rather than a literal, so the route can no longer offer a band
+ * the resolver does not honour.
+ */
+describe("POST /api/clinic-settings/ollama — ollamaComposerTimeoutSeconds is the resolver's band", () => {
+  beforeEach(() => {
+    currentRow = { id: 1, name: "Care Diagnostics" };
+    updateSetCalls = [];
+  });
+
+  async function postOllama(body: Record<string, unknown>) {
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const layer = (clinicSettingsRouter as any).stack.find(
+      (l: any) => l.route && l.route.path === "/ollama" && l.route.methods.post,
+    );
+    if (!layer) throw new Error("POST /ollama handler not found on clinicSettingsRouter");
+    const stack = layer.route.stack;
+    const handler = stack[stack.length - 1].handle;
+    const res = makeRes();
+    await handler({ body }, res);
+    return res;
+  }
+
+  test("the band is wider than the 120 s it used to stop at", async () => {
+    // Non-degeneracy: without this, every case below passes identically on the
+    // old 10–120 band, and the test would be reporting agreement between two
+    // copies of a number rather than the change.
+    const { COMPOSER_TIMEOUT_SECONDS_MAX } = await import(
+      "../lib/voiceReportComposer/runtimeConfig"
+    );
+    expect(COMPOSER_TIMEOUT_SECONDS_MAX).toBeGreaterThan(120);
+  });
+
+  test("the ceiling itself is accepted and persisted", async () => {
+    const { COMPOSER_TIMEOUT_SECONDS_MAX } = await import(
+      "../lib/voiceReportComposer/runtimeConfig"
+    );
+    const res = await postOllama({ ollamaComposerTimeoutSeconds: COMPOSER_TIMEOUT_SECONDS_MAX });
+    expect(res.statusCode).toBe(200);
+    expect(updateSetCalls[0]).toMatchObject({
+      ollamaComposerTimeoutSeconds: COMPOSER_TIMEOUT_SECONDS_MAX,
+    });
+  });
+
+  test("180 s — refused before this change — is now stored verbatim", async () => {
+    const res = await postOllama({ ollamaComposerTimeoutSeconds: 180 });
+    expect(res.statusCode).toBe(200);
+    expect(updateSetCalls[0]).toMatchObject({ ollamaComposerTimeoutSeconds: 180 });
+  });
+
+  test("one above the ceiling is refused, and the message names the ceiling", async () => {
+    const { COMPOSER_TIMEOUT_SECONDS_MAX, COMPOSER_TIMEOUT_SECONDS_MIN } = await import(
+      "../lib/voiceReportComposer/runtimeConfig"
+    );
+    const res = await postOllama({ ollamaComposerTimeoutSeconds: COMPOSER_TIMEOUT_SECONDS_MAX + 1 });
+    expect(res.statusCode).toBe(400);
+    expect(String(res.body.error)).toMatch(new RegExp(String(COMPOSER_TIMEOUT_SECONDS_MAX)));
+    expect(String(res.body.error)).toMatch(new RegExp(String(COMPOSER_TIMEOUT_SECONDS_MIN)));
+    expect(updateSetCalls).toEqual([]);
+  });
+
+  test("a timeout below the floor is refused rather than clamped silently", async () => {
+    const res = await postOllama({ ollamaComposerTimeoutSeconds: 9 });
+    expect(res.statusCode).toBe(400);
+    expect(updateSetCalls).toEqual([]);
+  });
+
+  test("the band this route enforces is the band the resolver applies", async () => {
+    // Refuses at MAX+1 and accepts at MAX is only meaningful if the resolver's
+    // clamp ceiling is the same number; otherwise a stored 300 reaches the
+    // AbortSignal as 120 and the setting does nothing.
+    const route = await postOllama({ ollamaComposerTimeoutSeconds: 300 });
+    expect(route.statusCode).toBe(200);
+    const { COMPOSER_TIMEOUT_SECONDS_MAX } = await import(
+      "../lib/voiceReportComposer/runtimeConfig"
+    );
+    expect(COMPOSER_TIMEOUT_SECONDS_MAX).toBe(300);
+  });
+});
+
 describe("PUT /api/clinic-settings — billPrintSettingsJson (clinic-wide Billing Print settings blob)", () => {
   beforeEach(() => {
     currentRow = { id: 1, name: "Care Diagnostics" };

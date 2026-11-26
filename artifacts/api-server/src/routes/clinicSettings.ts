@@ -16,6 +16,11 @@ import {
   normalizeQuickSelectIdsJson,
 } from "../lib/quickSelectSlots";
 import { COMPOSER_LOCAL_MAX_NUM_CTX } from "../lib/reportComposer/composerContextBudget";
+import {
+  COMPOSER_TIMEOUT_SECONDS_DEFAULT,
+  COMPOSER_TIMEOUT_SECONDS_MAX,
+  COMPOSER_TIMEOUT_SECONDS_MIN,
+} from "../lib/voiceReportComposer/runtimeConfig";
 
 const CLINIC_SETTINGS_CACHE_KEY = "clinic-settings:v1";
 
@@ -162,8 +167,10 @@ async function getOrCreate() {
       // F-10 (audit): the DB-failure fallback omitted the composer timeout, so
       // hydration fell back to the screen's local default (45) and any later
       // save persisted it — silently reinstating the cold-start timeout rate
-      // the 90-second migration exists to remove. Match the migration default.
-      ollamaComposerTimeoutSeconds: 90,
+      // the 90-second migration exists to remove. Match the migration default,
+      // and now match it by name: this literal and the resolver's default were
+      // two copies of the same number, which is exactly how F-10 happened.
+      ollamaComposerTimeoutSeconds: COMPOSER_TIMEOUT_SECONDS_DEFAULT,
       // Online booking additions
       onlineBookingServices: "{\"opd\":true,\"emergency\":true,\"usg\":true,\"xray\":true,\"ct\":true,\"mri\":true,\"pathology\":true,\"packages\":true,\"home_collection\":true,\"doctor\":true}",
       serviceImages: "{}",
@@ -955,8 +962,21 @@ clinicSettingsRouter.post("/ollama", async (req, res) => {
   }
   if (b.ollamaComposerTimeoutSeconds !== undefined) {
     const n = Number(b.ollamaComposerTimeoutSeconds);
-    if (!Number.isInteger(n) || n < 10 || n > 120) {
-      res.status(400).json({ error: "ollamaComposerTimeoutSeconds must be 10–120" }); return;
+    // The same band `resolveComposerRuntime` clamps to. A value this route
+    // accepted but the resolver clamped would be a setting that silently does
+    // nothing — the reason the num_ctx bound above is shared, and the reason
+    // 10–120 used to be written three times.
+    if (
+      !Number.isInteger(n) ||
+      n < COMPOSER_TIMEOUT_SECONDS_MIN ||
+      n > COMPOSER_TIMEOUT_SECONDS_MAX
+    ) {
+      res
+        .status(400)
+        .json({
+          error: `ollamaComposerTimeoutSeconds must be ${COMPOSER_TIMEOUT_SECONDS_MIN}–${COMPOSER_TIMEOUT_SECONDS_MAX}`,
+        });
+      return;
     }
     update.ollamaComposerTimeoutSeconds = n;
   }
