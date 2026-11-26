@@ -7,7 +7,7 @@
  * Cloud overnight (Qwen/DeepSeek/OpenAI) is EXPERIMENTAL and opt-in only.
  * DEFAULT remains local Ollama / qwen3-vl:8b. No DeepSeek side-door imports.
  */
-import { requestStructuredReport, defaultModelForProvider } from "@workspace/ai-providers";
+import { requestStructuredReport, defaultModelForProvider, PROVISIONAL_REPORT_JSON_SCHEMA } from "@workspace/ai-providers";
 import type { ShadowInferenceProvider, ShadowInferenceInput, ShadowInferenceOutput } from "./shadowInference";
 import { getOvernightVisionInferenceOptions } from "./overnightVisionConfig";
 import { classifyOvernightProviderFailure } from "./productionVisionPolicy";
@@ -58,6 +58,27 @@ export function buildRadiologyDraftPrompt(input: ShadowInferenceInput & { safeMo
 
 type NightMode = "local" | "deepseek" | "qwen" | "openai" | "ab";
 
+/**
+ * Did this refusal come from the SHAPE of the request body rather than from the
+ * study, the model or the machine?
+ *
+ * Ollama before v0.5 has no structured-output decoding, and a request carrying a
+ * JSON Schema object is answered with a 4xx instead of an answer — the same
+ * rejection the voice composer documents and works around. A 404 is excluded:
+ * that says the MODEL name is wrong, and resending 13 patient frames against a
+ * missing model cannot fix it. Context and GPU refusals are excluded too, because
+ * the provider already parsed them into their own codes — the body shape is not
+ * what failed, and a retry spends the one resource that is short.
+ */
+function isSchemaShapeRejection(r: {
+  diagnostics?: { httpStatus?: number | null; errorCode?: string | null } | null;
+}): boolean {
+  const status = r.diagnostics?.httpStatus ?? null;
+  if (status === null || status < 400 || status > 499 || status === 404) return false;
+  const code = r.diagnostics?.errorCode ?? null;
+  return code === null || code === `HTTP_${status}`;
+}
+
 function resolveNightCloudProvider(mode: NightMode): "deepseek" | "qwen" | "openai" | null {
   if (mode === "deepseek" || mode === "qwen" || mode === "openai") return mode;
   if (mode === "ab") return "deepseek"; // A/B telemetry arm defaults to DeepSeek when opted in
@@ -79,6 +100,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       evalCount?: number | null;
       promptEvalCount?: number | null;
       finishReason?: string | null;
+      formatSent?: "schema" | "json" | null;
     } | null = null;
 
     const { generateAiResponse } = await import("@workspace/ai-providers");
@@ -108,15 +130,32 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
     // ALWAYS run local first — overnight default path unchanged.
     let authoritativeProvider = "ollama";
     let authoritativeModel = vision.model;
-    let direct = await generateAiResponse("ollama", prompt, images, {
-      model: vision.model,
-      numCtx: vision.numCtx,
-      think: vision.think,
-      temperature: vision.temperature,
-      maxTokens: vision.policy.maxTokens,
-      endpointUrl: vision.endpointUrl,
-      timeoutMs: vision.policy.timeoutMs,
-    });
+    const localVisionCall = (format: string | Record<string, unknown>) =>
+      generateAiResponse("ollama", prompt, images, {
+        model: vision.model,
+        numCtx: vision.numCtx,
+        think: vision.think,
+        temperature: vision.temperature,
+        maxTokens: vision.policy.maxTokens,
+        endpointUrl: vision.endpointUrl,
+        timeoutMs: vision.policy.timeoutMs,
+        format,
+      });
+
+    // The contract below rejects anything that is not JSON, and until this line
+    // the request never ASKED for JSON: a prompt sentence is a request, Ollama's
+    // `format` is a guarantee. Measured on the clinic's own overnight lane 2026-11-26:
+    // 7 studies answered in 28.2 s average, each one provider-OK, each one
+    // PARSE_FAILED, and the row was spent as if it had been reported.
+    let direct = await localVisionCall(PROVISIONAL_REPORT_JSON_SCHEMA);
+    let schemaRejected: string | null = null;
+    if (!direct.success && isSchemaShapeRejection(direct)) {
+      schemaRejected = `${direct.diagnostics?.httpStatus ?? "?"}: ${String(direct.error ?? "").replace(/\s+/g, " ").slice(0, 160)}`;
+      // One retry, bare json mode, so a pre-v0.5 Ollama still drafts instead of
+      // failing the study. The frames are unchanged and stay on the LAN, which is
+      // why this is not counted as a second egress in the audit row below.
+      direct = await localVisionCall("json");
+    }
 
     const cloudProvider = resolveNightCloudProvider(nightVisionProvider);
     // STAGE 1 PR-A — the admin flag is necessary. PR-A2 decides whether it is also
@@ -274,8 +313,16 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           evalCount: direct.diagnostics.ollamaEvalCount,
           promptEvalCount: direct.diagnostics.ollamaPromptEvalCount,
           finishReason: direct.diagnostics.finishReason,
+          formatSent: direct.diagnostics.formatSent ?? null,
         }
       : null;
+
+    // Which structured-output enforcement actually rode the call, and whether the
+    // schema attempt had to be downgraded. Without this an empty draft cannot be
+    // read as "the model ignored the schema" vs "this Ollama cannot take a schema".
+    const formatNote = schemaRejected
+      ? `schema_rejected=${schemaRejected}; format=json (retry)`
+      : `format=${lastDiag?.formatSent ?? "unknown"}`;
 
     if (!direct.success) {
       const fail = classifyOvernightProviderFailure({
@@ -307,7 +354,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           modelDigest: null,
           provider: authoritativeProvider,
           degraded: true,
-          detail: fail.detail,
+          detail: `${fail.detail}; ${formatNote}`,
           failureCode: fail.code,
           failureDetail: fail.detail,
           resourceFailureCode:
@@ -361,6 +408,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
     // in scope so "budget exhausted" is not reported as "provider/parse failure".
     let failureCode: string | null = null;
     let failureDetail: string | null = null;
+    let contractReason: string | null = null;
     if (result.degraded) {
       const emptied = classifyOvernightProviderFailure({
         success: true,
@@ -380,6 +428,15 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       });
       failureCode = emptied.code;
       failureDetail = emptied.detail;
+      // The gateway already named the rule the answer broke, and only a parse
+      // refusal can use it: a draft that was emptied by a spent budget never
+      // reached validation. The other code names are left byte-identical because
+      // the clinic's scoreboard groups on them.
+      const contract = /last contract failure — (.+)$/.exec(result.detail ?? "");
+      if (contract?.[1]) contractReason = contract[1].slice(0, 240);
+      if (emptied.code === "PARSE_FAILED" && contractReason) {
+        failureDetail = `${emptied.detail} (${contractReason})`;
+      }
     }
 
     return {
@@ -400,7 +457,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         modelDigest: result.modelDigest,
         provider: result.provider || authoritativeProvider,
         degraded: result.degraded,
-        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}${
+        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}${
           failureCode ? `; cause=${failureCode} (${failureDetail})` : ""
         }`,
         resourceFailureCode: null,

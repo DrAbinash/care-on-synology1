@@ -30,7 +30,11 @@ vi.mock("./imageSendAudit", () => ({
 
 vi.mock("@workspace/db", () => ({ db: {} }));
 vi.mock("@workspace/crypto", () => ({ decryptSecret: (s: string) => s }));
-vi.mock("@workspace/ai-providers", () => ({
+vi.mock("@workspace/ai-providers", async (importOriginal) => ({
+  // The real module spread in so `PROVISIONAL_REPORT_JSON_SCHEMA` — which the
+  // provider now imports to enforce structured output — resolves to the object
+  // production sends. These cases are about the NAME of a failure, not its shape.
+  ...(await importOriginal<Record<string, unknown>>()),
   generateAiResponse: (...args: unknown[]) => h.generateAiResponse(...args),
   requestStructuredReport: (...args: unknown[]) => h.requestStructuredReport(...args),
   defaultModelForProvider: () => "qwen3.7-plus",

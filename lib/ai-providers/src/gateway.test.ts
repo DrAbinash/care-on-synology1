@@ -75,6 +75,49 @@ describe("AI Gateway orchestration (G7)", () => {
     expect(r.detail).toMatch(/deterministic-only/);
   });
 
+  it("names the rule the answer broke, not just that it broke", async () => {
+    // Both of these used to produce the identical sentence, so the clinic could
+    // not tell "the model answered in prose" from "the model answered in JSON
+    // with a number where a string belongs" — and only the second one is a
+    // schema problem.
+    const prose = await requestStructuredReport(baseReq, deps({
+      selectChain: async () => [choice("ollama")],
+      call: async () => ({ success: true, text: "The study is unremarkable." }),
+    }));
+    expect(prose.detail).toContain("last contract failure — ollama/ollama-m: model output is not valid JSON");
+
+    const mistyped = await requestStructuredReport(baseReq, deps({
+      selectChain: async () => [choice("ollama")],
+      // A measurements array survives the repair pass untouched, so this is the
+      // shape that reaches the final rejection instead of being quietly dropped.
+      call: async () => ({
+        success: true,
+        text: JSON.stringify({
+          studyContext: { studyInstanceUid: "ST1" },
+          findings: [],
+          measurements: [{ id: 7, value: 1, unit: true }],
+          impression: [],
+        }),
+      }),
+    }));
+    expect(mistyped.degraded).toBe(true);
+    expect(mistyped.detail).toContain("last contract failure — ollama/ollama-m: measurements.0.id: Expected string, received number");
+    // The message names the received TYPE. If a zod version ever starts echoing
+    // the received value, this is where a model-written sentence could leak into
+    // a pointer the radiologist reads, so it is pinned rather than assumed.
+    expect(mistyped.detail).not.toMatch(/received (7|true)/);
+  });
+
+  it("keeps the bare sentence when no provider ever returned parseable text", async () => {
+    // A lane that died on transport has no contract verdict to report, and
+    // inventing one would point the fix at the schema.
+    const r = await requestStructuredReport(baseReq, deps({
+      selectChain: async () => [choice("ollama")],
+      call: async () => ({ success: false, text: "", error: "ECONNREFUSED" }),
+    }));
+    expect(r.detail).toBe("all providers failed/invalid — deterministic-only");
+  });
+
   it("passes phiPresent=true to the chain selector when images are present", async () => {
     let sawPhi: boolean | undefined;
     await requestStructuredReport({ ...baseReq, images: ["base64data"] }, deps({
