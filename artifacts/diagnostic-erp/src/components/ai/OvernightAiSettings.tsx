@@ -330,7 +330,7 @@ export default function OvernightAiSettings() {
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-0.5 text-muted-foreground">
             <span>Worker: <strong className={
               String(diagnostics.worker) === "HEALTHY" || String(diagnostics.worker) === "HELD_LEGACY" ? "text-foreground"
-                : String(diagnostics.worker) === "PEAK_HOLD" ? "text-amber-700"
+                : String(diagnostics.worker) === "PEAK_HOLD" || String(diagnostics.worker) === "PAUSED" ? "text-amber-700"
                 : "text-red-700"
             }>{String(diagnostics.worker ?? "—")}</strong></span>
             <span>Night window: <strong className="text-foreground">{String(diagnostics.nightWindow ?? "—")}</strong></span>

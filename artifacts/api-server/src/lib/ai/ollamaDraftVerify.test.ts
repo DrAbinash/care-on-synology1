@@ -124,6 +124,42 @@ describe("runOllamaAiDraftVerify", () => {
     expect(worker?.status).toBe("PASS");
   });
 
+  /**
+   * Production 26 Nov: with the overnight lane paused by the operator and 2,456
+   * jobs waiting, this panel answered FAIL + "blocking failure(s) must be fixed
+   * before redeploy". A redeploy cannot lift a pause, so the advice sent someone
+   * to rebuild a working container. The pause must read as a choice.
+   */
+  it("treats an operator pause as a choice, not a blocking failure", async () => {
+    const hb = await import("../radiologyJobConsumerHeartbeat");
+    hb.recordRadiologyJobCronTick({
+      peak: true,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "overnight_paused",
+    });
+    const jobs = await import("../radiologyJobs");
+    vi.mocked(jobs.jobBacklogCounts).mockResolvedValueOnce({
+      pending: 2456,
+      running: 0,
+      deadLetter: 1943,
+    });
+    const { runOllamaAiDraftVerify } = await import("./ollamaDraftVerify");
+    const result = await runOllamaAiDraftVerify({ runDraft: false });
+    expect(result.ok).toBe(true);
+    expect(result.blockingFailed).toBe(false);
+    const worker = result.checks.find((c) => c.name === "Overnight worker");
+    expect(worker?.status).toBe("WARNING");
+    expect(worker?.detail).toMatch(/PAUSED/);
+    expect(worker?.blocking).toBe(false);
+    expect(worker?.remediation).toMatch(/Overnight AI Paused/);
+    expect(worker?.remediation).not.toMatch(/[Rr]edeploy CARE API/);
+    const backlog = result.checks.find((c) => c.name === "Shadow pipeline backlog");
+    expect(backlog?.status).toBe("WARNING");
+    expect(backlog?.blocking).toBe(false);
+  });
+
   it("fails when the queue has pending jobs and the consumer is not registered", async () => {
     const hb = await import("../radiologyJobConsumerHeartbeat");
     hb.resetRadiologyJobConsumerHeartbeatForTests();

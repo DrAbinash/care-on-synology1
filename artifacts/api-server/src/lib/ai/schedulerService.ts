@@ -689,6 +689,7 @@ export async function getOvernightDiagnostics() {
       consumer: consumer.status,
       registered: hb.registered,
       lastCronTickAt: hb.lastCronTickAt,
+      lastSkippedReason: hb.lastSkippedReason,
       lastRan: hb.lastRan,
       lastOutcome: hb.lastOutcome,
       lastError: hb.lastError ?? stats.lastError,
@@ -713,6 +714,7 @@ function describeOvernightFirstStop(input: {
   consumer: string;
   registered: boolean;
   lastCronTickAt: string | null;
+  lastSkippedReason: string | null;
   lastRan: number;
   lastOutcome: string | null;
   lastError: string | null;
@@ -723,6 +725,9 @@ function describeOvernightFirstStop(input: {
 }): string {
   if (!input.registered) return "consumer_not_registered_in_this_api_process";
   if (input.running > 0) return "none_job_running";
+  // Same order the drain applies them in: the operator pause is read before peak.
+  if (input.lastSkippedReason === "overnight_paused") return "operator_paused_overnight_ai";
+  if (input.lastSkippedReason === "ops_unreadable_fail_closed") return "ops_controls_unreadable_fail_closed";
   if (input.peak && input.pending > 0) return "clinic_peak_ai_concurrency_0";
   if (!input.lastCronTickAt) return "drain_timer_registered_but_never_polled";
   if (input.consumer === "STALE") return "drain_tick_stale_or_hung";

@@ -116,6 +116,110 @@ describe("radiology job consumer heartbeat", () => {
     expect(r.status).toBe("HELD_LEGACY");
   });
 
+  /**
+   * The pause return path stamps the heartbeat, so the tick is fresh and this
+   * used to fall through to HEALTHY with 2,456 jobs waiting. Production 26 Nov:
+   * the panel had to invent "STALE" and demand a redeploy that could not help.
+   */
+  it("names an operator pause instead of calling it HEALTHY", () => {
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "overnight_paused",
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2456,
+      running: 0,
+      nightWindow: true,
+      eligibleDueAi: 0,
+      now: new Date("2026-08-17T20:01:10Z"),
+    });
+    expect(r.status).toBe("PAUSED");
+    expect(r.detail).toMatch(/paused by the operator/i);
+  });
+
+  it("does not hide a dead timer behind the pause", () => {
+    // A paused drain must still tick every 60s. If it stopped ticking, the latch
+    // or the timer is broken and PAUSED would be the comforting wrong answer.
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:00:00Z"),
+      peak: false,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "overnight_paused",
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2456,
+      running: 0,
+      nightWindow: true,
+      now: new Date("2026-08-17T20:04:00Z"),
+    });
+    expect(r.status).toBe("STALE");
+  });
+
+  it("reports OPS_UNREADABLE for the fail-closed hold, which is not operator intent", () => {
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "ops_unreadable_fail_closed",
+    });
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2456,
+      running: 0,
+      nightWindow: true,
+      now: new Date("2026-08-17T20:01:10Z"),
+    });
+    expect(r.status).toBe("OPS_UNREADABLE");
+    expect(r.detail).toMatch(/fail-closed/i);
+  });
+
+  /**
+   * Un-pausing has to show up as fast as the drain resumes it. If a later tick
+   * left the pause reason set, the panel would keep saying PAUSED over a lane
+   * that is already claiming jobs.
+   */
+  it("drops the pause reason as soon as a tick reaches the claim path", () => {
+    markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:01:00Z"),
+      peak: false,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "overnight_paused",
+    });
+    expect(getRadiologyJobConsumerHeartbeat().lastSkippedReason).toBe("overnight_paused");
+    recordRadiologyJobCronTick({
+      at: new Date("2026-08-17T20:02:00Z"),
+      peak: false,
+      aiBlocked: false,
+      dueAi: 3,
+      ran: 1,
+      claimedJobId: 4412,
+      claimedType: "ai_shadow_pipeline",
+      outcome: "success",
+      skipped: null,
+    });
+    expect(getRadiologyJobConsumerHeartbeat().lastSkippedReason).toBeNull();
+    const r = deriveRadiologyJobConsumerHealth(getRadiologyJobConsumerHeartbeat(), {
+      queueDepth: 2455,
+      running: 0,
+      nightWindow: true,
+      now: new Date("2026-08-17T20:02:10Z"),
+    });
+    expect(r.status).toBe("HEALTHY");
+  });
+
   it("is HEALTHY when lastRan>0 even if due jobs remain (short fail is still progress)", () => {
     markRadiologyJobConsumerRegistered(new Date("2026-08-17T20:00:00Z"));
     recordRadiologyJobCronTick({
