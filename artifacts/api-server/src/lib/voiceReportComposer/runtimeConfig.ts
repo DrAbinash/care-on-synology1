@@ -8,6 +8,36 @@ import { resolveLocalAiRuntime } from "../aiPipeline/runtimeConfig";
 import { normalizeOllamaBaseUrl } from "../aiPipeline/canonicalLocalAi";
 import { COMPOSER_LOCAL_MAX_NUM_CTX } from "../reportComposer/composerContextBudget";
 
+/**
+ * How long the Composer may wait for the answer it asked for — declared once,
+ * because three places used to write `10–120` independently: this clamp, the
+ * Settings route that validates the stored row, and the Settings input that
+ * offers the value. Same defect class as the two copies of the context ceiling.
+ *
+ * The old 120 s ceiling was chosen when the composer asked for 4,096 tokens of
+ * context. It now asks for up to 16,384, and the box that made that window legal
+ * also measured what it costs: **107 s** cold for 4 images plus a full-length
+ * typed lumbar report (`COMPOSER_LOCAL_MAX_NUM_CTX` in
+ * `reportComposer/composerContextBudget`, recorded by #1442). A 13 % margin on
+ * the slowest legitimate request is not a budget — and when it is exceeded the
+ * radiologist sees a timeout where there was a draft being written.
+ *
+ * 300 s is not chosen for its own sake: it is `AI_REQUEST_TIMEOUT_DEFAULT_SECONDS`
+ * in `lib/ai-providers` — the deadline CARE already lets an interactive
+ * six-image draft run to. With the ceiling here at the same figure, no lane can
+ * be configured to wait longer than another lane already does, and the 900 s
+ * provider ceiling stays above both.
+ *
+ * The DEFAULT stays 90 s: the owner's 2026-10-23 deploy-gate ruling (45 s timed
+ * out on 3.1 % of cold starts and lost every contended request; 90 s covers the
+ * worst measured case with ~49 % margin). Nothing in this change alters what the
+ * clinic runs today — it makes the largest-window request survivable when an
+ * operator asks for it, instead of silently unreachable.
+ */
+export const COMPOSER_TIMEOUT_SECONDS_MIN = 10;
+export const COMPOSER_TIMEOUT_SECONDS_DEFAULT = 90;
+export const COMPOSER_TIMEOUT_SECONDS_MAX = 300;
+
 export type ComposerRuntime = {
   enabled: boolean;
   /**
@@ -44,11 +74,10 @@ export async function resolveComposerRuntime(force = false): Promise<ComposerRun
   let fallbackModel: string | null = null;
   let numCtx = 4096;
   let temperature = 0.1;
-  // Approved deploy-gate default (owner 2026-10-23): 45 s measured a 3.1 %
-  // cold-start timeout rate and loses every contended request (60.4 s worst);
-  // 90 s covers the worst measured case with ~49 % margin. An explicit
-  // clinic_settings value still wins (clamp 10–120).
-  let timeoutSeconds = 90;
+  // The owner-approved deploy-gate default, and the band an explicit
+  // clinic_settings value is clamped into — both documented once, on
+  // COMPOSER_TIMEOUT_SECONDS_* above.
+  let timeoutSeconds = COMPOSER_TIMEOUT_SECONDS_DEFAULT;
   let localOnly = false;
 
   try {
@@ -74,7 +103,10 @@ export async function resolveComposerRuntime(force = false): Promise<ComposerRun
       // says it will use, and no further.
       numCtx = Math.max(2048, Math.min(COMPOSER_LOCAL_MAX_NUM_CTX, Number(row.ollamaComposerNumCtx ?? 4096)));
       temperature = Math.max(0, Math.min(1, Number(row.ollamaComposerTemperature ?? 0.1)));
-      timeoutSeconds = Math.max(10, Math.min(120, Number(row.ollamaComposerTimeoutSeconds ?? 90)));
+      timeoutSeconds = Math.max(
+        COMPOSER_TIMEOUT_SECONDS_MIN,
+        Math.min(COMPOSER_TIMEOUT_SECONDS_MAX, Number(row.ollamaComposerTimeoutSeconds ?? COMPOSER_TIMEOUT_SECONDS_DEFAULT)),
+      );
       localOnly = row.ollamaLocalOnly ?? false;
     }
   } catch {

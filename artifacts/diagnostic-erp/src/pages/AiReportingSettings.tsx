@@ -14,6 +14,11 @@ import { OllamaAiDraftVerifyPanel } from "@/components/radiology/OllamaAiDraftVe
 import { AiPipelineSelfTestPanel } from "@/components/radiology/AiPipelineSelfTestPanel";
 import { ReportComposerTestPanel, type ComposerRuntimeDiag } from "@/components/ai/ReportComposerTestPanel";
 import {
+  COMPOSER_TIMEOUT_SECONDS_DEFAULT,
+  COMPOSER_TIMEOUT_SECONDS_MAX,
+  COMPOSER_TIMEOUT_SECONDS_MIN,
+} from "@/lib/reportComposer/types";
+import {
   cacheAgeLabel,
   isKnownModelsCacheFresh,
   mergeDiscoveredModels,
@@ -430,8 +435,9 @@ export function AiReportingPanel() {
     // F-10 (audit): must match the DB default. The 90-second migration
     // (zzzz..._composer_timeout_default_90.sql) exists to remove the cold-start
     // timeout rate; this screen previously started from 45, so a save fired
-    // before hydration re-persisted 45 over production values.
-    composerTimeoutSeconds: 90,
+    // before hydration re-persisted 45 over production values. Named constant
+    // now, because "must match" written as a literal is how it stopped matching.
+    composerTimeoutSeconds: COMPOSER_TIMEOUT_SECONDS_DEFAULT,
     backgroundEnabled: true,
     reviewBeforeApply: true,
     autoCompose: false,
@@ -1467,8 +1473,8 @@ export function AiReportingPanel() {
                   <label className="text-[10px] text-muted-foreground">Timeout (sec)</label>
                   <input
                     type="number"
-                    min={10}
-                    max={120}
+                    min={COMPOSER_TIMEOUT_SECONDS_MIN}
+                    max={COMPOSER_TIMEOUT_SECONDS_MAX}
                     step={5}
                     value={localAi.composerTimeoutSeconds}
                     onChange={(e) => setLocalAi((s) => ({ ...s, composerTimeoutSeconds: Number(e.target.value) }))}
