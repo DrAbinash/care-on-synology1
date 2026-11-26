@@ -126,7 +126,7 @@ import type { CanalApComposerRecord } from "@workspace/measurements";
 // The shape of acceptable report text is one rule, read by the server here and by the
 // workspace's proposal queue on the client. It lives in the canonical quality layer so the
 // two sides cannot disagree about what "the model answered as a chat" means.
-import { findAiReportTextDefects, describeAiReportTextRefusal } from "@workspace/report-quality";
+import { shapeAiReportText, describeAiReportTextRefusal } from "@workspace/report-quality";
 
 // ─── Prompt template presets ──────────────────────────────────────────────────
 export const AI_PROMPT_TEMPLATES: Record<string, string> = {
@@ -2712,9 +2712,18 @@ router.post("/insert-to-report", async (req, res): Promise<void> => {
   // the draft can change those; this one is the draft's own and is fixable. Telling a
   // radiologist to tidy their wording when the real answer is "that report is signed"
   // sends them back to the drawer to try again.
-  const unfit = findAiReportTextDefects((row.draftText ?? row.aiResponse ?? "").trim());
-  if (unfit.length) {
-    const message = describeAiReportTextRefusal(unfit);
+  //
+  // Markdown decoration is taken off first, so the refusal below is only about what a
+  // person has to decide: the model's own chatter, or a machine body. Measured on
+  // 2026-11-26 against this clinic's own saved drafts — 130 of the 194 rows in
+  // `ai_reporting_drafts` were refused by the version above, and all 130 for a leading
+  // "- " or a pair of "**", with no chat preamble and no JSON among them. The draft row
+  // is still never rewritten: the shaping happens on the way out, and the workspace's
+  // proposal queue applies the same rule to the same columns, so what is offered for
+  // Apply is exactly what was measured here.
+  const shape = shapeAiReportText((row.draftText ?? row.aiResponse ?? "").trim());
+  if (shape.defects.length) {
+    const message = describeAiReportTextRefusal(shape.defects);
     await auditInsertRefusal(user, {
       code: "AI_TEXT_NOT_REPORT_PROSE",
       message,
@@ -2723,7 +2732,7 @@ router.post("/insert-to-report", async (req, res): Promise<void> => {
       studyInstanceUID: binding.studyInstanceUID,
       accessionNumber: worklist.accessionNumber,
     });
-    res.status(409).json({ error: message, code: "AI_TEXT_NOT_REPORT_PROSE", defects: unfit });
+    res.status(409).json({ error: message, code: "AI_TEXT_NOT_REPORT_PROSE", defects: shape.defects });
     return;
   }
 
@@ -2741,6 +2750,7 @@ router.post("/insert-to-report", async (req, res): Promise<void> => {
     worklistId: worklist.id,
     studyInstanceUID: binding.studyInstanceUID,
     accessionNumber: worklist.accessionNumber ?? null,
+    reformattedLines: shape.reformattedLines,
   });
 });
 

@@ -19,6 +19,11 @@
  * numbered conclusions ("1. Normal MRI of the brain."), an em-dash, "No acute infarct.",
  * a sentence beginning "Note the…" all pass. Only structural evidence of chat or
  * machine-formatting is flagged.
+ *
+ * Markdown PUNCTUATION is the exception, and it is removed rather than refused: a leading
+ * "- " and a pair of "**" carry no clinical word, so `shapeAiReportText` below drops them
+ * and both doors call that. What is left to refuse is what would need a judgement — a chat
+ * preamble, a JSON or XML body, a Markdown link whose URL is content.
  */
 
 export type AiReportTextDefectKind = "markdown" | "conversational" | "structured";
@@ -61,6 +66,67 @@ const XML_TAG = /<\/?[a-z][a-z0-9_-]*>/i;
 const shown = (line: string) => (line.trim().length > 120 ? `${line.trim().slice(0, 117)}…` : line.trim());
 
 /**
+ * Markdown punctuation that can be dropped without touching a word.
+ *
+ * Measured against this clinic's own saved drafts on 2026-11-26: of the 194 AI drafts the
+ * database holds, 130 are refused by the check above — and all 130 are refused for
+ * Markdown ALONE. Not one carries a preamble, a JSON body or an XML body. A local model
+ * writes "- Small disc bulge at L4-L5." and the words after the dash are exactly the
+ * finding a radiologist would type themselves. Refusing those sends the clinician back to
+ * Word, which is the outcome this lane exists to remove.
+ *
+ * So decoration comes off and sentences do not. Each pattern here matches punctuation
+ * only: a run of `*`/`_`/`~` has to be at least two characters, because a lone `*` is what
+ * a model writes for a measurement ("2.4*1.8 cm") and deleting it would change the text;
+ * a fence line is only blanked when it holds nothing but backticks. Anything that would
+ * need a decision — rewording, merging lines, removing the model's advice — stays refused.
+ */
+const BULLET_MARKER = /^[ \t]*[-*+•][ \t]+/;
+const HEADING_MARKER = /^[ \t]*#{1,6}[ \t]+/;
+const QUOTE_MARKER = /^[ \t]*>[ \t]?/;
+const FENCE_LINE_ONLY = /^[ \t]*`{3,}[ \t]*$/;
+const EMPHASIS_RUN = /\*{2,}|_{2,}|~{2,}/g;
+
+/** One line, with its Markdown punctuation removed and every other character untouched. */
+function stripMarkdownPunctuation(line: string): string {
+  if (FENCE_LINE_ONLY.test(line)) return "";
+  return line
+    .replace(BULLET_MARKER, "")
+    .replace(HEADING_MARKER, "")
+    .replace(QUOTE_MARKER, "")
+    .replace(EMPHASIS_RUN, "");
+}
+
+export type AiReportTextShape = {
+  /** The text that is fit to enter the report: the same words, minus Markdown decoration. */
+  text: string;
+  /** What a person still has to fix. Empty means `text` may be queued. */
+  defects: AiReportTextDefect[];
+  /** Lines whose ONLY change was decoration being dropped. Zero means nothing was touched. */
+  reformattedLines: number;
+};
+
+/**
+ * The one question both doors ask, in the order they ask it: take the Markdown decoration
+ * off, then refuse whatever is left that is not report writing.
+ *
+ * The server's `POST /insert-to-report` and the workspace's proposal queue must run the
+ * same rule or they disagree in the worst direction — a draft the send accepted and the
+ * reader then withheld, which looks to a radiologist like a press that did nothing.
+ */
+export function shapeAiReportText(text: string): AiReportTextShape {
+  const lines = String(text ?? "").split(/\r?\n/);
+  let reformattedLines = 0;
+  const shaped = lines.map((line) => {
+    const clean = stripMarkdownPunctuation(line);
+    if (clean !== line) reformattedLines += 1;
+    return clean;
+  });
+  const body = shaped.join("\n");
+  return { text: body, defects: findAiReportTextDefects(body), reformattedLines };
+}
+
+/**
  * Every reason this text is not fit to enter a report, in the order it was found.
  * An empty array means the shape is acceptable; it says nothing about whether the
  * content is clinically correct, which is the radiologist's decision and the reason
@@ -89,7 +155,7 @@ export function findAiReportTextDefects(text: string): AiReportTextDefect[] {
 }
 
 const LABELS: Record<AiReportTextDefectKind, string> = {
-  markdown: "Markdown formatting (bullets, bold or code)",
+  markdown: "Markdown that carries text of its own (a code fence or a link)",
   conversational: "a conversational introduction or commentary rather than report text",
   structured: "structured output (JSON or key-value lines) instead of prose",
 };

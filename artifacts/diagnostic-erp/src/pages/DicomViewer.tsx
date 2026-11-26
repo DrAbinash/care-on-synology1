@@ -69,6 +69,8 @@ interface InsertToReportResult {
   worklistId?: number | null;
   studyInstanceUID?: string | null;
   accessionNumber?: string | null;
+  /** Lines the door took Markdown punctuation off. The words are the clinician's own. */
+  reformattedLines?: number;
 }
 
 interface AiDraft {
@@ -286,11 +288,20 @@ function AiDrawer({
       // reporting workspace is the only place that owns one. So the door queues the
       // text for that examination and sends the clinician there, where Apply is the
       // write and its own toast is the only place "added to the report" is said.
+      //
+      // The count is said because the door now takes Markdown punctuation off a draft on
+      // the way to the queue. A radiologist who typed "- " themselves and one whose model
+      // answered in bullets both deserve to be told the marks were dropped — and that not
+      // one word was.
+      const reformatted = Number(data?.reformattedLines) || 0;
+      const shapeNote = reformatted
+        ? ` ${reformatted} ${reformatted === 1 ? "line was" : "lines were"} reformatted from Markdown into plain text; no words were changed.`
+        : "";
       toast({
         title: "Sent to the report for review",
         description: data?.worklistId
-          ? "Open the reporting workspace and press Apply — nothing has been written to the report yet."
-          : "Queued for this study's report. Nothing has been written to the report yet.",
+          ? `Open the reporting workspace and press Apply — nothing has been written to the report yet.${shapeNote}`
+          : `Queued for this study's report. Nothing has been written to the report yet.${shapeNote}`,
         duration: 9000,
       });
       void refetchDrafts();

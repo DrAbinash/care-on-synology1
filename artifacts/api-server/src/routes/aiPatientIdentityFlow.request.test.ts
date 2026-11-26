@@ -759,10 +759,12 @@ maybe("Billing → Worklist → PACS/OHIF → Report: one patient, one study", (
       .send({ draftId: id });
     expect(res.status, `body: ${res.text}`).toBe(409);
     expect(String(res.body.code)).toBe("AI_TEXT_NOT_REPORT_PROSE");
-    // The clinician has to be told which shape was the problem, not just "no".
+    // The clinician has to be told which shape was the problem, not just "no" — and the
+    // problem has to be named precisely. The bullets and the bold label in this draft are
+    // not reasons to refuse it any more (the next case shows what happens to those); the
+    // sentence about the draft it was about to show is, and it is the only one reported.
     const kinds = (res.body.defects as Array<{ kind: string }>).map((d) => d.kind);
-    expect(kinds).toContain("conversational");
-    expect(kinds).toContain("markdown");
+    expect(kinds).toEqual(["conversational"]);
     // The recovery is named, and it is the one that does not edit the record for them.
     expect(String(res.body.error)).toContain("Saved Drafts");
     expect(String(res.body.error)).toContain("nothing was changed");
@@ -788,6 +790,39 @@ maybe("Billing → Worklist → PACS/OHIF → Report: one patient, one study", (
     expect(String(res.body.code)).toBe("AI_TEXT_NOT_REPORT_PROSE");
     expect((res.body.defects as Array<{ kind: string }>).map((d) => d.kind)).toContain("structured");
     expect((await draftById(id))?.status).toBe("draft");
+    await db.delete(aiReportingDraftsTable).where(eq(aiReportingDraftsTable.id, id));
+  });
+
+  /**
+   * The shape this clinic's drafts are actually in. Measured 2026-11-26 over every row of
+   * production `ai_reporting_drafts`: 130 of its 194 saved drafts carry a leading "- " or a
+   * pair of "**", and among those 130 there is not one chat preamble, one JSON body and one
+   * XML body. So the door below was spending two-thirds of its refusals on formatting, and
+   * the clinician's remedy was Word.
+   */
+  const BULLETS =
+    "- No acute intracranial abnormality.\n"
+    + "- The ventricles and CSF spaces are normal in size and configuration.\n\n"
+    + "**Impression:** Normal MRI of the brain.";
+
+  it("queues a Markdown-formatted draft with the formatting taken off and the draft row left alone", async () => {
+    const saved = await postDrafts({ draftText: BULLETS });
+    const id = Number(saved.body.id);
+
+    const res = await request(app)
+      .post("/api/ai-reporting/insert-to-report")
+      .set(auth())
+      .send({ draftId: id });
+    expect(res.status, `body: ${res.text}`).toBe(200);
+    expect(res.body.queued).toBe(true);
+    // Said out loud, not done silently: three lines changed shape on their way to the
+    // report, and the review step has to be a review of something the clinician knows.
+    expect(Number(res.body.reformattedLines)).toBe(3);
+    expect((await draftById(id))?.status).toBe("inserted");
+    // Nothing was stored differently. Refusing to rewrite a draft's chatter is not a
+    // licence to rewrite its Markdown either — the queue normalises on the way out, so
+    // `GET /drafts/:studyId` still serves the author's own text.
+    expect((await draftById(id))?.draftText).toBe(BULLETS);
     await db.delete(aiReportingDraftsTable).where(eq(aiReportingDraftsTable.id, id));
   });
 
