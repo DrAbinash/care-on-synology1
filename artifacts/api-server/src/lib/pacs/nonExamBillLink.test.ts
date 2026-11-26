@@ -5,7 +5,9 @@
  * films the nightly bill-link reconciler refused as "ambiguous". The refusals were
  * not weak evidence — they were two equally strong candidates for one film, which
  * is the one thing a unique-winner rule cannot decide. These tests pin both
- * directions: the films the list unsticks, and the two it must leave alone.
+ * directions: the films the list unsticks, and the two it must leave alone. The CT
+ * contrast case is the exception — its shape is built from the catalogue, because
+ * no CT film was in that batch of refusals.
  */
 import { describe, expect, it } from "vitest";
 import type { BilledTestInput, DicomInput } from "./matchingEngine";
@@ -177,6 +179,35 @@ describe("non-exam bill lines in the bill-link lanes", () => {
     ];
     expect(ct[0]!.points).toBe(ct[1]!.points);
     expect(selectUniqueNameReferralAutoLink(ct)).toBeNull();
+  });
+
+  /**
+   * The CT leg of the owner's 26 Nov ruling ("is contrast will have no study. its
+   * just contast"), in the shape the code really appears in: a plain head booked
+   * with a contrast dose on one bill. `CONTRATCT` is 11 bill lines with 1 film over
+   * the 45 days to 26 Nov, so the pair is measured on production, but unlike the
+   * fixtures above it is not one of the six refused films — none of those were CT
+   * contrast ties, so the shape is constructed from the catalogue.
+   */
+  it("links the CT examination over a booked contrast dose", () => {
+    const ctFilm = film({ modality: "CT", studyDescription: "CT HEAD PLAIN + CONTRAST" });
+    const ranked = [
+      rankBillCandidate(
+        ctFilm,
+        line(19306, { modality: "CT", testName: "NCCT HEAD", testCode: "CT030" }),
+      ),
+      rankBillCandidate(
+        ctFilm,
+        line(19307, { modality: "CT", testName: "CT CONTRAST BRAIN", testCode: "CONTRATCT" }),
+      ),
+    ];
+    // "head" links to the first line and "contrast" to the second, and the word leg
+    // is worth the same 10 either way, so the scorer ties and only the code decides.
+    expect(ranked.map((c) => c.points)).toEqual([90, 90]);
+    expect(ranked[1]!.nonExamBillLine).toBe(true);
+    expect(selectUniqueNameReferralAutoLink(ranked)?.studyId).toBe(19306);
+    expect(selectUniqueAutoLinkCandidate(asPool(ranked))?.studyId).toBe(19306);
+    expect(nameReferralAutoLinkPool(ranked).map((c) => c.studyId)).toEqual([19306]);
   });
 
   it("puts the examination above the add-on in the Match Center list, and keeps both", () => {
