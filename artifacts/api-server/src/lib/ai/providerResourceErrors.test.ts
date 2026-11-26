@@ -70,12 +70,14 @@ describe("classifyResourceFailure", () => {
 
 describe("detectContextEdgeTruncation", () => {
   it("is true for the shape the clinic's overnight rows actually have", () => {
-    // `eval=367` against `num_predict=4096` at `num_ctx=16384` is the recorded production
-    // shape: 692 of the 709 drafts labelled "budget exhausted" stopped short of the budget
-    // they asked for. Stopping 367 tokens into a 4,096-token answer while `done_reason` still
-    // says "length" means the window closed first. `prompt_eval=16017` is NOT a recorded
-    // number — nothing in the lane ever recorded it, which is the whole defect; it is the
-    // smallest input counter consistent with those facts, i.e. num_ctx minus the eval it used.
+    // The recorded production shape: 692 of the 709 drafts labelled "budget exhausted"
+    // stopped short of the budget they asked for, at a median `eval` of 396 tokens against
+    // `num_predict=4096` — 683 of them at 13 images in a `num_ctx=16384` window, spanning
+    // `eval` 86–901. Stopping a few hundred tokens into a 4,096-token answer while
+    // `done_reason` still says "length" means the window closed first. `prompt_eval=16017`
+    // is NOT a recorded number — nothing in the lane ever recorded it, which is the whole
+    // defect; it is the smallest input counter consistent with those facts, i.e. num_ctx
+    // minus the eval the run actually used.
     expect(
       detectContextEdgeTruncation({
         responseLength: 0,
