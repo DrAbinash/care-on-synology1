@@ -92,8 +92,8 @@ router.patch("/:key", requireAdminRole, async (req: StaffAuthRequest, res) => {
   if (!existing) {
     // The registry is code-backed, so a declared key names a switch that real code
     // reads. Creating the row here is the supported way to turn it on when the seed
-    // never landed — a deployed database skips any migration file it has already
-    // recorded as "current" (docker/db-patch-entrypoint.sh _ledger_state), so a row
+    // never landed — a deployed database never re-runs a file its ledger already
+    // calls 'current' (docker/db-patch-entrypoint.sh:619 ledger_verdict), so a row
     // its original batch missed cannot be added by re-running that batch. Stopping at
     // 404 instead meant the flag read OFF with no way to switch it on and no message
     // saying so. The wired and dependency gates above already ran, so an inert flag

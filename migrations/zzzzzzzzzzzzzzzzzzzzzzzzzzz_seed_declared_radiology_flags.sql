@@ -8,8 +8,8 @@
 --     any migration, so no database has ever had them;
 --   * ff_radiology_catalog does have an INSERT (add_radiology_feature_flags.sql:23),
 --     but a deployed database cannot re-run it: the migration pipeline keys its
---     ledger on name+kind+sha and skips anything it has recorded as "current"
---     forever (docker/db-patch-entrypoint.sh _ledger_state). A row that batch
+--     ledger on name+kind+sha and calls anything it has recorded 'current'
+--     forever (docker/db-patch-entrypoint.sh:619 ledger_verdict). A row that batch
 --     missed is missing for good — the failure class docs/MIGRATION_LEDGER_AUDIT.md
 --     already describes for schema.
 --
