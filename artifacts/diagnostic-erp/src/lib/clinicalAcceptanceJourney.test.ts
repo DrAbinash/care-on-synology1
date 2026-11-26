@@ -43,7 +43,7 @@ import { defaultScreeningState } from "./mriSpineScreening";
 import { defaultVascularTechnique } from "./mriBrainVascularTechnique";
 import { emptyViewerMeasurementsState } from "./structuredViewerMeasurements";
 import { generateReportPDF, DEFAULT_PRINT_SETTINGS } from "./reportPdfGenerator";
-import { createInstrumentedPdf } from "./testSupport/instrumentedPdf";
+import { createInstrumentedPdf, getDrawnLines } from "./testSupport/instrumentedPdf";
 import {
   buildCareStructuredJsonPatch,
   composeStructuredJsonColumn,
@@ -359,7 +359,10 @@ describe("clinical acceptance journeys — executed against the real engine", ()
         { name: "TEST DIAGNOSTICS", address: "TEST ADDRESS", phone: "TEST PHONE", email: "t@e.com" },
         { save: false, doc: inst.doc },
       );
-      const page = inst.drawnTexts.map((t) => t.text.trim());
+      // The drawn LINES, not the draws: prose is emitted word by word so that a
+      // mark can carry its own weight, and joining raw draws would read this
+      // report as one word per line — `getDrawnLines` puts the lines back.
+      const page = getDrawnLines(inst).map((l) => l.text);
       const whole = page.join("\n");
       // Identity: the right patient, the right examination, on the printed page.
       expect(whole).toContain("ACCEPTANCE PATIENT");
