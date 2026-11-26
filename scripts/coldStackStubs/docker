@@ -1,0 +1,112 @@
+#!/bin/bash
+# Stub `docker` for the recover-cold-stack harness.
+#
+# It does no container work. Every invocation is logged verbatim to $CALLS so a
+# scenario can assert on the exact sequence AND on the verbs that must never
+# appear, and its answers are read from files under $STATE. It is a small state
+# machine, not a fixture: `compose up -d --no-deps db` can flip that service to
+# `running` and release the pg_isready gate, which is what lets the harness test
+# the ordering rule (start db, wait, then redis) instead of only the happy path.
+#
+# Modelled on scripts/dockerDaemonProbeStubs and scripts/deployScriptStubs, whose
+# shared lesson is the affirmative invariant: a PATH that silently fell through to
+# a real binary on Linux CI produces a green scenario that proved nothing.
+printf 'docker %s\n' "$*" >> "$CALLS"
+
+# $STATE/hang holds seconds: the measured 2026-11-22 signature, where the daemon
+# accepted the connection and never replied. Only the CALLER'S own bound can come
+# back from this, which is what the timeout mutant is about.
+if [ -s "$STATE/hang" ]; then sleep "$(cat "$STATE/hang")"; fi
+
+val() { if [ -f "$STATE/$1" ]; then cat "$STATE/$1"; fi; }
+num() { if [ -s "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s' "$2"; fi; }
+
+case "${1:-}" in
+  inspect)
+    shift
+    fmt=""
+    if [ "${1:-}" = "--format" ]; then fmt="${2:-}"; shift 2; fi
+    name="${1:-}"
+    name="${name#/}"
+    case "$fmt" in
+      *".Mounts"*)
+        # care-db's named volume. $STATE/db.volume-empty stands for the container
+        # having no readable mount at all, which is a different state from a name
+        # that does not resolve to a volume. A per-container file wins so the
+        # after-recreate comparison can be pointed at a different volume.
+        if [ "$(num db.volume-empty 0)" = 1 ]; then exit 0; fi
+        per="$STATE/db.volume-$name"
+        if [ -f "$per" ]; then cat "$per"; else val db.volume; fi
+        exit 0 ;;
+      *".State.Status"*)
+        st="$(val "status.$name")"
+        if [ -z "$st" ]; then
+          printf 'Error: No such object: %s\n' "$name" >&2
+          exit 1
+        fi
+        printf '%s\n' "$st"
+        exit 0 ;;
+    esac
+    printf 'UNSTUBBED inspect format: %s\n' "$fmt" >&2
+    exit 1 ;;
+
+  volume)
+    # `docker volume inspect NAME` — only the existence question is asked.
+    shift
+    [ "${1:-}" = "inspect" ] && shift
+    vn="${1:-}"
+    if [ "$(num volume.exists 1)" = 1 ]; then
+      printf '[{"Name":"%s"}]\n' "$vn"
+      exit 0
+    fi
+    printf 'Error: No such volume: %s\n' "$vn" >&2
+    exit 1 ;;
+
+  exec)
+    shift
+    container="${1:-}"; shift
+    case "${1:-}" in
+      pg_isready)
+        # db.never-ready is the "Postgres started but never accepts connections"
+        # state, which is what has to stop the script before it boots the api.
+        [ "$(num db.never-ready 0)" = 1 ] && exit 1
+        exit "$(num pg.rc 0)" ;;
+      redis-cli)
+        [ "$(num redis.never-ready 0)" = 1 ] && exit 1
+        [ "$(num redis.pong 1)" = 1 ] && printf 'PONG\n'
+        exit 0 ;;
+    esac
+    printf 'UNSTUBBED exec: %s %s\n' "$container" "${1:-}" >&2
+    exit 1 ;;
+
+  compose)
+    shift
+    [ "${1:-}" = "-p" ] && shift 2
+    case "${1:-}" in
+      up)
+        # argv: up -d --no-deps <service>
+        shift
+        svc=""
+        for a in "$@"; do case "$a" in -*) ;; *) svc="$a" ;; esac; done
+        rcn="up.$svc.rc"
+        if [ "$(num advance 0)" = 1 ] && [ "$(num "$rcn" 0)" = 0 ]; then
+          case "$svc" in
+            db)
+              printf 'running 0\n' > "$STATE/status.care-db"
+              [ "$(num db.never-ready 0)" = 1 ] || printf '0\n' > "$STATE/pg.rc"
+              [ "$(num volume.change 0)" = 1 ] && printf 'care_orphan_empty_db\n' > "$STATE/db.volume" ;;
+            redis) printf 'running 0\n' > "$STATE/status.care-redis" ;;
+            api)   printf 'running 0\n' > "$STATE/status.care-api" ;;
+            web)   printf 'running 0\n' > "$STATE/status.care-web" ;;
+          esac
+        fi
+        printf ' Container care-%s  Started\n' "$svc"
+        exit "$(num "$rcn" 0)" ;;
+      version) printf 'Docker Compose version v2.24.0\n'; exit 0 ;;
+    esac
+    printf 'UNSTUBBED compose subcommand: %s\n' "${1:-}" >&2
+    exit 1 ;;
+esac
+
+printf 'UNSTUBBED docker call: %s\n' "${1:-}" >&2
+exit 1
