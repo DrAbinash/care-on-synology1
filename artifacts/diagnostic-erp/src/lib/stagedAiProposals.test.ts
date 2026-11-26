@@ -147,10 +147,36 @@ describe("pendingReportInserts / unfitReportInserts — chat never reaches the q
     ]);
     const withheld = unfitReportInserts(rows);
     expect(withheld.map((w) => w.draftId)).toEqual([22, 23]);
-    expect(withheld[0].defects.map((d) => d.kind)).toEqual(
-      expect.arrayContaining(["conversational", "markdown"]),
-    );
+    // Row 22's bullets and bold marks are no longer a reason to withhold: the queue
+    // normalises those, so the only thing left to refuse is the model talking about the
+    // draft. That is what `unfitReportInserts` names, and nothing else.
+    expect(withheld[0].defects.map((d) => d.kind)).toEqual(["conversational"]);
     expect(withheld[1].defects.map((d) => d.kind)).toContain("structured");
+    // Withheld rows are shown as the draft actually holds them, marks and all, so the
+    // clinician is reading the record rather than a version the code already edited.
+    expect(withheld[0].text).toBe(CHAT);
+  });
+
+  it("offers a Markdown-formatted draft with the formatting taken off and the sentences kept", () => {
+    // Measured on this clinic's own rows, 2026-11-26: 130 of 194 saved AI drafts are
+    // bullet lists or bold labels, and every one of them used to be withheld. The words
+    // in those drafts are findings; the marks around them are not.
+    const bulleted = [
+      {
+        id: 31,
+        status: "inserted",
+        draftText: "- Small disc bulge at L4-L5 with no canal stenosis.\n**Impression:** No acute abnormality.",
+        aiResponse: null,
+      },
+    ];
+    expect(pendingReportInserts(bulleted)).toEqual([
+      {
+        findingKey: "ai-report-draft:31",
+        text: "Small disc bulge at L4-L5 with no canal stenosis.\nImpression: No acute abnormality.",
+        draftId: 31,
+      },
+    ]);
+    expect(unfitReportInserts(bulleted)).toEqual([]);
   });
 
   it("takes the draft back once the clinician has cleaned it up", () => {

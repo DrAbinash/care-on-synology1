@@ -234,9 +234,11 @@ export type {
 
 // Is AI output fit to enter a report at all? The server's insert door and the client's
 // proposal queue both read this, so the two sides cannot drift on what "the model answered
-// as a chat" means. Shape only — it rewrites nothing and judges no clinical content.
+// as a chat" means. Shape only: Markdown decoration comes off, nothing is reworded, and no
+// clinical content is judged.
 export {
   findAiReportTextDefects,
+  shapeAiReportText,
   describeAiReportTextRefusal,
 } from "./aiDraftShape";
-export type { AiReportTextDefect, AiReportTextDefectKind } from "./aiDraftShape";
+export type { AiReportTextDefect, AiReportTextDefectKind, AiReportTextShape } from "./aiDraftShape";

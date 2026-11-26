@@ -11,7 +11,7 @@
  */
 // One shape rule, shared with the server's insert door, so client and server cannot
 // disagree about what counts as report prose.
-import { findAiReportTextDefects, type AiReportTextDefect } from "@workspace/report-quality";
+import { shapeAiReportText, type AiReportTextDefect } from "@workspace/report-quality";
 
 export interface BindableFinding {
   key: string;
@@ -100,37 +100,51 @@ export function aiReportInsertKey(draftId: number | string): string {
  * and Discard is right there.
  *
  * Text IS filtered by shape, and that is not a comment on the author: a draft that reads
- * as the model talking (Markdown, a preamble, a JSON body) must not be one press away
- * from a clinician's Findings. The door refuses such a send now, but a row stamped
- * `inserted` before that guard existed is still sitting in the study's history, and
- * `Apply` cannot tell a finding from a chat reply. `unfitReportInserts` reports the same
- * rows so the workspace can say so out loud instead of leaving a dead draft invisible.
+ * as the model talking (a preamble, a JSON body) must not be one press away from a
+ * clinician's Findings. The door refuses such a send now, but a row stamped `inserted`
+ * before that guard existed is still sitting in the study's history, and `Apply` cannot
+ * tell a finding from a chat reply. `unfitReportInserts` reports the same rows so the
+ * workspace can say so out loud instead of leaving a dead draft invisible.
+ *
+ * Markdown punctuation is the exception, and it is taken off here rather than refused:
+ * 130 of this clinic's 194 saved AI drafts are bullet lists or bold labels with sound
+ * sentences inside them, and withholding those is how the clinic stayed on Word. The
+ * words are untouched — see `shapeAiReportText` — and the queue offers the plain-text form
+ * so what Apply inserts is what the send door measured.
  */
 export function pendingReportInserts(
   rows: readonly AiReportDraftRow[],
 ): { findingKey: string; text: string; draftId: number }[] {
-  return queuedReportInserts(rows).filter((entry) => findAiReportTextDefects(entry.text).length === 0);
+  return queuedReportInserts(rows)
+    .filter((entry) => entry.defects.length === 0)
+    .map(({ findingKey, text, draftId }) => ({ findingKey, text, draftId }));
 }
 
 /** Queued rows whose text is not report prose — withheld from the queue, named to the clinician. */
 export function unfitReportInserts(
   rows: readonly AiReportDraftRow[],
 ): { findingKey: string; text: string; draftId: number; defects: AiReportTextDefect[] }[] {
+  // `text` stays the raw draft here: this list exists so a clinician can read what the
+  // row actually holds and decide, which the decoration-stripped queue text would hide.
   return queuedReportInserts(rows)
-    .map((entry) => ({ ...entry, defects: findAiReportTextDefects(entry.text) }))
-    .filter((entry) => entry.defects.length > 0);
+    .filter((entry) => entry.defects.length > 0)
+    .map(({ findingKey, raw, draftId, defects }) => ({ findingKey, text: raw, draftId, defects }));
 }
 
 function queuedReportInserts(rows: readonly AiReportDraftRow[]) {
-  const out: { findingKey: string; text: string; draftId: number }[] = [];
+  const out: { findingKey: string; text: string; raw: string; draftId: number; defects: AiReportTextDefect[] }[] = [];
   for (const row of rows) {
     if (row.status !== "inserted") continue;
     // `draftText` is what the clinician left in the editor after editing the model's
     // answer; `aiResponse` is the raw answer. The edited text wins — that is the
     // radiologist's own words, and the whole point of the review step.
-    const text = (row.draftText ?? row.aiResponse ?? "").trim();
-    if (!text) continue;
-    out.push({ findingKey: aiReportInsertKey(row.id), text, draftId: row.id });
+    const raw = (row.draftText ?? row.aiResponse ?? "").trim();
+    if (!raw) continue;
+    // The same shaping the send door ran, applied to the same column. If this side used
+    // the raw text the queue would offer something the server had measured differently;
+    // if it dropped the row instead, the press looked like it did nothing.
+    const shape = shapeAiReportText(raw);
+    out.push({ findingKey: aiReportInsertKey(row.id), text: shape.text, raw, draftId: row.id, defects: shape.defects });
   }
   return out;
 }
