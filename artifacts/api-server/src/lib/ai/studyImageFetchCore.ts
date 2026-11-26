@@ -10,6 +10,7 @@ const TAG = {
   seriesNumber: "00200011",
   instanceNumber: "00200013",
   numberOfFrames: "00280008",
+  seriesDescription: "0008103E",
 } as const;
 
 export type DcmTag = { Value?: Array<string | { Alphabetic?: string }> };
@@ -49,11 +50,15 @@ export function instancesFromDicomWeb(
   instanceLists: Array<{ seriesUid: string; instances: DcmEntry[] }>,
 ): InstanceRef[] {
   const out: InstanceRef[] = [];
-  const seriesMeta = new Map<string, { modality?: string; seriesNumber?: number }>();
+  const seriesMeta = new Map<string, { modality?: string; seriesNumber?: number; seriesDescription?: string }>();
   for (const s of seriesList) {
     const seriesUid = tagStr(s, TAG.seriesUid);
     if (!seriesUid) continue;
-    seriesMeta.set(seriesUid, { modality: tagStr(s, TAG.modality), seriesNumber: tagNum(s, TAG.seriesNumber) });
+    seriesMeta.set(seriesUid, {
+      modality: tagStr(s, TAG.modality),
+      seriesNumber: tagNum(s, TAG.seriesNumber),
+      seriesDescription: tagStr(s, TAG.seriesDescription),
+    });
   }
   for (const group of instanceLists) {
     const meta = seriesMeta.get(group.seriesUid) ?? {};
@@ -67,6 +72,8 @@ export function instancesFromDicomWeb(
         seriesNumber: meta.seriesNumber,
         instanceNumber: tagNum(inst, TAG.instanceNumber),
         numberOfFrames: tagNum(inst, TAG.numberOfFrames),
+        // QIDO answers 0008103E at series level; some servers echo it per instance too.
+        seriesDescription: meta.seriesDescription || tagStr(inst, TAG.seriesDescription),
       });
     }
   }
@@ -104,6 +111,7 @@ export function instancesFromOrthancRest(args: {
       seriesNumber: seriesTags.SeriesNumber ? Number(seriesTags.SeriesNumber) : undefined,
       instanceNumber: tags.InstanceNumber ? Number(tags.InstanceNumber) : undefined,
       numberOfFrames: Number.isFinite(frames) ? frames : undefined,
+      seriesDescription: (seriesTags.SeriesDescription ?? "").trim() || undefined,
       orthancInstanceId: inst.ID,
     });
   }

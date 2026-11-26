@@ -79,7 +79,19 @@ import {
 } from "../lib/ai/interactiveStudyBinding";
 import { resolveTestModel } from "../lib/ai/testProviderModel";
 import { DICOM_REDACTION_PERFORMED } from "../lib/ai/dicomRedaction";
-import { getOrthancBaseUrl, orthancAuthHeaders } from "../lib/ai/studyImageFetch";
+import { getOrthancBaseUrl, orthancAuthHeaders, FILM_SHEET_MAX_SIDE_PX } from "../lib/ai/studyImageFetch";
+import { TAG, tagStr } from "../lib/ai/studyImageFetchCore";
+import {
+  chosenInstances,
+  isElectronicFilmSeries,
+  isLocalizerSeries,
+  planSeriesPick,
+  planTopUp,
+  remainingInstances,
+  sequenceRank,
+  type SeriesPick,
+} from "../lib/ai/studyImageSelection";
+import type { InstanceRef } from "../lib/ai/studySnapshot";
 import {
   AiReportingDraftRequestSchema,
   AiReportingQueryRequestSchema,
@@ -280,19 +292,39 @@ export type StudyImageFetchResult = {
   seriesSelected: number;
   imageByteSizes: number[];
   totalImageBytes: number;
+  /** Frames drawn from an `Electronic film` series — the layout the radiologist printed. */
+  electronicFilmSheets: number;
 };
 
+/**
+ * Same selection rule as the overnight lane (owner ruling 2026-11-26): the
+ * study's Electronic film first, then ranked acquisition sequences, then a
+ * localizer only if nothing else exists. Before this, the loop walked Orthanc's
+ * series order and took the middle instance of each, so on an MR brain the first
+ * frame the model ever saw was `gre scout` — and the film, which sits at
+ * SeriesNumber 8001-8003, was reached last or never.
+ *
+ * `strategy: "representative"` rather than the overnight lane's 3-slice depth,
+ * because this route's own ceiling is 6 frames: covering FLAIR + DWI + ADC + SWI
+ * is worth more to a draft than three slices of two of them.
+ *
+ * When the radiologist names the series, that choice is honoured as-is — the
+ * planner is not used, because dropping a scout they deliberately ticked would
+ * be the tool overruling the report, not assisting it.
+ */
 async function fetchStudyImages(opts: {
   studyInstanceUID: string;
   seriesUIDs?: string[];
   maxImages: number;
   maxWidthPx?: number;
+  modality?: string;
 }): Promise<StudyImageFetchResult> {
   const empty: StudyImageFetchResult = {
     images: [],
     seriesSelected: 0,
     imageByteSizes: [],
     totalImageBytes: 0,
+    electronicFilmSheets: 0,
   };
   // The same resolution the overnight drafts use. This path used to read the single
   // settings key `orthanc_base_url`, which has no row in this clinic (the address lives
@@ -304,11 +336,14 @@ async function fetchStudyImages(opts: {
 
   const dicomWebBase = `${base}/dicom-web`;
   const jsonHeaders: Record<string, string> = { ...orthancAuthHeaders(), Accept: "application/json" };
+  const maxImages = Math.min(Math.max(0, Math.floor(opts.maxImages)), 20);
+  if (maxImages === 0) return empty;
 
   type DcmTag = { Value?: (string | { Alphabetic?: string })[] };
   type DcmEntry = Record<string, DcmTag>;
 
-  // 1. Get series list
+  // 1. Get series list — QIDO already carries the two tags the plan needs:
+  // 0008103E (the name, which is how a film is recognised) and 00200011.
   const seriesResp = await fetch(
     `${dicomWebBase}/studies/${opts.studyInstanceUID}/series`,
     { headers: jsonHeaders },
@@ -322,64 +357,124 @@ async function fetchStudyImages(opts: {
     return empty;
   }
 
-  // Filter by requested seriesUIDs if provided
-  if (opts.seriesUIDs && opts.seriesUIDs.length > 0) {
-    seriesList = seriesList.filter((s) => {
-      const uid = (s["0020000E"]?.Value?.[0] as string | undefined) ?? "";
-      return opts.seriesUIDs!.includes(uid);
-    });
+  const numTag = (e: DcmEntry, tag: string): number | null => {
+    const raw = tagStr(e, tag);
+    if (raw == null || raw === "") return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  let rows = seriesList
+    .map((s) => ({
+      seriesUid: tagStr(s, TAG.seriesUid) ?? "",
+      seriesNumber: numTag(s, TAG.seriesNumber),
+      seriesDescription: tagStr(s, TAG.seriesDescription) ?? null,
+      modality: tagStr(s, TAG.modality) ?? null,
+    }))
+    .filter((r) => r.seriesUid);
+
+  const explicit = (opts.seriesUIDs ?? []).filter(Boolean);
+  if (explicit.length > 0) {
+    rows = rows.filter((r) => explicit.includes(r.seriesUid));
   }
+  if (rows.length === 0) return empty;
 
-  const images: string[] = [];
-  const imageByteSizes: number[] = [];
-  const maxImages = Math.min(opts.maxImages, 20);
-  let seriesSelected = 0;
-
-  for (const series of seriesList) {
-    if (images.length >= maxImages) break;
-    const seriesUID = (series["0020000E"]?.Value?.[0] as string | undefined) ?? "";
-    if (!seriesUID) continue;
-
-    // 2. Get instances in series
-    const instancesResp = await fetch(
-      `${dicomWebBase}/studies/${opts.studyInstanceUID}/series/${seriesUID}/instances`,
+  const instanceCache = new Map<string, InstanceRef[]>();
+  async function instancesOf(seriesUid: string): Promise<InstanceRef[]> {
+    const hit = instanceCache.get(seriesUid);
+    if (hit) return hit;
+    const resp = await fetch(
+      `${dicomWebBase}/studies/${opts.studyInstanceUID}/series/${seriesUid}/instances`,
       { headers: jsonHeaders },
     ).catch(() => null);
-    if (!instancesResp?.ok) continue;
+    const list = resp?.ok ? ((await resp.json().catch(() => [])) as DcmEntry[]) : [];
+    const refs = list
+      .map((i) => ({
+        seriesUid,
+        sopUid: tagStr(i, TAG.sopUid) ?? "",
+        instanceNumber: numTag(i, TAG.instanceNumber) ?? undefined,
+      }))
+      .filter((r) => r.sopUid)
+      .sort((a, b) => (a.instanceNumber ?? 0) - (b.instanceNumber ?? 0));
+    instanceCache.set(seriesUid, refs);
+    return refs;
+  }
 
-    let instances: DcmEntry[] = [];
-    try {
-      instances = (await instancesResp.json()) as DcmEntry[];
-    } catch {
-      continue;
+  // 2. Plan which series contribute, and how many frames each.
+  let picks: SeriesPick[];
+  if (explicit.length > 0) {
+    picks = rows.map((r) => {
+      const film = isElectronicFilmSeries(r.seriesDescription);
+      return {
+        ...r,
+        take: film ? maxImages : 1,
+        film,
+        localizer: isLocalizerSeries(r.seriesDescription),
+        rank: sequenceRank(r.seriesDescription),
+        reason: film
+          ? "Electronic film selected by the radiologist — whole sheets"
+          : "series selected by the radiologist — one representative frame",
+      };
+    });
+  } else {
+    // Only the film series are counted up front: a film's take IS its sheet
+    // count, and a planner that does not know it gives the film the whole
+    // budget and leaves every ranked sequence at zero. One small JSON read per
+    // film series (measured 1 per study in 62/65 MR studies, 2-3 in the rest).
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      if (isElectronicFilmSeries(r.seriesDescription)) {
+        counts.set(r.seriesUid, (await instancesOf(r.seriesUid)).length);
+      }
     }
+    picks = planSeriesPick(
+      rows.map((r) => ({ ...r, instanceCount: counts.get(r.seriesUid) ?? null })),
+      {
+        modality:
+          opts.modality?.trim() ||
+          rows.find((r) => !isElectronicFilmSeries(r.seriesDescription))?.modality ||
+          "",
+        maxImages,
+        strategy: "representative",
+      },
+    );
+  }
 
-    // Pick middle instance for representative frame
-    const midIdx = Math.floor(instances.length / 2);
-    const inst = instances[midIdx];
-    if (!inst) continue;
-    const instanceUID = (inst["00080018"]?.Value?.[0] as string | undefined) ?? "";
-    if (!instanceUID) continue;
+  // 3. Render the planned frames, then fall back if a planned frame never arrived.
+  const images: string[] = [];
+  const imageByteSizes: number[] = [];
+  let electronicFilmSheets = 0;
+  const usedSopUids = new Set<string>();
+  const deliveredBySeriesUid: Record<string, number> = {};
 
-    // 3. Fetch rendered JPEG
+  async function pushOne(pick: SeriesPick, inst: InstanceRef): Promise<boolean> {
     const rendered = await fetch(
-      `${dicomWebBase}/studies/${opts.studyInstanceUID}/series/${seriesUID}/instances/${instanceUID}/rendered`,
+      `${dicomWebBase}/studies/${opts.studyInstanceUID}/series/${pick.seriesUid}/instances/${inst.sopUid}/rendered`,
       { headers: { ...orthancAuthHeaders(), Accept: "image/jpeg" } },
     ).catch(() => null);
-    if (!rendered?.ok) continue;
+    if (!rendered?.ok) return false;
 
     try {
-      const arrayBuf = await rendered.arrayBuffer();
-      const rawArr = new Uint8Array(arrayBuf as ArrayBuffer);
+      const rawArr = new Uint8Array(await rendered.arrayBuffer());
       let b64: string;
       let byteLen = rawArr.byteLength;
 
-      // Resize with sharp (optional — skip gracefully if unavailable)
+      // A film sheet is a layout of panels, so it keeps its aspect and is capped
+      // on both axes; a slice is resized by width like before. sharp is optional
+      // — skip gracefully if unavailable.
       try {
         const sharp = (await import("sharp")).default;
-        // sharp accepts Uint8Array directly, and we type the result as string immediately
         const resized = await sharp(rawArr)
-          .resize({ width: opts.maxWidthPx ?? 512, withoutEnlargement: true })
+          .resize(
+            pick.film
+              ? {
+                  width: FILM_SHEET_MAX_SIDE_PX,
+                  height: FILM_SHEET_MAX_SIDE_PX,
+                  fit: "inside",
+                  withoutEnlargement: true,
+                }
+              : { width: opts.maxWidthPx ?? 512, withoutEnlargement: true },
+          )
           .jpeg({ quality: 80 })
           .toBuffer();
         b64 = resized.toString("base64");
@@ -391,17 +486,55 @@ async function fetchStudyImages(opts: {
 
       images.push(b64);
       imageByteSizes.push(byteLen);
-      seriesSelected += 1;
+      usedSopUids.add(inst.sopUid);
+      deliveredBySeriesUid[pick.seriesUid] = (deliveredBySeriesUid[pick.seriesUid] ?? 0) + 1;
+      if (pick.film) electronicFilmSheets += 1;
+      return true;
     } catch {
-      continue;
+      return false;
     }
   }
+
+  async function runPass(passPicks: SeriesPick[], secondPass: boolean): Promise<void> {
+    for (const pick of passPicks) {
+      if (images.length >= maxImages) break;
+      if (pick.take <= 0) continue;
+      const refs = await instancesOf(pick.seriesUid);
+      if (refs.length === 0) continue;
+      const room = maxImages - images.length;
+      const chosen = (secondPass ? remainingInstances(refs, usedSopUids) : chosenInstances(pick, refs)).slice(0, room);
+      for (const inst of chosen) {
+        if (images.length >= maxImages) break;
+        await pushOne(pick, inst);
+      }
+    }
+  }
+
+  await runPass(picks, false);
+
+  // The film-first plan spends the budget on sheets up front. If a sheet would
+  // not render — or the study has no film at all and a planned series turned out
+  // to be empty — those frames must go back to FLAIR/DWI/ADC/SWI rather than
+  // leave the model with 2 images out of 6.
+  const deficit = maxImages - images.length;
+  if (deficit > 0) {
+    const remainingBySeriesUid: Record<string, number> = {};
+    for (const pick of picks) {
+      const left = remainingInstances(await instancesOf(pick.seriesUid), usedSopUids).length;
+      if (left > 0) remainingBySeriesUid[pick.seriesUid] = left;
+    }
+    const topUp = planTopUp(picks, { deliveredBySeriesUid, remainingBySeriesUid, deficit });
+    await runPass(topUp, true);
+  }
+
+  const seriesSelected = Object.values(deliveredBySeriesUid).filter((n) => n > 0).length;
 
   return {
     images,
     seriesSelected,
     imageByteSizes,
     totalImageBytes: imageByteSizes.reduce((a, b) => a + b, 0),
+    electronicFilmSheets,
   };
 }
 
@@ -1632,7 +1765,8 @@ router.post("/draft", async (req, res): Promise<void> => {
     clinicOllamaTimeoutSeconds = 30;
   }
 
-  // Fetch images (optional) — up to 6 middle-slice JPEGs across series
+  // Fetch images (optional) — the Electronic film first, then one frame per
+  // ranked sequence, up to 6 JPEGs (see fetchStudyImages).
   let images: string[] = [];
   let imageMeta = {
     seriesSelected: 0,
@@ -1640,6 +1774,7 @@ router.post("/draft", async (req, res): Promise<void> => {
     imageByteSizes: [] as number[],
     totalImageBytes: 0,
     fetchElapsedMs: 0,
+    filmSheetsSent: 0,
   };
   if (studyInstanceUID) {
     const fetchT0 = Date.now();
@@ -1647,6 +1782,7 @@ router.post("/draft", async (req, res): Promise<void> => {
       studyInstanceUID,
       maxImages: 6,
       maxWidthPx: 512,
+      modality,
     });
     images = fetched.images;
     imageMeta = {
@@ -1655,6 +1791,7 @@ router.post("/draft", async (req, res): Promise<void> => {
       imageByteSizes: fetched.imageByteSizes,
       totalImageBytes: fetched.totalImageBytes,
       fetchElapsedMs: Date.now() - fetchT0,
+      filmSheetsSent: fetched.electronicFilmSheets,
     };
   }
 
@@ -1892,6 +2029,7 @@ router.post("/draft", async (req, res): Promise<void> => {
         totalImageBytes: diag.totalImageBytes,
         imageByteSizes: diag.imageByteSizes,
         seriesSelected: diag.seriesSelected,
+        filmSheetsSent: diag.filmSheetsSent,
         promptLength: diag.promptLength,
         imageFetchElapsedMs: diag.imageFetchElapsedMs,
         providerElapsedMs: diag.providerElapsedMs,

@@ -15,6 +15,12 @@ export interface InstanceRef {
   seriesNumber?: number;
   instanceNumber?: number;
   numberOfFrames?: number;
+  /**
+   * Series-level (0008,103E). Selection reads it: the clinic's Electronic film
+   * series and the sequence families are named here, and `contentHash` ignores
+   * it, so adding it never re-runs a study that was already drafted.
+   */
+  seriesDescription?: string;
   /** Orthanc REST instance id — used to render `/preview` when DICOMweb is off. */
   orthancInstanceId?: string;
 }
