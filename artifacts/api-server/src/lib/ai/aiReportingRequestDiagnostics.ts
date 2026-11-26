@@ -12,6 +12,8 @@ export interface AiDraftImageFetchMeta {
   imageByteSizes: number[];
   totalImageBytes: number;
   fetchElapsedMs: number;
+  /** Frames taken from an `Electronic film` series (owner ruling 2026-11-26). */
+  filmSheetsSent?: number;
 }
 
 export interface AiDraftParserMeta {
@@ -33,6 +35,8 @@ export interface AiReportingDraftDiagnostics {
   totalImageBytes: number;
   imageByteSizes: number[];
   seriesSelected: number;
+  /** How many of those frames were Electronic film sheets, stated by the server. */
+  filmSheetsSent: number;
   promptLength: number;
   startedAt: string;
   imageFetchElapsedMs: number;
@@ -113,6 +117,7 @@ export function buildAiReportingDraftDiagnostics(input: {
     totalImageBytes: d?.totalImageBytes ?? input.imageMeta.totalImageBytes,
     imageByteSizes: input.imageMeta.imageByteSizes,
     seriesSelected: input.imageMeta.seriesSelected,
+    filmSheetsSent: input.imageMeta.filmSheetsSent ?? 0,
     promptLength: d?.promptLength ?? input.promptLength,
     startedAt: input.startedAt,
     imageFetchElapsedMs: input.imageMeta.fetchElapsedMs,

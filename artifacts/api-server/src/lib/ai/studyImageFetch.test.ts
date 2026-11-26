@@ -5,6 +5,7 @@ import {
   resolveOrthancBaseFromSources,
   stripOrthancBase,
 } from "./studyImageFetchCore";
+import { selectImageAnchors } from "./studyImageSelection";
 
 describe("overnight Orthanc URL resolution", () => {
   it("prefers ORTHANC_INTERNAL_URL (Docker) over public LAN and DB keys", () => {
@@ -72,5 +73,68 @@ describe("DICOMweb QIDO mapping", () => {
       instanceNumber: 7,
       numberOfFrames: undefined,
     }]);
+  });
+
+  it("carries the series-level (0008,103E) name onto every instance", () => {
+    const series = [{
+      "0020000E": { Value: ["1.2.FILM"] },
+      "00080060": { Value: ["MR"] },
+      "00200011": { Value: ["8002"] },
+      "0008103E": { Value: ["Electronic film_20261126170018"] },
+    }];
+    const instances = [
+      { "00080018": { Value: ["a"] }, "00200013": { Value: ["1"] } },
+      { "00080018": { Value: ["b"] }, "00200013": { Value: ["2"] } },
+    ];
+    const out = instancesFromDicomWeb(series, [{ seriesUid: "1.2.FILM", instances }]);
+    expect(out.map((i) => i.seriesDescription)).toEqual([
+      "Electronic film_20261126170018",
+      "Electronic film_20261126170018",
+    ]);
+  });
+
+  it("reads an instance-level description when the series row omits it", () => {
+    const out = instancesFromDicomWeb(
+      [{ "0020000E": { Value: ["1.2.SER"] }, "00080060": { Value: ["MR"] } }],
+      [{ seriesUid: "1.2.SER", instances: [{ "00080018": { Value: ["a"] }, "0008103E": { Value: ["FLAIR-Axial"] } }] }],
+    );
+    expect(out[0].seriesDescription).toBe("FLAIR-Axial");
+  });
+});
+
+describe("Orthanc REST series description", () => {
+  it("reads SeriesDescription off the series, and keeps it absent when blank", () => {
+    const out = instancesFromOrthancRest({
+      instances: [
+        { ID: "i1", ParentSeries: "s1", MainDicomTags: { SOPInstanceUID: "1.2.SOP" } },
+        { ID: "i2", ParentSeries: "s2", MainDicomTags: { SOPInstanceUID: "1.3.SOP" } },
+      ],
+      seriesById: {
+        s1: { ID: "s1", MainDicomTags: { SeriesInstanceUID: "1.2.SER", SeriesDescription: "Electronic film_20261124182926" } },
+        s2: { ID: "s2", MainDicomTags: { SeriesInstanceUID: "1.3.SER", SeriesDescription: "  " } },
+      },
+    });
+    expect(out[0].seriesDescription).toBe("Electronic film_20261124182926");
+    expect(out[1].seriesDescription).toBeUndefined();
+  });
+});
+
+describe("name plumbing reaches the film rule", () => {
+  it("selects the film sheets off QIDO-shaped metadata", () => {
+    const seriesList = [
+      { "0020000E": { Value: ["SER-SCOUT"] }, "00080060": { Value: ["MR"] }, "00200011": { Value: ["1"] }, "0008103E": { Value: ["gre scout"] } },
+      { "0020000E": { Value: ["SER-FLAIR"] }, "00080060": { Value: ["MR"] }, "00200011": { Value: ["501"] }, "0008103E": { Value: ["FLAIR-Axial"] } },
+      { "0020000E": { Value: ["SER-FILM"] }, "00080060": { Value: ["MR"] }, "00200011": { Value: ["8002"] }, "0008103E": { Value: ["Electronic film_20261126170018"] } },
+    ];
+    const instancesOf = (n: number) =>
+      Array.from({ length: n }, (_, k) => ({ "00080018": { Value: [`SOP-${k + 1}`] }, "00200013": { Value: [String(k + 1)] } }));
+    const refs = instancesFromDicomWeb(seriesList, [
+      { seriesUid: "SER-SCOUT", instances: instancesOf(5) },
+      { seriesUid: "SER-FLAIR", instances: instancesOf(20) },
+      { seriesUid: "SER-FILM", instances: instancesOf(4) },
+    ]);
+    const anchors = selectImageAnchors(refs, { modality: "MR", maxImages: 6 });
+    expect(anchors.slice(0, 4).every((a) => a.isElectronicFilm && a.seriesUid === "SER-FILM")).toBe(true);
+    expect(anchors.some((a) => a.seriesUid === "SER-SCOUT")).toBe(false);
   });
 });

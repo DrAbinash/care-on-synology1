@@ -33,7 +33,15 @@ import { resolveComposerRuntime } from "../voiceReportComposer/runtimeConfig";
 import { validateOllamaUrl } from "../ssrf/ollamaUrlGuard";
 import { composerReadinessSteps } from "./composerReadinessChecks";
 import { DRAFT_SAFETY_CLAUSES } from "./draftPromptSafety";
-import { orthancAuthHeaders, resolveOrthancBaseFromSources } from "./studyImageFetch";
+import { orthancAuthHeaders, resolveOrthancBaseFromSources, FILM_SHEET_MAX_SIDE_PX } from "./studyImageFetch";
+import {
+  chosenInstances,
+  planSeriesPick,
+  planTopUp,
+  remainingInstances,
+  type SeriesPick,
+} from "./studyImageSelection";
+import type { InstanceRef } from "./studySnapshot";
 import { logger } from "../logger";
 import {
   assertDiagnosticReportPhiSafe,
@@ -274,13 +282,16 @@ export interface SelectedImageMeta {
 }
 
 /**
- * Mirror POST /api/ai-reporting/draft image selection:
- * middle instance per series, maxImages (default 6), JPEG (optionally resized).
+ * Mirror POST /api/ai-reporting/draft image selection — ONE rule with the route,
+ * so this instrument cannot report a payload the draft path no longer builds
+ * (`planSeriesPick` + `chosenInstances`, representative strategy, maxImages).
+ * The film sheets come first, then one frame per ranked sequence, scouts last.
  */
 async function fetchDraftShapedImages(
   orthancBase: string,
   studyUid: string,
   maxImages: number,
+  modality?: string,
 ): Promise<{
   ok: boolean;
   seriesCount: number;
@@ -288,6 +299,8 @@ async function fetchDraftShapedImages(
   totalImageBytes: number;
   detail: string;
   fetchElapsedMs: number;
+  /** Frames that came from an `Electronic film` series. */
+  filmSheetsSelected: number;
   seriesForAudit: Array<{
     seriesUid: string;
     seriesNumber: number | null;
@@ -306,6 +319,7 @@ async function fetchDraftShapedImages(
     totalImageBytes: 0,
     detail: "fetch failed",
     fetchElapsedMs: 0,
+    filmSheetsSelected: 0,
     seriesForAudit: [] as Array<{
       seriesUid: string;
       seriesNumber: number | null;
@@ -327,22 +341,24 @@ async function fetchDraftShapedImages(
     return empty;
   }
 
-  const images: SelectedImageMeta[] = [];
-  const seriesForAudit: Array<{
+  const cap = Math.min(maxImages, 20);
+
+  // Every series is listed once: the audit needs each instance count, and so
+  // does the plan (a film's take IS its sheet count).
+  type SeriesRow = {
     seriesUid: string;
     seriesNumber: number | null;
+    /** Raw (0008,103E). `null` when Orthanc sent none — the audit warns on that. */
     seriesDescription: string | null;
-    instanceCount: number;
-  }> = [];
-  const cap = Math.min(maxImages, 20);
+    refs: InstanceRef[];
+  };
+  const rows: SeriesRow[] = [];
 
   for (const series of seriesList) {
     const seriesUID = tagStr(series, "0020000E");
     if (!seriesUID) continue;
-    const seriesDescription =
-      tagStr(series, "0008103E") || tagStr(series, "00080060") || "series";
-    const seriesNumberRaw = tagStr(series, "00200011");
-    const seriesNumber = seriesNumberRaw ? Number(seriesNumberRaw) : null;
+    const numberRaw = tagStr(series, "00200011");
+    const seriesNumber = numberRaw && Number.isFinite(Number(numberRaw)) ? Number(numberRaw) : null;
 
     const instancesResp = await fetch(
       `${dicomWeb}/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUID)}/instances`,
@@ -350,25 +366,56 @@ async function fetchDraftShapedImages(
     ).catch(() => null);
     if (!instancesResp?.ok) continue;
     const instances = (await instancesResp.json().catch(() => [])) as DcmEntry[];
-    seriesForAudit.push({
+
+    const refs: InstanceRef[] = instances
+      .map((i) => {
+        const n = tagStr(i, "00200013");
+        return {
+          seriesUid: seriesUID,
+          sopUid: tagStr(i, "00080018"),
+          ...(n && Number.isFinite(Number(n)) ? { instanceNumber: Number(n) } : {}),
+        };
+      })
+      .filter((r) => !!r.sopUid)
+      .sort((a, b) => (a.instanceNumber ?? 0) - (b.instanceNumber ?? 0));
+
+    rows.push({
       seriesUid: seriesUID,
-      seriesNumber: Number.isFinite(seriesNumber) ? seriesNumber : null,
-      seriesDescription: seriesDescription.slice(0, 120),
-      instanceCount: instances.length,
+      seriesNumber,
+      seriesDescription: tagStr(series, "0008103E") || null,
+      refs,
     });
-    if (images.length >= cap) continue;
-    if (!instances.length) continue;
+  }
 
-    const midIdx = Math.floor(instances.length / 2);
-    const inst = instances[midIdx]!;
-    const instanceUID = tagStr(inst, "00080018");
-    if (!instanceUID) continue;
+  const seriesForAudit = rows.map((r) => ({
+    seriesUid: r.seriesUid,
+    seriesNumber: r.seriesNumber,
+    seriesDescription: r.seriesDescription,
+    instanceCount: r.refs.length,
+  }));
 
+  const picks = planSeriesPick(
+    rows.map((r) => ({
+      seriesUid: r.seriesUid,
+      seriesNumber: r.seriesNumber,
+      seriesDescription: r.seriesDescription,
+      instanceCount: r.refs.length,
+    })),
+    { modality: modality ?? "", maxImages: cap, strategy: "representative" },
+  );
+
+  const rowsByUid = new Map(rows.map((r) => [r.seriesUid, r]));
+  const images: SelectedImageMeta[] = [];
+  let filmSheetsSelected = 0;
+  const usedSopUids = new Set<string>();
+  const deliveredBySeriesUid: Record<string, number> = {};
+
+  async function pushOne(pick: SeriesPick, inst: InstanceRef, sheetCount: number): Promise<void> {
     const rendered = await fetch(
-      `${dicomWeb}/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUID)}/instances/${encodeURIComponent(instanceUID)}/rendered`,
+      `${dicomWeb}/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(pick.seriesUid)}/instances/${encodeURIComponent(inst.sopUid)}/rendered`,
       { headers: { ...auth, Accept: "image/jpeg" } },
     ).catch(() => null);
-    if (!rendered?.ok) continue;
+    if (!rendered?.ok) return;
 
     try {
       const rawArr = new Uint8Array(await rendered.arrayBuffer());
@@ -379,7 +426,16 @@ async function fetchDraftShapedImages(
       try {
         const sharp = (await import("sharp")).default;
         const resized = await sharp(rawArr)
-          .resize({ width: 512, withoutEnlargement: true })
+          .resize(
+            pick.film
+              ? {
+                  width: FILM_SHEET_MAX_SIDE_PX,
+                  height: FILM_SHEET_MAX_SIDE_PX,
+                  fit: "inside",
+                  withoutEnlargement: true,
+                }
+              : { width: 512, withoutEnlargement: true },
+          )
           .jpeg({ quality: 80 })
           .toBuffer();
         const meta = await sharp(resized).metadata();
@@ -390,19 +446,53 @@ async function fetchDraftShapedImages(
       } catch {
         b64 = Buffer.from(rawArr).toString("base64");
       }
+      if (pick.film) filmSheetsSelected += 1;
+      usedSopUids.add(inst.sopUid);
+      deliveredBySeriesUid[pick.seriesUid] = (deliveredBySeriesUid[pick.seriesUid] ?? 0) + 1;
       images.push({
-        seriesUid: seriesUID,
-        instanceUid: instanceUID,
-        seriesDescription: seriesDescription.slice(0, 120),
+        seriesUid: pick.seriesUid,
+        instanceUid: inst.sopUid,
+        seriesDescription: (pick.seriesDescription || "series").slice(0, 120),
         byteSize: byteLen,
         width,
         height,
-        selectionReason: `middle slice of series (${midIdx + 1}/${instances.length} instances)`,
+        selectionReason: `${pick.reason} — ${pick.film ? "sheet" : "instance"} ${inst.instanceNumber ?? "?"} of ${sheetCount}`,
         jpegBase64: b64,
       });
     } catch {
-      continue;
+      return;
     }
+  }
+
+  async function runPass(passPicks: SeriesPick[], secondPass: boolean): Promise<void> {
+    for (const pick of passPicks) {
+      if (images.length >= cap) break;
+      if (pick.take <= 0) continue;
+      const row = rowsByUid.get(pick.seriesUid);
+      if (!row?.refs.length) continue;
+      const chosen = (
+        secondPass ? remainingInstances(row.refs, usedSopUids) : chosenInstances(pick, row.refs)
+      ).slice(0, cap - images.length);
+      for (const inst of chosen) {
+        if (images.length >= cap) break;
+        await pushOne(pick, inst, row.refs.length);
+      }
+    }
+  }
+
+  await runPass(picks, false);
+
+  // Same fallback the draft route runs: a film sheet that Orthanc will not render
+  // must return its frame to the ranked sequences, not shrink the payload. Without
+  // this the instrument would report a 6-image selection the real draft never sent.
+  const deficit = cap - images.length;
+  if (deficit > 0) {
+    const remainingBySeriesUid: Record<string, number> = {};
+    for (const pick of picks) {
+      const left = remainingInstances(rowsByUid.get(pick.seriesUid)?.refs ?? [], usedSopUids).length;
+      if (left > 0) remainingBySeriesUid[pick.seriesUid] = left;
+    }
+    await runPass(planTopUp(picks, { deliveredBySeriesUid, remainingBySeriesUid, deficit }), true);
   }
 
   const totalImageBytes = images.reduce((a, i) => a + i.byteSize, 0);
@@ -412,9 +502,10 @@ async function fetchDraftShapedImages(
     images,
     totalImageBytes,
     detail: images.length
-      ? `selected ${images.length}/${cap} (series available ${seriesList.length})`
+      ? `selected ${images.length}/${cap} (series available ${seriesList.length}, film sheets ${filmSheetsSelected})`
       : "no rendered images",
     fetchElapsedMs: Date.now() - t0,
+    filmSheetsSelected,
     seriesForAudit,
   };
 }
@@ -1453,9 +1544,14 @@ async function executeSelfTest(
       group: "Image path",
       name: "Draft-shaped image selection",
       status: "running",
-      detail: "Fetching up to 6 middle-slice JPEGs…",
+      detail: "Fetching the Electronic film, then one frame per ranked sequence (up to 6)…",
     });
-    const fetched = await fetchDraftShapedImages(orthancBase, study.studyInstanceUid, 6);
+    const fetched = await fetchDraftShapedImages(
+      orthancBase,
+      study.studyInstanceUid,
+      6,
+      study.modality,
+    );
     const visionTokenSummary = summarizeVisionTokenBudget({
       imageCount: fetched.images.length,
       dimensions: fetched.images.map((i) => ({
@@ -1467,6 +1563,7 @@ async function executeSelfTest(
     technical.imageSelection = {
       seriesCount: fetched.seriesCount,
       selectedCount: fetched.images.length,
+      filmSheetsSelected: fetched.filmSheetsSelected,
       totalImageBytes: fetched.totalImageBytes,
       perImageByteSizes: fetched.images.map((i) => i.byteSize),
       perImageDimensions: fetched.images.map((i) => ({
@@ -1501,7 +1598,7 @@ async function executeSelfTest(
       name: "Draft-shaped image selection",
       status: fetched.ok ? "pass" : "fail",
       detail: fetched.ok
-        ? `${fetched.images.length} images · ${Math.round(fetched.totalImageBytes / 1024)} KB total · dims ${fetched.images
+        ? `${fetched.images.length} images (${fetched.filmSheetsSelected} film sheet(s)) · ${Math.round(fetched.totalImageBytes / 1024)} KB total · dims ${fetched.images
             .map((i) => `${i.width ?? "?"}x${i.height ?? "?"}`)
             .join(",")} · estTokens≈${visionTokenSummary.empiricalEstimateTokens} · ${fetched.seriesCount} series`
         : fetched.detail,

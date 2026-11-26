@@ -194,6 +194,17 @@ async function renderViaOrthancPreview(
   return new Uint8Array(await r.arrayBuffer());
 }
 
+/**
+ * A film sheet (measured 4199×5099) is a layout of panels, not one image: at a
+ * slice's 512 px width each panel of a 3×3 sheet lands under 200 px. Measured on
+ * the clinic AI PC the same evening, `gemma3:12b` charged 292 prompt tokens for
+ * a synthetic image at 256 px and at 1536 px — resolution is free for this model
+ * class, so shrinking a film is a pure loss. A film keeps its aspect and is
+ * capped on both axes instead. (`resize({long})` is NOT a sharp option: probed
+ * in `care-api` it returned the sheet at 4199×5099, i.e. it resized nothing.)
+ */
+export const FILM_SHEET_MAX_SIDE_PX = 1024;
+
 /** Render selected anchors to base64 JPEGs (DICOMweb rendered, then Orthanc preview). */
 export async function renderAnchors(
   studyInstanceUID: string,
@@ -215,7 +226,14 @@ export async function renderAnchors(
       let b64: string;
       try {
         const sharp = (await import("sharp")).default;
-        const resized = await sharp(arr).resize({ width: maxWidthPx, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+        const resized = await sharp(arr)
+          .resize(
+            a.isElectronicFilm
+              ? { width: FILM_SHEET_MAX_SIDE_PX, height: FILM_SHEET_MAX_SIDE_PX, fit: "inside", withoutEnlargement: true }
+              : { width: maxWidthPx, withoutEnlargement: true },
+          )
+          .jpeg({ quality: 80 })
+          .toBuffer();
         b64 = resized.toString("base64");
       } catch {
         b64 = Buffer.from(arr).toString("base64");
