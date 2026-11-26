@@ -35,9 +35,21 @@ describe("reprocess door wiring (source contract)", () => {
     expect(body, "iterating rows again would re-open the bulk-retry hole").not.toMatch(/for \(const r of rows\) \{/);
   });
 
+  function reprocessCronLeg(src: string) {
+    const start = src.indexOf("const { runScheduledReprocessing }");
+    expect(start, "the weekly reprocessing cron leg is gone").toBeGreaterThan(-1);
+    const end = src.indexOf("Learning aggregation", start);
+    expect(end, "no block follows the reprocessing cron leg").toBeGreaterThan(start);
+    return src.slice(start, end);
+  }
+
   it("reports what the window refused instead of calling it a stalled worker", () => {
-    expect(service).toMatch(/skippedWindow: number;/);
-    expect(cron).toMatch(/r\.skippedWindow/);
-    expect(cron).toMatch(/outside it not re-enqueued/);
+    expect(service).toMatch(/refusedByAgeWindow: number;/);
+    const leg = reprocessCronLeg(cron);
+    expect(leg).toMatch(/r\.refusedByAgeWindow > 0/);
+    expect(leg).toMatch(/outside it not re-enqueued/);
+    // The night-batch leg two lines above really does use `skippedWindow`, as a boolean
+    // for "outside the night hours". An unanchored assertion there reads green forever.
+    expect(leg, "reusing the night-batch flag would print a boolean as a count").not.toMatch(/skippedWindow/);
   });
 });

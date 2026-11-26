@@ -436,11 +436,12 @@ export async function runNightBatch(
 export async function runScheduledReprocessing(limit = 50): Promise<{
   considered: number;
   enqueued: number;
-  skippedWindow: number;
+  // A count, not a flag: `skippedWindow` is taken by runNightBatch for "didn't run at all".
+  refusedByAgeWindow: number;
   studyAgeWindow: string;
 }> {
   if (!(await isFeatureEnabledServer(AI_MASTER_FLAG))) {
-    return { considered: 0, enqueued: 0, skippedWindow: 0, studyAgeWindow: "all" };
+    return { considered: 0, enqueued: 0, refusedByAgeWindow: 0, studyAgeWindow: "all" };
   }
   const cfg = await getSchedulerConfig();
   const rows = await db
@@ -454,7 +455,7 @@ export async function runScheduledReprocessing(limit = 50): Promise<{
   // The weekly reprocess enqueue used to ignore the Study age window, so it kept
   // admitting rows the drain is not allowed to claim — a backlog that grows while
   // the worker correctly idles. Filter at the door, and report the count.
-  const { uids, considered, skippedWindow } = selectReprocessAdmissions(rows, {
+  const { uids, considered, refusedByAgeWindow } = selectReprocessAdmissions(rows, {
     window: cfg.studyAgeWindow,
     customFrom: cfg.studyAgeCustomFrom,
     customTo: cfg.studyAgeCustomTo,
@@ -472,7 +473,7 @@ export async function runScheduledReprocessing(limit = 50): Promise<{
   return {
     considered,
     enqueued,
-    skippedWindow,
+    refusedByAgeWindow,
     studyAgeWindow: cfg.studyAgeWindow,
   };
 }

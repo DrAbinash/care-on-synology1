@@ -164,10 +164,10 @@ function scheduleAiSchedulerModes() {
     try {
       const { runScheduledReprocessing } = await import("./lib/ai/schedulerService");
       const r = await runScheduledReprocessing();
-      if (r.enqueued > 0 || r.skippedWindow > 0) {
+      if (r.enqueued > 0 || r.refusedByAgeWindow > 0) {
         console.log(
           `[cron] AI reprocessing: enqueued ${r.enqueued}/${r.considered}`
-          + ` (window ${r.studyAgeWindow}, ${r.skippedWindow} outside it not re-enqueued)`,
+          + ` (window ${r.studyAgeWindow}, ${r.refusedByAgeWindow} outside it not re-enqueued)`,
         );
       }
     } catch (err) {

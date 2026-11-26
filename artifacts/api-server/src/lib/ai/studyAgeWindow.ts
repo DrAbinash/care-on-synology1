@@ -170,13 +170,13 @@ export function selectReprocessAdmissions(
     customFrom?: Date | string | null;
     customTo?: Date | string | null;
   },
-): { uids: string[]; considered: number; skippedWindow: number } {
+): { uids: string[]; considered: number; refusedByAgeWindow: number } {
   const newestByUid = new Map<string, Date | string | null>();
   for (const r of rows) {
     if (!newestByUid.has(r.uid)) newestByUid.set(r.uid, r.createdAt);
   }
   const uids: string[] = [];
-  let skippedWindow = 0;
+  let refusedByAgeWindow = 0;
   for (const [uid, createdAt] of newestByUid) {
     if (isStudyInAgeWindow({
       window: opts.window,
@@ -187,8 +187,8 @@ export function selectReprocessAdmissions(
     })) {
       uids.push(uid);
     } else {
-      skippedWindow++;
+      refusedByAgeWindow++;
     }
   }
-  return { uids, considered: newestByUid.size, skippedWindow };
+  return { uids, considered: newestByUid.size, refusedByAgeWindow };
 }

@@ -98,7 +98,7 @@ describe("selectReprocessAdmissions — the reprocess door", () => {
     expect(selectReprocessAdmissions(rows, { window: "last_48h", now: NOW })).toEqual({
       uids: ["1.2.3.fresh"],
       considered: 3,
-      skippedWindow: 2,
+      refusedByAgeWindow: 2,
     });
   });
 
@@ -110,7 +110,7 @@ describe("selectReprocessAdmissions — the reprocess door", () => {
     expect(selectReprocessAdmissions([redone, stale], { window: "last_7d", now: NOW })).toEqual({
       uids: ["1.2.3.x"],
       considered: 1,
-      skippedWindow: 0,
+      refusedByAgeWindow: 0,
     });
     expect(selectReprocessAdmissions([stale, redone], { window: "last_7d", now: NOW }).uids).toEqual([]);
   });
@@ -125,7 +125,7 @@ describe("selectReprocessAdmissions — the reprocess door", () => {
       ],
       { window: "all", now: NOW },
     );
-    expect(r).toEqual({ uids: ["1.2.3.a", "1.2.3.b"], considered: 2, skippedWindow: 0 });
+    expect(r).toEqual({ uids: ["1.2.3.a", "1.2.3.b"], considered: 2, refusedByAgeWindow: 0 });
   });
 
   it("honours the custom bounds it is handed", () => {
@@ -137,6 +137,6 @@ describe("selectReprocessAdmissions — the reprocess door", () => {
       { window: "custom", customFrom: "2026-03-01", customTo: "2026-03-31", now: NOW },
     );
     expect(r.uids).toEqual(["1.2.3.march"]);
-    expect(r).toEqual({ uids: ["1.2.3.march"], considered: 2, skippedWindow: 1 });
+    expect(r).toEqual({ uids: ["1.2.3.march"], considered: 2, refusedByAgeWindow: 1 });
   });
 });
