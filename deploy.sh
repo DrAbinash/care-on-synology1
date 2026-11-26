@@ -955,6 +955,41 @@ backup_when() {
 older_than_hours()  { awk -v a="${1:-999999}" -v b="$2" 'BEGIN { exit !(a+0 > b+0) }'; }
 older_than_minutes() { awk -v a="${1:-999999}" -v b="$2" 'BEGIN { exit !((a+0) * 60 > b+0) }'; }
 
+# The build layers each deploy leaves behind are untagged ("dangling") images,
+# and the daemon inventories every one of them when Container Manager starts:
+# 1,658 of them on 2026-10-27 made that restart take over six minutes. Two
+# deploys on 2026-11-26 left 22, so the pile is this script's own doing and it
+# is the right moment to clear it — while the array is otherwise idle.
+#
+# The deleting lives in scripts/nas-prune-dangling.sh, whose header carries the
+# crash measurements and why it uses no `--force`. This function only decides
+# WHEN it runs: after the closing banner, because the clinic is already back up
+# and a slow delete must never sit between the operator and "DEPLOYMENT
+# COMPLETE". It can therefore never fail a deploy — a prune that cannot keep up
+# leaves the images and says so.
+#
+# `--allow-locked` is required, not cosmetic: the script refuses to touch the
+# array while /tmp/care-deploy.lock exists, and during a deploy that lock is
+# held by us. Skip one deploy with PRUNE_AFTER_DEPLOY=0.
+PRUNE_SCRIPT="${PRUNE_SCRIPT:-$DEPLOY_DIR/scripts/nas-prune-dangling.sh}"
+post_deploy_prune() {
+  if [ "${PRUNE_AFTER_DEPLOY:-1}" = "0" ]; then
+    info "PRUNE_AFTER_DEPLOY=0 — leaving this deploy's build layers for another run"
+    return 0
+  fi
+  if [ ! -f "$PRUNE_SCRIPT" ]; then
+    warn "No $PRUNE_SCRIPT in the checkout, so the build layers stay."
+    warn "That is untidy, not dangerous: nothing was deleted and the deploy is done."
+    return 0
+  fi
+  # The pipeline's status is discarded deliberately. `set -euo pipefail` is in
+  # force for the rest of this file, and a helper that dies mid-delete is the one
+  # shape of prune that could otherwise be read by the operator as a failed
+  # deploy — after the clinic has already switched over to the new commit.
+  bash "$PRUNE_SCRIPT" --allow-locked 2>&1 | sed 's/^/  /' || true
+  return 0
+}
+
 main() {
   printf '%s═══════════════════════════════════════════════════════════%s\n' "$BOLD" "$NC"
   printf '  CARE ERP DEPLOYMENT%s\n' "$([ "$REHEARSE" = 1 ] && printf ' — %sREHEARSAL (no deploy)%s' "$YELLOW" "$NC")"
@@ -1501,6 +1536,9 @@ main() {
   printf '%s═══════════════════════════════════════════════════════════%s\n\n' "$BOLD" "$NC"
   rollback_hint
   printf '\nThe checkout now holds the deployed commit. Rolling the IMAGES back leaves\nGit ahead of what is running, which is deliberate: a forward fix is a new commit.\n\n'
+
+  # Last, and only on a deploy that actually built something.
+  post_deploy_prune
 }
 
 # `|| rc=$?` rather than letting `set -e` abort at the pipeline: the failure path

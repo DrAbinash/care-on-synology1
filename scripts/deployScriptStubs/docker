@@ -79,6 +79,18 @@ case "$1" in
     # engine's refusal, which is the one answer the gate treats as fatal.
     [ -s "$STATE/probe.err" ] && cat "$STATE/probe.err" >&2
     exit "$(num probe.rc 0)" ;;
+  images)
+    # The post-deploy prune asks for the ids of untagged layers, then deletes
+    # them one at a time. `state/images-dangling` carries one id per line;
+    # absent means a box with nothing to clear, which is every scenario that
+    # predates the prune.
+    val images-dangling
+    exit "$(num images.rc 0)" ;;
+  rmi)
+    # `rmi.rc` 1 is the engine refusing because a container still references the
+    # image. That refusal is a state the prune has to survive without escalating,
+    # so it has to be expressible here.
+    exit "$(num rmi.rc 0)" ;;
   image)
     exit "$(num image-inspect.rc 0)" ;;
   ps)

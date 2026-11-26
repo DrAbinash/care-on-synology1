@@ -51,6 +51,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
 const DEPLOY = join(REPO, "deploy.sh");
+// The prune the finished deploy hands its layers to. Scenarios seed the REAL
+// file into their own sandbox checkout rather than a paraphrase of it, so what
+// gets executed under the stubs is what ships to the NAS.
+const PRUNE_REL = "scripts/nas-prune-dangling.sh";
+const PRUNE_BODY = readFileSync(join(REPO, PRUNE_REL), "utf8");
 const STUB_SRC = join(HERE, "deployScriptStubs");
 const STUB_NAMES = ["git", "docker", "curl"];
 const SEP = process.platform === "win32" ? ";" : ":";
@@ -283,8 +288,14 @@ function evaluate(script, name, opts, subdir) {
   writeFileSync(envPath, seededEnv);
   // A scenario that needs compose files in the checkout — the static-addressing
   // gate reads them to learn whether an address is pinned — puts them here.
+  // A name may carry a directory (the post-deploy prune lives in `scripts/`), so
+  // the directory is made first; without it the write throws ENOENT and the
+  // scenario would silently test the "script missing" arm instead.
   for (const [name, body] of Object.entries(opts.checkoutFiles || {})) {
-    writeFileSync(join(checkout, name), body);
+    const target = join(checkout, name);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, body);
+    chmodSync(target, 0o755);
   }
 
   const files = {
@@ -1488,6 +1499,97 @@ const SCENARIOS = [
       out: ["will hand out a pinned address on care-erp-github_default", "DEPLOYMENT COMPLETE"],
       calls: ["run --rm --network care-erp-github_default --ip"] },
   }],
+
+  // ── Z: the build layers a finished deploy leaves behind ───────────────────
+  // Each deploy replaces its own image and strands the old layers as untagged
+  // ("dangling") images: two on 2026-11-26 left 22, and 1,658 by 2026-10-27, at
+  // which point a Container Manager restart spent over six minutes inventoring
+  // them. Clearing them is only safe in the shape `nas-prune-dangling.sh` uses —
+  // batched, no `--force`, after the clinic is already back up — so these
+  // scenarios run the REAL script body under the stubs rather than a paraphrase.
+  // `PRUNE_SLEEP: "true"` is the same wait-pin every other sleep here carries:
+  // the stub answers the same ids each round, so without it the rounds alone
+  // would cost 6 × 20 s against a 60 s ceiling, and a suite stall would read as
+  // a script bug.
+  ["Z1-a-finished-deploy-clears-the-layers-it-just-created", {
+    checkoutFiles: { [PRUNE_REL]: PRUNE_BODY },
+    env: { PRUNE_SLEEP: "true" },
+    // The stub answers the SAME three ids on every round, so the assertions are
+    // about the first round and the call sequence rather than a final tally:
+    // "the prune deleted what it was told about" is the claim here, not "the
+    // box ended with nothing dangling", which this fixture cannot express.
+    state: { "images-dangling": "aaa111\nbbb222\nccc333\n" },
+    expect: { rc: 0,
+      out: ["DEPLOYMENT COMPLETE", "prune: 3 dangling images", "prune: round 1 done (removed 3"],
+      calls: ["docker images --filter dangling=true", "docker rmi aaa111", "docker rmi ccc333"],
+      // The two shapes that cost this box a crash, and the one that yanks an
+      // image out from under a running container. All three are call-sequence
+      // facts, so they hold even on the arm where the deletes succeed.
+      notCalls: ["docker rmi --force", "docker rmi -f", "docker image prune", "docker system df"] },
+  }],
+
+  ["Z2-a-refused-image-is-counted-not-forced", {
+    // `rmi.rc` 1 is the engine saying it will not delete: a container still
+    // uses that layer. The prune must move on with a note, must still exit 0,
+    // and must never escalate to --force to make the message go away.
+    checkoutFiles: { [PRUNE_REL]: PRUNE_BODY },
+    env: { PRUNE_SLEEP: "true" },
+    state: { "images-dangling": "ddd444\n", "rmi.rc": "1" },
+    expect: { rc: 0,
+      out: ["DEPLOYMENT COMPLETE", "prune: 1 dangling images",
+            "prune: round 1 done (removed 0, refused 1)", "1 left dangling",
+            "the refusals are images a container still uses"],
+      calls: ["docker rmi ddd444"],
+      notCalls: ["docker rmi --force", "docker rmi -f"] },
+  }],
+
+  ["Z3-a-rehearsal-prunes-nothing", {
+    // A rehearsal builds nothing, so it strands nothing; deleting images during
+    // a read-only walk would make `--check` a mutation. This is also the arm
+    // that catches a prune placed before the rehearsal's own `return`.
+    selfCopy: true, args: ["--check"],
+    checkoutFiles: { [PRUNE_REL]: PRUNE_BODY },
+    env: { PRUNE_SLEEP: "true" },
+    state: { "images-dangling": "aaa111\n" },
+    expect: { rc: 0, out: ["REHEARSAL COMPLETE"],
+      notOut: ["prune:"],
+      notCalls: ["docker images --filter dangling=true", "docker rmi"] },
+  }],
+
+  ["Z4-one-deploy-can-leave-the-layers-alone", {
+    // The escape hatch has to be observable, or a future edit that drops the
+    // check turns "skip this one" into "delete anyway".
+    checkoutFiles: { [PRUNE_REL]: PRUNE_BODY },
+    env: { PRUNE_SLEEP: "true", PRUNE_AFTER_DEPLOY: "0" },
+    state: { "images-dangling": "aaa111\n" },
+    expect: { rc: 0, out: ["DEPLOYMENT COMPLETE", "PRUNE_AFTER_DEPLOY=0"],
+      notCalls: ["docker images --filter dangling=true", "docker rmi"] },
+  }],
+
+  ["Z5-a-checkout-without-the-prune-script-still-completes", {
+    // The script appeared after the last deploy some boxes ran, and a missing
+    // helper must never read as a failed deploy: the clinic is already serving
+    // the new commit. Untidy, not dangerous — and it says which.
+    env: { PRUNE_SLEEP: "true" },
+    state: { "images-dangling": "aaa111\n" },
+    expect: { rc: 0,
+      out: ["DEPLOYMENT COMPLETE", "in the checkout, so the build layers stay",
+            "nothing was deleted and the deploy is done"],
+      notCalls: ["docker images --filter dangling=true", "docker rmi"] },
+  }],
+
+  ["Z6-a-prune-that-dies-cannot-fail-a-finished-deploy", {
+    // Not the "image is still in use" arm (Z2), which the helper handles itself:
+    // this is the helper itself dying, e.g. the daemon not answering at all. The
+    // seam's pipeline runs under `set -euo pipefail`, so without the discarded
+    // status a mid-delete death would reach the operator as a failed deploy
+    // after the clinic had already been switched to the new commit.
+    checkoutFiles: { [PRUNE_REL]: "#!/bin/bash\nprintf 'prune: simulated death\\n'\nexit 7\n" },
+    env: { PRUNE_SLEEP: "true" },
+    state: { "images-dangling": "aaa111\n" },
+    expect: { rc: 0, out: ["DEPLOYMENT COMPLETE", "prune: simulated death"],
+      lockAfter: "absent" },
+  }],
 ];
 
 // ── Mutants ──────────────────────────────────────────────────────────────────
@@ -2039,6 +2141,36 @@ const MUTANTS = [
     from: "  if [ -n \"$RUNNING_SHA\" ] && [ \"${PRE_SHA:0:${#RUNNING_SHA}}\" != \"$RUNNING_SHA\" ]; then",
     to:   "  if false; then", count: 1,
     killedBy: ["RI1-rehearsal-names-the-containers-not-the-checkout"] },
+
+  // ── PR: the build layers a finished deploy leaves behind ───────────────────
+  { id: "PR1", note: "the documented way to skip one prune stops working",
+    from: '  if [ "${PRUNE_AFTER_DEPLOY:-1}" = "0" ]; then',
+    to:   '  if [ "${PRUNE_AFTER_DEPLOY:-1}" = "never" ]; then', count: 1,
+    killedBy: ["Z4-one-deploy-can-leave-the-layers-alone"] },
+
+  { id: "PR2", note: "the prune refuses because the deploy still holds its own lock",
+    from: '"$PRUNE_SCRIPT" --allow-locked 2>&1',
+    to:   '"$PRUNE_SCRIPT" 2>&1', count: 1,
+    killedBy: ["Z1-a-finished-deploy-clears-the-layers-it-just-created",
+               "Z2-a-refused-image-is-counted-not-forced"] },
+
+  { id: "PR3", note: "nothing calls the prune, so the layers pile up again",
+    from: '  # Last, and only on a deploy that actually built something.\n  post_deploy_prune\n',
+    to: "", count: 1,
+    killedBy: ["Z1-a-finished-deploy-clears-the-layers-it-just-created",
+               "Z2-a-refused-image-is-counted-not-forced",
+               "Z4-one-deploy-can-leave-the-layers-alone",
+               "Z5-a-checkout-without-the-prune-script-still-completes"] },
+
+  { id: "PR4", note: "an older checkout without the helper reads as a failed deploy",
+    from: '    warn "No $PRUNE_SCRIPT in the checkout, so the build layers stay."',
+    to:   '    die "No $PRUNE_SCRIPT in the checkout, so the build layers stay."', count: 1,
+    killedBy: ["Z5-a-checkout-without-the-prune-script-still-completes"] },
+
+  { id: "PR5", note: "a rehearsal deletes images it never built",
+    from: '    printf \'  To deploy for real:  %s\\n\\n\' "$0"\n    return 0',
+    to:   '    printf \'  To deploy for real:  %s\\n\\n\' "$0"\n    post_deploy_prune\n    return 0',
+    count: 1, killedBy: ["Z3-a-rehearsal-prunes-nothing"] },
 ];
 
 // ── Static validation (Task 6: "perform static validation") ──────────────────
