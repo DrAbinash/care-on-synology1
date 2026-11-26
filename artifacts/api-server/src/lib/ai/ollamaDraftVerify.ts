@@ -286,18 +286,27 @@ export async function runOllamaAiDraftVerify(opts: {
     const workerPass =
       consumer.status === "HEALTHY"
       || consumer.status === "PEAK_HOLD"
-      || consumer.status === "HELD_LEGACY";
+      || consumer.status === "HELD_LEGACY"
+      // An operator pause is a choice, not a stalled worker: it must not read as
+      // a blocking failure demanding a redeploy, because a redeploy changes nothing.
+      || consumer.status === "PAUSED";
     const backlogUnhealthy = backlog.pending > 0 && backlog.running === 0
       && (consumer.status === "STOPPED" || consumer.status === "STALE" || consumer.status === "STARVED");
     add(checks, {
       group: "Queue",
       name: "Overnight worker",
-      status: workerPass
-        ? (consumer.status === "PEAK_HOLD" || consumer.status === "HELD_LEGACY" ? "WARNING" : "PASS")
-        : "FAIL",
+      status: consumer.status === "OPS_UNREADABLE"
+        ? "FAIL"
+        : workerPass
+          ? consumer.status === "HEALTHY" ? "PASS" : "WARNING"
+          : "FAIL",
       detail: `${consumer.status}: ${consumer.detail}. legacyHold=${holdLabel}; last poll ${hb.lastCronTickAt ?? "never"}; last claim ${hb.lastClaimedJobId ?? "none"}; lastRan ${hb.lastRan}; heldLegacy=${heldLegacyDue}; eligible=${eligibleDueAi}; running ${backlog.running}`,
       remediation: consumer.status === "HEALTHY"
         ? undefined
+        : consumer.status === "PAUSED"
+          ? "Operator pause is in effect — that is why nothing is claimed, and a redeploy will not change it. Clear 'Overnight AI Paused' under AI Reporting Settings → Draft automation → Overnight vision controls; the drain resumes on its next 60s poll."
+        : consumer.status === "OPS_UNREADABLE"
+          ? "The overnight ops controls could not be read, so the drain fails closed and holds every job on purpose. This is the settings read, not the deploy — check the API→Postgres path before touching the queue."
         : consumer.status === "HELD_LEGACY"
           ? "Legacy backlog is intentionally held — not starved. Release selected jobs only when ready to validate."
         : consumer.status === "PEAK_HOLD"

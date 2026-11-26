@@ -917,11 +917,22 @@ export async function runSystemDiagnostics(io: DiagnosticsIO = defaultDiagnostic
     overnightHealth.status === "HEALTHY"
     || overnightHealth.status === "PEAK_HOLD"
     || overnightHealth.status === "HELD_LEGACY";
-  checks.push(check("system.overnight_ai_consumer", "Overnight AI job consumer", overnightOk ? "PASS" : "FAIL",
-    `${overnightHealth.status}: ${overnightHealth.detail}`, {
-      fix: overnightOk ? undefined : "Redeploy CARE API so startRadiologyJobConsumer() runs outside the ENABLE_SCHEDULERS gate.",
+  checks.push(check(
+    "system.overnight_ai_consumer",
+    "Overnight AI job consumer",
+    overnightHealth.status === "PAUSED" ? "WARNING" : overnightOk ? "PASS" : "FAIL",
+    `${overnightHealth.status}: ${overnightHealth.detail}`,
+    {
+      fix: overnightHealth.status === "PAUSED"
+        ? "Operator pause, not a stalled worker — a redeploy changes nothing. Clear 'Overnight AI Paused' under AI Reporting Settings → Draft automation."
+        : overnightOk
+          ? undefined
+          : overnightHealth.status === "OPS_UNREADABLE"
+            ? "The overnight ops controls could not be read, so the drain fails closed and holds. Check the API→Postgres settings read, not the deploy."
+            : "Redeploy CARE API so startRadiologyJobConsumer() runs outside the ENABLE_SCHEDULERS gate.",
       data: overnightHb,
-    }));
+    },
+  ));
 
   // Health endpoint inventory (informational — one place that lists them all)
   checks.push(check("system.health_endpoints", "Health endpoints", "PASS",

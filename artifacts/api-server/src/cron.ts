@@ -365,7 +365,13 @@ async function overnightAiTickOnce(opts: {
     const vision = await getOvernightVisionInferenceOptions();
     const sched = await getSchedulerConfig();
     if (vision.policy.overnightPaused && !(opts.canary === true && opts.jobId != null)) {
-      recordRadiologyJobCronTick({ peak, aiBlocked: true, dueAi: 0, ran: 0 });
+      recordRadiologyJobCronTick({
+        peak,
+        aiBlocked: true,
+        dueAi: 0,
+        ran: 0,
+        skipped: "overnight_paused",
+      });
       return { requeuedStale: 0, ran: [], skipped: "overnight_paused" };
     }
     aiMax = Math.max(1, Math.min(1, vision.concurrency, sched.maxConcurrentJobs));
@@ -377,7 +383,13 @@ async function overnightAiTickOnce(opts: {
   // Fail-closed: unreadable overnight ops must NOT auto-claim (prefer HELD).
   // Explicit canary by jobId still allowed.
   if (opsLoadFailed && opts.jobId == null) {
-    recordRadiologyJobCronTick({ peak, aiBlocked: true, dueAi: 0, ran: 0 });
+    recordRadiologyJobCronTick({
+      peak,
+      aiBlocked: true,
+      dueAi: 0,
+      ran: 0,
+      skipped: "ops_unreadable_fail_closed",
+    });
     return { requeuedStale: 0, ran: [], skipped: "ops_unreadable_fail_closed" };
   }
   try {
@@ -396,7 +408,7 @@ async function overnightAiTickOnce(opts: {
       dueAi = await countDueJobs(AI_SHADOW_PIPELINE_JOB);
     }
     if (aiBlocked) {
-      recordRadiologyJobCronTick({ peak, aiBlocked: true, dueAi, ran: 0 });
+      recordRadiologyJobCronTick({ peak, aiBlocked: true, dueAi, ran: 0, skipped: "peak_hold" });
       return { requeuedStale: 0, ran: [], skipped: "peak_hold" };
     }
     const handler = RADIOLOGY_JOB_HANDLERS[AI_SHADOW_PIPELINE_JOB];
