@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, billsTable, patientsTable, formFRecordsTable, clinicSettingsTable } from "@workspace/db";
-import { eq, or, ilike, inArray, isNotNull, desc, and, gte, lt, asc } from "drizzle-orm";
+import { eq, or, ilike, inArray, isNotNull, desc, and, gte, lt, asc, getTableColumns } from "drizzle-orm";
 import { ordersTable, orderTestsTable, testsTable, doctorsTable } from "@workspace/db";
 import { whatsappConversationsTable, whatsappSettingsTable, usgMeasurementsTable, radiologyStudiesTable, fetalUsgStudiesTable, fetalUsgMeasurementsTable, fetalUsgReportsTable, fetalUsgChecklistsTable } from "@workspace/db/schema";
 import { dateToISTString } from "../lib/istDate";
@@ -29,6 +29,25 @@ const formFRouter = Router();
 
 // ── Duplicate protection cache for latest-scan imports ──
 const importedScanCache = new Map<string, number>(); // key -> timestamp
+
+// The ID-card images are stored in this table as base64 `data:` URLs inside text
+// columns. Measured on production 26 Nov 2026: 1,415 image-bearing rows over
+// 3,044 records = 997 MB of TOAST against 1.2 MB of inline heap, so selecting
+// every column makes `res.json()` exceed V8's maximum string length and the
+// whole register answers 500 (`RangeError: Invalid string length`). The list
+// therefore reads every column EXCEPT the three image columns; the form
+// hydrates them for one record through GET /api/form-f/:id.
+//
+// Derived from the table's own columns rather than hand-listed: a register
+// column added later must reach the list, and a hand-written list is how
+// columns silently go missing. Built per call because suites that mock
+// @workspace/db with plain objects cannot support a module-scope read.
+const FORM_F_IMAGE_COLUMNS = ["idCardImageUrl", "idCardFrontUrl", "idCardBackUrl"];
+function formFListColumns() {
+  return Object.fromEntries(
+    Object.entries(getTableColumns(formFRecordsTable)).filter(([key]) => !FORM_F_IMAGE_COLUMNS.includes(key)),
+  );
+}
 
 formFRouter.get("/fetch-billing/:search", async (req, res) => {
   try {
@@ -616,13 +635,13 @@ formFRouter.get("/list", async (req, res) => {
         : formFRecordsTable.patientName;
 
       rows = await db
-        .select()
+        .select(formFListColumns())
         .from(formFRecordsTable)
         .where(ilike(field, pattern))
         .orderBy(formFRecordsTable.createdAt);
     } else {
       rows = await db
-        .select()
+        .select(formFListColumns())
         .from(formFRecordsTable)
         .orderBy(formFRecordsTable.createdAt);
     }

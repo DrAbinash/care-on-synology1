@@ -1367,7 +1367,25 @@ export default function FormF() {
     toast({ title: `Form F opened for ${item.patientName}`, description: "Fill remaining fields and print to save." });
   }
 
-  function loadRecord(r: RecordRow) {
+  // GET /api/form-f/list no longer carries the ID-card images: they are base64
+  // data URLs and reading them for every record overflowed the JSON string limit,
+  // so the whole register answered 500. Open the record through its detail
+  // endpoint instead — and refuse to load it when that read fails, because a
+  // blank image state saved back would erase the stored ID card.
+  const openingRecord = useRef(0);
+  async function loadRecord(row: RecordRow) {
+    const attempt = ++openingRecord.current;
+    let r: RecordRow | null = null;
+    try {
+      r = await api.get<RecordRow>(`/api/form-f/${row.id}`);
+    } catch {
+      r = null;
+    }
+    if (attempt !== openingRecord.current) return;
+    if (!r) {
+      toast({ title: "Could not open this record", description: "The ERP did not return it. Try again." });
+      return;
+    }
     const ref = r.referredBy ?? "Self";
     const isDoctor = ref.startsWith("Doctor");
     const doctorName = isDoctor ? ref.replace(/^Doctor:\s*/, "") : "";
@@ -1952,7 +1970,7 @@ export default function FormF() {
                       <tr
                         key={r.id}
                         className={`border-b border-gray-50 hover:bg-blue-50 cursor-pointer transition-colors ${i % 2 === 0 ? "bg-white" : "bg-gray-50/50"}`}
-                        onClick={() => loadRecord(r)}
+                        onClick={() => { void loadRecord(r); }}
                       >
                         <td className="px-3 py-2 text-gray-500 whitespace-nowrap">
                           {r.procedureDate ? new Date(r.procedureDate).toLocaleDateString("en-IN") : r.date ? new Date(r.date).toLocaleDateString("en-IN") : "—"}
