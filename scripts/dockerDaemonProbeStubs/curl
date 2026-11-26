@@ -67,8 +67,12 @@ case "$url" in
     name="${name%%/*}"
     status="$(num "status.$name" running)"
     started="$(num "stamp.$name" "2026-11-12T16:32:52.023957680Z")"
+    # A real 64-hex id, because that is what names a container's cgroup directory.
+    # Distinct per container by default: one id for all four would let a probe that
+    # ignored its own argument still print four self-consistent-looking numbers.
+    cid="$(num "id.$name" "0000000000000000000000000000000000000000000000000000000000000000")"
     if [ -f "$WORLD/missing.$name" ]; then reply "$(num "rc.$name" 0)" 404 "page not found"; fi
-    reply "$(num "rc.$name" 0)" 200 "{\"Id\":\"abc\",\"Name\":\"/$name\",\"State\":{\"Status\":\"$status\"},\"StartedAt\":\"$started\"}"
+    reply "$(num "rc.$name" 0)" 200 "{\"Id\":\"$cid\",\"Name\":\"/$name\",\"State\":{\"Status\":\"$status\"},\"StartedAt\":\"$started\"}"
     ;;
 esac
 
