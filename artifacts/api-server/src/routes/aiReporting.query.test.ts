@@ -1553,7 +1553,7 @@ describe("POST /api/ai-reporting/query — the Orthanc address this clinic actua
   }
 
   test("the frames reach the model when the clinic's URL is in orthanc_url", async () => {
-    orthancRows([{ key: "orthanc_url", value: "http://172.16.1.139:8042" }], 3);
+    orthancRows([{ key: "orthanc_url", value: "http://192.0.2.10:8042" }], 3);
     const res = await pressGenerateDraft();
 
     expect(res.statusCode).toBe(200);
@@ -1568,12 +1568,12 @@ describe("POST /api/ai-reporting/query — the Orthanc address this clinic actua
     // `${base}/dicom-web` itself. Reusing the overnight resolver only works because
     // that resolver strips the suffix first; a naive append would ask a URL that
     // answers 404 and file the result as "the study has no images".
-    orthancRows([{ key: "orthanc_dicomweb_url", value: "http://172.16.1.139:8042/dicom-web" }], 2);
+    orthancRows([{ key: "orthanc_dicomweb_url", value: "http://192.0.2.10:8042/dicom-web" }], 2);
     const res = await pressGenerateDraft();
 
     expect(res.statusCode).toBe(200);
     const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
-    expect(urls.every((u) => u.startsWith("http://172.16.1.139:8042/dicom-web/"))).toBe(true);
+    expect(urls.every((u) => u.startsWith("http://192.0.2.10:8042/dicom-web/"))).toBe(true);
     expect(urls.filter((u) => u.includes("/dicom-web/dicom-web"))).toEqual([]);
     expect((generateAiResponse.mock.calls[0][2] as string[]).length).toBe(2);
   });
