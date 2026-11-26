@@ -11,12 +11,13 @@
 //
 // WHAT THE PRINTED SURFACES ACTUALLY RENDER — the whole basis for Q125, measured
 // off the two renderers rather than assumed:
-//   • `api-server/src/lib/reportPresentation.ts` `inlineEmphasisHtml` and the
-//     browser's `reportPdfGenerator.ts` `parseInlineMarkdown` carry the same
-//     regex, `/\*\*([^*]+)\*\*|__([^_]+)__/g`. Those two spellings fold to bold
-//     and nothing else: there is no code span, no link, no italic, and the pass
-//     is not re-run over what it just produced, so `**__X__**` becomes
-//     `<strong>__X__</strong>` — bold text with visible underscores.
+//   • `api-server/src/lib/reportPresentation.ts`, the live print body, the
+//     browser's `reportPdfGenerator.ts` and the screen preview all fold the same
+//     two marks through `text/inlineEmphasis.ts`: `/\*\*([^*]+)\*\*|__([^_]+)__/g`,
+//     where `**` is bold and `__` is UNDERLINE. Nothing else is honoured: there is
+//     no code span, no link, no italic, and the pass is not re-run over what it
+//     just produced, so `**__X__**` becomes `<strong>__X__</strong>` — bold text
+//     with visible underscores.
 //   • Only FINDINGS is parsed as a document (`diagnostic-erp/src/lib/
 //     findingsDocument.ts`, consumed at `radiologyReportPreviewHtml.ts:251` and
 //     `reportPdfGenerator.ts:448`). It understands `#`–`###`, a line that is

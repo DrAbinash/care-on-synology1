@@ -174,6 +174,22 @@ export {
   isImpressionSectionHeading,
   markImpressionSectionHtml,
 } from "./text/impressionEmphasis";
+// Word-level emphasis — `**bold**` / `__underline__` — owned once for the server
+// print page, the live print body, the in-app PDF, the .docx sheet and the screen
+// preview. Three of those surfaces carried their own copy of the pattern and all
+// three folded `__…__` into bold, so an underline was untypeable and one document
+// could print bold where the next printed the underscores. The PDF and Word take the
+// SEGMENTS and draw them in their own medium; only the HTML writer is shared here,
+// with the escaper injected, because the server escapes `'` and the browser does not.
+export {
+  EMPHASIS_MARKER,
+  emphasisSpanAt,
+  hasInlineEmphasis,
+  inlineEmphasisHtml,
+  parseInlineEmphasis,
+  wrapInlineEmphasis,
+} from "./text/inlineEmphasis";
+export type { EmphasisSegment, InlineEmphasisKind } from "./text/inlineEmphasis";
 // The Impression→Recommendation dependency behind Q005. Called by ./text/evaluate AND
 // by the live workspace validator, so an empty advice section means the same thing on
 // both paths: a gap only where the Impression states a plan that section should carry.

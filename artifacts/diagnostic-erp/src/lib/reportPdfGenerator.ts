@@ -22,6 +22,7 @@ import {
   parseMeasurementPt,
   type CareLetterpadChrome,
 } from "./careLetterpadChrome";
+import { parseInlineEmphasis } from "@workspace/report-quality";
 import { resolveDoctorDegreeFromCatalog } from "./reportDemography";
 
 export type PrintSettings = {
@@ -495,7 +496,7 @@ function drawFindingsBlock(
       // Use jsPDF's splitTextToSize for accurate line count (TASK 3 fix)
       doc.setFont(font, "normal");
       doc.setFontSize(bodySize);
-      const lines = doc.splitTextToSize(para, maxW) as string[];
+      const lines = doc.splitTextToSize(emphasisPlain(para), maxW) as string[];
       const paraHeight = lines.length * lineH + PARA_SPACE_AFTER;
       y = ensureSpace(y, paraHeight);
 
@@ -601,27 +602,36 @@ export function normalizeReportPlainText(raw: string): string {
   ).replace(/[ \t]{2,}/g, " ").trim();
 }
 
-export type InlineSeg = { text: string; bold: boolean };
+export type InlineSeg = { text: string; bold: boolean; underline: boolean };
 
-/** `**bold**` / `__bold__` spans, with `baseBold` for a whole line the report
- *  wants emphasised (an abnormal findings line — the PDF half of the colour the
- *  editor shows). Explicit markdown still wins inside it. */
+/**
+ * The PDF's share of the one word-level emphasis rule — `**bold**` and
+ * `__underline__`, parsed once by `report-quality/src/text/inlineEmphasis.ts` and
+ * drawn here in millimetres instead of tags.
+ *
+ * `baseBold` is the OTHER emphasis this renderer carries: a whole line the report
+ * wants emphasised (an abnormal findings line — the PDF half of the colour the
+ * editor shows). An explicit mark still wins inside it, and no mark ever removes
+ * the base weight, so an abnormal line that underlines one word stays bold.
+ */
 export function parseInlineMarkdown(text: string, baseBold = false): InlineSeg[] {
-  const segs: InlineSeg[] = [];
-  const re = /\*\*([^*]+)\*\*|__([^_]+)__/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) != null) {
-    if (m.index > last) segs.push({ text: text.slice(last, m.index), bold: baseBold });
-    segs.push({ text: m[1] ?? m[2] ?? "", bold: true });
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) segs.push({ text: text.slice(last), bold: baseBold });
-  if (segs.length === 0) segs.push({ text, bold: baseBold });
-  return segs.filter((s) => s.text.length > 0);
+  const segs = parseInlineEmphasis(text).map((s) => ({
+    text: s.text,
+    bold: s.bold || baseBold,
+    underline: s.underline,
+  }));
+  return segs.length > 0 ? segs : [{ text, bold: baseBold, underline: false }];
 }
 
-/** Draw a line with optional **bold** spans; wraps at maxW, continuing at indentX. */
+/** The text as it will actually be drawn — the marks are formatting, not glyphs, so
+ *  a width measured on the raw string reserves space for two asterisks that never
+ *  reach the page and can push a marked line onto the next one for nothing. */
+function emphasisPlain(text: string): string {
+  return parseInlineEmphasis(text).map((s) => s.text).join("");
+}
+
+/** Draw a line with `**bold**` / `__underline__` spans; wraps at maxW, continuing
+ *  at indentX. */
 function drawInlineMarkdown(
   doc: jsPDF,
   text: string,
@@ -633,28 +643,52 @@ function drawInlineMarkdown(
   lineH: number,
   indentX: number,
   baseBold = false,
+  /** Called for every line the run breaks into, so a caller that paginates can
+   *  reserve the space before the line is drawn (`drawNumberedImpression`). */
+  beforeLine?: (nextY: number) => number,
 ): number {
   const segs = parseInlineMarkdown(text, baseBold);
   let cx = x;
   let lineStartX = x;
   const lineMax = (start: number) => start === indentX ? maxW + (x - indentX) : maxW;
+  const nextLine = (at: number) => (beforeLine ? beforeLine(at + lineH) : at + lineH);
 
-  const emitWord = (word: string, bold: boolean) => {
-    doc.setFont(font, bold ? "bold" : "normal");
+  // jsPDF has no underline style, so the rule is ruled under the glyphs as they are
+  // placed: an underlined run opens at its first character and is closed when the run
+  // ends or when the line breaks beneath it. A space INSIDE a run is ruled too, so
+  // `__mass effect__` is one line and not two.
+  const ruleOffset = bodySize * 0.3528 * 0.24; // pt → mm, below the baseline
+  let ruleFrom: number | null = null;
+  const closeRule = () => {
+    if (ruleFrom === null) return;
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.12);
+    doc.line(ruleFrom, y + ruleOffset, cx, y + ruleOffset);
+    ruleFrom = null;
+  };
+  const openRule = () => {
+    if (ruleFrom === null) ruleFrom = cx;
+  };
+
+  const emitWord = (word: string, seg: InlineSeg) => {
+    doc.setFont(font, seg.bold ? "bold" : "normal");
     doc.setFontSize(bodySize);
     doc.setTextColor(0, 0, 0);
     const w = doc.getTextWidth(word);
     const avail = lineMax(lineStartX) - (cx - lineStartX);
     if (cx > lineStartX && w > avail + 0.01) {
-      y += lineH;
+      closeRule();
+      y = nextLine(y);
       cx = indentX;
       lineStartX = indentX;
     }
+    if (seg.underline) openRule();
     doc.text(word, cx, y);
     cx += w;
   };
 
   for (const seg of segs) {
+    if (!seg.underline) closeRule();
     const parts = seg.text.split(/(\s+)/);
     for (const part of parts) {
       if (!part) continue;
@@ -662,18 +696,21 @@ function drawInlineMarkdown(
         doc.setFont(font, seg.bold ? "bold" : "normal");
         const sw = doc.getTextWidth(part);
         if (cx - lineStartX + sw > lineMax(lineStartX) && cx > lineStartX) {
-          y += lineH;
+          closeRule();
+          y = nextLine(y);
           cx = indentX;
           lineStartX = indentX;
         } else {
+          if (seg.underline) openRule();
           doc.text(part, cx, y);
           cx += sw;
         }
       } else {
-        emitWord(part, seg.bold);
+        emitWord(part, seg);
       }
     }
   }
+  closeRule();
   return y + lineH;
 }
 
@@ -712,15 +749,18 @@ function drawNumberedImpression(
     const paragraph = items.join("; ");
     doc.setFont(font, "bold");
     doc.setFontSize(bodySize);
-    const lines = doc.splitTextToSize(paragraph, maxW) as string[];
+    const lines = doc.splitTextToSize(emphasisPlain(paragraph), maxW) as string[];
     if (contentBottom !== undefined && ensureSpace) {
       y = ensureSpace(y, lines.length * lineH + lineH * 0.25);
     }
-    for (const line of lines) {
-      if (contentBottom !== undefined && ensureSpace) y = ensureSpace(y, lineH);
-      doc.text(line, x, y);
-      y += lineH;
-    }
+    // Through the same emphasis pass as the findings, because the impression is the
+    // one field a radiologist most often marks up: it used to be drawn with plain
+    // `doc.text`, so a `**word**` here printed its asterisks while the same report's
+    // findings line bolded it and its Word sheet bolded it too.
+    y = drawInlineMarkdown(
+      doc, paragraph, x, y, maxW, font, bodySize, lineH, x, true,
+      contentBottom !== undefined && ensureSpace ? (next) => ensureSpace(next, lineH) : undefined,
+    );
     return y + lineH * 0.25;
   }
 
@@ -730,19 +770,18 @@ function drawNumberedImpression(
     // bold on the letter pad as well as on screen and in Word.
     doc.setFont(font, "bold");
     doc.setFontSize(bodySize);
-    const lines = doc.splitTextToSize(item, maxW - doc.getTextWidth(prefix)) as string[];
+    const prefixW = doc.getTextWidth(prefix);
+    const lines = doc.splitTextToSize(emphasisPlain(item), maxW - prefixW) as string[];
     // Check space before each impression item
     if (contentBottom !== undefined && ensureSpace) {
       const itemHeight = lines.length * lineH + lineH * 0.25;
       y = ensureSpace(y, itemHeight);
     }
     doc.text(prefix, x, y);
-    doc.text(lines[0] ?? "", x + doc.getTextWidth(prefix), y);
-    y += lineH;
-    for (let j = 1; j < lines.length; j++) {
-      doc.text(lines[j], x + doc.getTextWidth(prefix), y);
-      y += lineH;
-    }
+    y = drawInlineMarkdown(
+      doc, item, x + prefixW, y, maxW - prefixW, font, bodySize, lineH, x + prefixW, true,
+      contentBottom !== undefined && ensureSpace ? (next) => ensureSpace(next, lineH) : undefined,
+    );
     y += lineH * 0.25;
   });
   return y;

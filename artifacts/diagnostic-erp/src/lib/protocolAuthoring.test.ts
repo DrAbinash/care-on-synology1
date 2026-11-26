@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { inlineEmphasisHtml } from "@workspace/report-quality";
 import {
   boxCapPx,
   insertSubTitleAt,
@@ -57,6 +58,21 @@ describe("insertSubTitleAt", () => {
   it("clamps a caret outside the text instead of slicing off the tail", () => {
     expect(insertSubTitleAt("Abc", 99).text).toBe("Abc\n\nSub-title:\n");
     expect(insertSubTitleAt("Abc", -5).text).toBe("Sub-title:\nAbc");
+  });
+
+  it("never splits a marked word, because a broken pair prints its markers", () => {
+    // The word keys leave the caret INSIDE the pair they just wrote, so this is the
+    // state a radiologist reaches by pressing Bold then Sub-title — the exact journey
+    // the browser proof runs. Splitting it would put `__` either side of the break.
+    const marked = "The __ventricles__ are normal.";
+    const inside = insertSubTitleAt(marked, 6); // caret just after the opening pair
+    expect(inside.text).toBe("The \n\nSub-title:\n__ventricles__ are normal.");
+    expect(inlineEmphasisHtml(inside.text)).toContain("<u>ventricles</u>");
+    expect(inside.text).not.toMatch(/\*\*\n|__\n/);
+    // From the other end of the same run, the nearer edge is the closing pair.
+    expect(insertSubTitleAt(marked, 15).text).toBe("The __ventricles__\n\nSub-title:\n are normal.");
+    // And a caret outside any run is untouched by the rule.
+    expect(insertSubTitleAt("The ventricles are normal.", 4).text).toBe("The \n\nSub-title:\nventricles are normal.");
   });
 });
 
@@ -135,6 +151,19 @@ describe("the authoring boxes keep their grown size", () => {
     "utf8",
   ).replace(/\r\n/g, "\n");
 
+  /** One card, sliced by its own boundary comment, so a pin cannot be satisfied by
+   *  the other card's markup. Both cards are in the same component and the same JSX.
+   *  The closing boundary is searched AFTER the opening one: "Studies in use" is both
+   *  the next card's comment and a title inside the study-tab card's own copy. */
+  const card = (from: string, to: string) => {
+    const start = page.indexOf(from);
+    const end = start < 0 ? -1 : page.indexOf(to, start + from.length);
+    if (start < 0 || end < 0) throw new Error(`card boundaries not found: ${from} / ${to}`);
+    return page.slice(start, end);
+  };
+  const PROTOCOL_CARD = card("{/* ── Edit/create a protocol", "{/* ── Edit/create a clinical-history chip");
+  const TAB_CARD = card("{/* ── Edit a study's auto-technique", "{/* ── Studies in use");
+
   it("wires the protocol card to the growing boxes and the sub-title affordance", () => {
     expect(page).toContain(`from "@/lib/protocolAuthoring"`);
     expect(page).toContain("<AuthoringBox");
@@ -143,10 +172,68 @@ describe("the authoring boxes keep their grown size", () => {
   });
 
   it("does not leave a fixed slit on the protocol fields", () => {
-    const card = page.slice(page.indexOf("{/* ── Edit/create a protocol"), page.indexOf("{/* ── Edit/create a clinical-history chip"));
-    expect(card).not.toMatch(/className="text-sm min-h-\[\d+px\]"/);
+    expect(PROTOCOL_CARD).not.toMatch(/className="text-sm min-h-\[\d+px\]"/);
     for (const field of Object.keys(PROTOCOL_BOX_SIZES)) {
-      expect(card, `${field} is not an AuthoringBox`).toContain(`field="${field}"`);
+      expect(PROTOCOL_CARD, `${field} is not an AuthoringBox`).toContain(`field="${field}"`);
     }
+  });
+
+  it("gives the study-tab card the same grown boxes, not the old 40–52 px slits", () => {
+    expect(TAB_CARD).not.toMatch(/className="text-sm min-h-\[\d+px\]"/);
+    // techniqueText + normalText: the two kinds of box a study tab holds. The other
+    // two protocol fields have no counterpart here and are deliberately not offered.
+    expect(TAB_CARD.match(/<AuthoringBox/g)).toHaveLength(2);
+    expect(TAB_CARD).toContain(`field="techniqueText"`);
+    expect(TAB_CARD).toContain(`field="normalText"`);
+  });
+
+  it("offers the emphasis keys in BOTH cards, and only through the shared rule", () => {
+    // The mark is the whole difficulty for a radiologist, so a key must be reachable
+    // wherever a report-shaped paragraph is authored — not just on the card that
+    // happened to be pointed at.
+    for (const [name, slice] of [["protocol", PROTOCOL_CARD], ["study tab", TAB_CARD]] as const) {
+      expect(slice, `${name} has no emphasis keys`).toContain("<EmphasisButtons");
+      expect(slice, `${name} has no sub-title key`).toContain("insert-subtitle-");
+    }
+    // ONE component, mounted twice: a change to the keys cannot reach one card and
+    // miss the other, and `wrapInlineEmphasis` stays the only writer of a mark.
+    expect(page.match(/function EmphasisButtons/g)).toHaveLength(1);
+    expect(page.match(/<EmphasisButtons/g)).toHaveLength(2);
+    expect(page).toContain("wrapInlineEmphasis(");
+    // No second vocabulary: the page must not type a marker it decides on its own.
+    expect(page).not.toMatch(/`\*\*\$\{/);
+    expect(page).not.toMatch(/["']\*\*["']/);
+    // Each card is addressable on its own — both hold a `normalText` box and can be
+    // open at once, so the default (protocol) ids and the tab's prefixed ones must
+    // not collide.
+    expect(PROTOCOL_CARD).not.toContain(`testIdPrefix="tab-`);
+    expect((TAB_CARD.match(/testIdPrefix="tab-/g) || []).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("previews the study tab's normals through the protocol card's own preview", () => {
+    // A preview that disagrees with the document is worse than no preview, so the
+    // second card has to reuse `protocolTextPreviewHtml` rather than re-derive it.
+    expect(TAB_CARD).toContain("protocolTextPreviewHtml(editingTab.normalText)");
+    expect(TAB_CARD).toContain(`data-testid="tab-normal-preview"`);
+  });
+
+  it("keeps the two cards' expand state independent", () => {
+    // `editingTab` and `editingProtocol` can both be open, and each holds a
+    // `normalText` box: one shared map would expand the other card's box too.
+    expect(page).toContain("const [expandedBox, setExpandedBox]");
+    expect(page).toContain("const [expandedTabBox, setExpandedTabBox]");
+    expect(PROTOCOL_CARD).toContain("expandedBox.normalText");
+    expect(PROTOCOL_CARD).not.toContain("expandedTabBox");
+    expect(TAB_CARD).toContain("expandedTabBox.normalText");
+    expect(TAB_CARD).not.toContain("expandedBox.normalText");
+  });
+
+  it("binds each card's keys to that card's own textarea", () => {
+    // The press reads `selectionStart` off a ref, so a mismatched ref would mark a
+    // word in the other card's box — silently, because the value still saves.
+    expect(PROTOCOL_CARD).toContain("areaRef={normalAreaRef}");
+    expect(PROTOCOL_CARD).not.toContain("tabNormalAreaRef");
+    expect(TAB_CARD).toContain("areaRef={tabNormalAreaRef}");
+    expect(TAB_CARD).not.toContain("areaRef={normalAreaRef}");
   });
 });

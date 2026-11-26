@@ -11,8 +11,14 @@
  * Nothing here invents a second formatting language. `insertSubTitleAt` produces
  * the convention the four output surfaces already parse, and the preview delegates
  * to `renderFindingsDocumentHtml` with the screen preview's own heading markup, so
- * what the author sees bold-and-underlined is what the report prints.
+ * what the author sees bold-and-underlined is what the report prints. The same is
+ * now true of a word the author marks: `**acute**` and `__acute__` reach this
+ * preview through the shared rule (`report-quality/src/text/inlineEmphasis.ts`) that
+ * the print page, the PDF and the .docx sheet read, because the two buttons beside
+ * the box write those marks and a preview that ignored them would teach the author
+ * that the buttons do nothing.
  */
+import { emphasisSpanAt } from "@workspace/report-quality";
 import { renderFindingsDocumentHtml, escHtml } from "./radiologyReportPreviewHtml";
 
 /** Placeholder heading the author overwrites, like a form's grey text. */
@@ -30,7 +36,12 @@ export function insertSubTitleAt(
   text: string,
   caret: number,
 ): { text: string; caret: number } {
-  const pos = Math.max(0, Math.min(caret, text.length));
+  const raw = Math.max(0, Math.min(caret, text.length));
+  // A caret left inside a marked word — which is exactly where the word's own key
+  // parks it — must not split the pair, or both halves stop being emphasis and the
+  // report prints the markers. Slide to the nearer edge of that run instead.
+  const span = emphasisSpanAt(text, raw);
+  const pos = span ? (raw - span.start <= span.end - raw ? span.start : span.end) : raw;
   const head = text.slice(0, pos);
   const tail = text.slice(pos);
   // Paragraph break first (headings are separated the way every preset writes

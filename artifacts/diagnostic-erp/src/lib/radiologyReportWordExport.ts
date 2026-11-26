@@ -37,6 +37,11 @@ export interface InlineSegment {
   text: string;
   bold?: boolean;
   italic?: boolean;
+  /** P2 — `__word__` in a report field reaches the sheet as an UNDERLINE, which is
+   *  what the shared mark means (`report-quality/src/text/inlineEmphasis.ts`). Only
+   *  the print surfaces had the rule before, and all three folded both marks into
+   *  bold, so an underline existed on the page and not in the file. */
+  underline?: boolean;
   isBreak?: boolean;
 }
 
@@ -55,7 +60,7 @@ function stripTags(s: string): string {
 
 /**
  * Tokenizes one block's inner HTML into an ordered list of inline segments,
- * honoring <strong>, <em> and <br/>. buildPreviewHtml never nests these more
+ * honoring <strong>, <em>, <u> and <br/>. buildPreviewHtml never nests these more
  * than one level deep (never <strong><em>…</em></strong>) — this does not
  * attempt to support deeper nesting than that.
  *
@@ -75,9 +80,10 @@ function stripTags(s: string): string {
  */
 export function parseInlineHtml(html: string): InlineSegment[] {
   const segments: InlineSegment[] = [];
-  const parts = html.split(/(<br\s*\/?>|<strong[^>]*>|<\/strong>|<em[^>]*>|<\/em>)/i);
+  const parts = html.split(/(<br\s*\/?>|<strong[^>]*>|<\/strong>|<em[^>]*>|<\/em>|<u[^>]*>|<\/u>)/i);
   let bold = false;
   let italic = false;
+  let underline = false;
   for (const part of parts) {
     if (part === "") continue;
     if (/^<br\s*\/?>$/i.test(part)) { segments.push({ text: "", isBreak: true }); continue; }
@@ -85,9 +91,16 @@ export function parseInlineHtml(html: string): InlineSegment[] {
     if (/^<\/strong>$/i.test(part)) { bold = false; continue; }
     if (/^<em[^>]*>$/i.test(part)) { italic = true; continue; }
     if (/^<\/em>$/i.test(part)) { italic = false; continue; }
+    if (/^<u[^>]*>$/i.test(part)) { underline = true; continue; }
+    if (/^<\/u>$/i.test(part)) { underline = false; continue; }
     const text = decodeEntities(stripTags(part));
     if (text.length === 0) continue;
-    segments.push({ text, bold: bold || undefined, italic: italic || undefined });
+    segments.push({
+      text,
+      bold: bold || undefined,
+      italic: italic || undefined,
+      underline: underline || undefined,
+    });
   }
   return segments;
 }
@@ -664,6 +677,9 @@ export async function exportRadiologyReportToWord(
             text: s.text,
             bold: emphasis?.bold || s.bold,
             italics: s.italic,
+            // `__word__` — the sheet's only non-heading underline. `{}` is the docx
+            // idiom for a single rule, as the section headings below use.
+            underline: s.underline ? {} : undefined,
             color: emphasis?.color,
             size,
           }),

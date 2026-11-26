@@ -41,13 +41,26 @@ describe("markdown emphasis must not reach the printed page", () => {
     expect(html).toContain("<div class=\"body\">There is <strong>mass effect</strong> at the convexity.</div>");
   });
 
-  it("__emphasis__ folds the same way, because the PDF reads both", () => {
+  it("__emphasis__ prints an UNDERLINE, which is the mark's other meaning", () => {
+    // This page used to fold `__…__` into the same bold as `**…**`, so the printed
+    // report had no underline at all and the two marks were one mark. Both are now
+    // read from `report-quality/src/text/inlineEmphasis.ts`, the rule every surface
+    // (this page, the live print body, the PDF, the .docx sheet, the preview) shares.
     const html = renderReportDocument(
       base({ bodyHtml: undefined, bodyText: "Moderate __hydrocephalus__ with transependymal flow." }),
       resolvePresentationTemplate("care-classic"),
     );
-    expect(html).toContain("<strong>hydrocephalus</strong>");
+    expect(html).toContain("<u>hydrocephalus</u>");
+    expect(html).not.toContain("<strong>hydrocephalus</strong>");
     expect(html).not.toContain("__");
+  });
+
+  it("the two marks in one report stay two marks", () => {
+    const html = renderReportDocument(
+      base({ bodyHtml: undefined, bodyText: "**Mass effect** with __hydrocephalus__." }),
+      resolvePresentationTemplate("care-classic"),
+    );
+    expect(html).toContain("<div class=\"body\"><strong>Mass effect</strong> with <u>hydrocephalus</u>.</div>");
   });
 
   it("emphasis is folded AFTER escaping, so markup cannot ride in on it", () => {

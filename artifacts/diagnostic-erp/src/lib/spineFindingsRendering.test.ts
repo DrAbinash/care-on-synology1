@@ -206,14 +206,20 @@ describe("the AI-authored report shape prints as intended", () => {
     expect(html).not.toContain("<strong>Normal lumbar lordosis");
   });
 
-  it("markdown emphasis WOULD reach the page, which is why the prompt forbids it", () => {
+  it("marks are honoured on every surface, which is why a model still gains nothing by writing them", () => {
     const withStars = "L4-L5: **Central disc herniation** compressing the traversing left L5 root.";
-    // The screen/Word body escapes HTML and has no markdown pass: the asterisks
-    // are content, and the patient's report would carry them.
+    // One rule (`report-quality/src/text/inlineEmphasis.ts`) now reaches the screen,
+    // the print body, the PDF, the .docx sheet and the print page, so what the
+    // RADIOLOGIST marks means the same thing on paper as on screen. The screen used to
+    // escape the asterisks while the page bolded them — the two disagreeing is the
+    // defect, not the behaviour the prompt relies on.
     const screen = renderFindingsDocumentHtml(withStars);
-    expect(screen).toContain("**Central disc herniation**");
-    // The derived emphasis rule bolds the same line on its own, so writing stars
-    // gains the model nothing and risks literal ones.
+    expect(screen).toContain("<strong>Central disc herniation</strong>");
+    expect(screen).not.toContain("**");
+    // The line is ALREADY bolded by the derived abnormal-findings rule, with or
+    // without the mark, and the composer strips both marks out of a model draft
+    // before it can reach a report (`reportComposer/types.ts:EMPHASIS_RE`), so the
+    // prompt's ban still costs a model nothing.
     expect(renderFindingsDocumentHtml(withStars, { renderBody: (t) => t })).toContain("<strong>");
   });
 });
