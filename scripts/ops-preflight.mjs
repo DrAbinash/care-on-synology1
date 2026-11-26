@@ -12,6 +12,12 @@
  *   backup has room. The pre-deployment gate documents all of that; a document an
  *   operator has to remember to read is not a gate. This is the gate.
  *
+ *   Since 2026-11-27 it also reads the machine: four `host.*` rows ask whether DSM
+ *   will reboot this box on its own schedule, what actually fires between 00:00 and
+ *   06:00, what has crashed lately, and how full the docker data root has become.
+ *   They were added the morning after a `DSM Auto Update` task rebooted the NAS at
+ *   01:30 and took the ERP dark for three hours.
+ *
  * IT IS READ-ONLY AND NEVER FIXES ANYTHING
  *   It runs SELECT-only scripts that already exist, spawns read-only commands,
  *   and reads files. It applies no migration, restarts no container, creates no
@@ -66,6 +72,7 @@ import {
 } from "./check-env-secrets.mjs";
 import { runSurface as runFinancialSurface, MONEY as FINANCIAL_MONEY, CLOSES as FINANCIAL_CLOSES, UNVERIFIED as FINANCIAL_UNVERIFIED } from "./financial-integrity.mjs";
 import { sameCommit } from "./build-identity.mjs";
+import { collect as collectHostPosture, postureRows, POSTURE_CHECK_IDS } from "./host-posture.mjs";
 
 export const PASS = "PASS";
 export const FAIL = "FAIL";
@@ -184,6 +191,10 @@ export const REQUIRED_CHECK_IDS = [
   "deploy.volume_identity",
   "deploy.config_single_source",
   "backup.orthanc_images",
+  // The four DSM-host rows live in scripts/host-posture.mjs and are listed here by
+  // spread, so a fifth host row cannot exist in the report while being absent from
+  // the list the test suite pins.
+  ...POSTURE_CHECK_IDS,
 ];
 
 export const DEFAULT_BACKUP_ROOTS = [
@@ -1348,6 +1359,29 @@ export function checkConfigDrift(ctx) {
 }
 
 /**
+ * The four `host.*` rows, read from the box rather than from a document.
+ *
+ * Every other check in this gate asks about the repository or the stack. These ask
+ * about the machine the stack sits on, and they exist because of a measured
+ * outage: on 2026-11-26 DSM's own `DSM Auto Update` task (weekly Sun,Thr 01:30,
+ * `synoupgrade --autoupdate`) rebooted the box in the middle of the deploy window
+ * and the ERP stayed dark until a person raised it at 02:44 IST. Nothing an
+ * operator could read — not this gate, not the runbook — said that machine was
+ * scheduled to reboot itself. The full reasoning and the instruments are in
+ * scripts/host-posture.mjs, which also runs standalone.
+ *
+ * All four are `critical: false`: a FAIL here is a fact about the host that
+ * deserves a person's decision, and an unreadable host (a laptop, CI) must not
+ * turn into INSUFFICIENT_EVIDENCE for a deployment whose real risks are the
+ * database and the images. `collect()` reads only files a non-root user can see
+ * and counts from `docker` list commands; `docker system df` is never run, because
+ * that walk is itself a measured cause of a stalled daemon on this box.
+ */
+export function checkHostPosture(ctx) {
+  return postureRows(collectHostPosture(ctx));
+}
+
+/**
  * The pre-deploy state a rollback needs, read from the running box.
  *
  * Only what can actually be observed is returned; every unreadable item comes back
@@ -1591,6 +1625,7 @@ export function runPreflight(options = {}) {
     options.expectedDbVolume ?? mergedEnv.CARE_DB_VOLUME ?? EXPECTED_DB_VOLUME,
   ));
   push(checkConfigDrift(ctx));
+  push(...checkHostPosture(ctx));
 
   // Owner decision, recorded so nobody re-litigates it or mistakes it for a pass.
   checks.push({
