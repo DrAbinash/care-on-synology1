@@ -422,33 +422,52 @@ describe.skipIf(!dbAvailable)("radiology job claim (FOR UPDATE SKIP LOCKED)", ()
     const { dicomRetryQueueTable } = await import("@workspace/db/schema");
     const { peekOvernightAiClaim } = await import("./radiologyJobs");
     const { inArray } = await import("drizzle-orm");
-    // peek is hard-scoped to ai_shadow_pipeline, so these rows must be that type.
-    // The ancient row is dated 2000-01-01 so it is the oldest pending row in the
-    // table and must be what an unfiltered (oldest-first) peek returns.
-    const ancient = await db.insert(dicomRetryQueueTable).values({
+    // peek is hard-scoped to ai_shadow_pipeline, so this row has to be that type.
+    // It is created 6 h ago: old enough for a last_48h floor of 1 h to refuse it, yet
+    // still inside the peek's first candidate tier (retry_count 0 and under 48 h), and
+    // inserted last so preferNewest answers with it. An "oldest row in the table"
+    // premise was the old version of this test and it is wrong twice over — the peek
+    // orders by tier then id, and every suite shares this table.
+    const outOfWindow = await db.insert(dicomRetryQueueTable).values({
       operationType: "ai_shadow_pipeline",
       entityType: "study",
-      payload: { marker: `${marker}-peek-ancient`, modality: "MR" },
-      idempotencyKey: `vitest:${marker}-peek-ancient`,
+      payload: { marker: `${marker}-peek-out-of-window`, modality: "MR" },
+      idempotencyKey: `vitest:${marker}-peek-out-of-window`,
       status: "pending",
-      nextRetryAt: new Date(),
+      nextRetryAt: new Date(Date.now() - 60_000),
       maxRetries: 3,
-      createdAt: new Date("2000-01-01T00:00:00.000Z"),
+      createdAt: new Date(Date.now() - 6 * 3600_000),
     }).returning({ id: dicomRetryQueueTable.id });
-    ids.push(ancient[0].id);
-    const floor = new Date(Date.now() - 48 * 3600_000);
+    ids.push(outOfWindow[0].id);
+    const floor = new Date(Date.now() - 3600_000);
+    const window: OvernightClaimWindow = {
+      window: "last_48h",
+      ageFrom: floor,
+      holdBefore: null,
+      releasedJobIds: [],
+    };
 
-    const unfiltered = await peekOvernightAiClaim({ preferNewest: false });
-    expect(unfiltered?.id).toBe(ancient[0].id);
+    // Non-vacuous first: without a gate the peek does reach this very row, so a refusal
+    // below is the door and not an unrelated clause.
+    const unfiltered = await peekOvernightAiClaim({ preferNewest: true });
+    expect(unfiltered?.id, "the peek did not answer with the row this test inserted").toBe(
+      outOfWindow[0].id,
+    );
 
-    const gated = await peekOvernightAiClaim({
-      preferNewest: false,
-      claimWindow: { window: "last_48h", ageFrom: floor, holdBefore: null, releasedJobIds: [] },
-    });
-    expect(gated?.id).not.toBe(ancient[0].id);
+    const gated = await peekOvernightAiClaim({ preferNewest: true, claimWindow: window });
+    expect(gated?.id, "the peek returned the row the age window refuses").not.toBe(outOfWindow[0].id);
     if (gated) expect(new Date(String(gated.createdAt)).getTime()).toBeGreaterThanOrEqual(floor.getTime());
 
-    await db.delete(dicomRetryQueueTable).where(inArray(dicomRetryQueueTable.id, [ancient[0].id]));
+    // The allowlist is the door's own release lever. A peek that interpolated no gate SQL
+    // at all could not put the row back on the strength of an id list, so this leg is what
+    // fails if buildOvernightClaimSql is dropped from the peek.
+    const released = await peekOvernightAiClaim({
+      preferNewest: true,
+      claimWindow: { ...window, releasedJobIds: [outOfWindow[0].id] },
+    });
+    expect(released?.id).toBe(outOfWindow[0].id);
+
+    await db.delete(dicomRetryQueueTable).where(inArray(dicomRetryQueueTable.id, [outOfWindow[0].id]));
   });
 
   // 2026-11-23 production incident: one admin click enqueued a restore
