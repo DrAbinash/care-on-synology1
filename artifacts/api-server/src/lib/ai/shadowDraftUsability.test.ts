@@ -108,6 +108,25 @@ describe("classifyShadowDraftUsability with a named provider failure", () => {
     expect(u.providerFailureCode).toBe("OUTPUT_BUDGET_EXHAUSTED");
   });
 
+  it("names a window that filled before the answer, not a budget that ran out", () => {
+    const u = classifyShadowDraftUsability({
+      ...empty,
+      degraded: true,
+      imageCount: 13,
+      providerFailure: {
+        code: "CONTEXT_BUDGET_EXCEEDED",
+        detail:
+          "context window full before the answer could be written (prompt_eval=16017 eval=367 num_ctx=16384 num_predict=4096 thinkingLen=1555)",
+      },
+    });
+    expect(u.clinicalStatus).toBe("EMPTY");
+    expect(u.emptyReasonLabel).toMatch(/filled the model's context window/);
+    // The two production shapes must not read the same to the operator: one is
+    // "give it fewer images", the other is "give it a bigger answer budget".
+    expect(u.emptyReasonLabel).not.toMatch(/entire answer budget/);
+    expect(u.providerFailureCode).toBe("CONTEXT_BUDGET_EXCEEDED");
+  });
+
   it("distinguishes an empty answer from an unparseable one", () => {
     const emptyOut = classifyShadowDraftUsability({
       ...empty,

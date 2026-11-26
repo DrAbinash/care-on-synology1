@@ -68,7 +68,7 @@ export function describeProviderFailure(code: string | null): string | null {
     case "GPU_OUT_OF_MEMORY":
       return "The AI machine ran out of GPU memory while answering.";
     case "CONTEXT_BUDGET_EXCEEDED":
-      return "The request was larger than the model's available context window.";
+      return "The study's images filled the model's context window before it had room to write the report — the draft is empty because the answer could not start, not because the model had nothing to say.";
     case "PROVIDER_HTTP_ERROR":
       return "The AI provider returned an HTTP error.";
     default:

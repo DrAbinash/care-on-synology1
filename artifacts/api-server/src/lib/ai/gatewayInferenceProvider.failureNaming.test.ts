@@ -199,6 +199,30 @@ describe("gateway inference failure naming", () => {
     expect(out.provenance.degraded).toBe(true);
   });
 
+  it("names the window when the prompt left the model no room to answer", async () => {
+    // The clinic's overnight shape: HTTP 200, no content, done_reason=length, and the answer
+    // budget nowhere near spent (367 of 4,096). Only the provider's input counter says why —
+    // 7,900 prompt tokens against this suite's 8,192-token window, so the window closed.
+    // Before this the row was recorded as "spent its entire answer budget", which sent every
+    // fix to the answer ceiling while the films kept filling the window.
+    h.generateAiResponse.mockResolvedValue(
+      providerEmpty({
+        finishReason: "length",
+        ollamaEvalCount: 367,
+        ollamaPromptEvalCount: 7_900,
+        thinkingLength: 1555,
+      }),
+    );
+    const out = await gatewayInferenceProvider.infer(input);
+    expect(out.provenance.failureCode).toBe("CONTEXT_BUDGET_EXCEEDED");
+    expect(out.provenance.failureDetail).toContain("prompt_eval=7900");
+    expect(out.provenance.failureDetail).toContain("num_ctx=8192");
+    // Scope of this change: naming only. resourceFailureCode is what drives the pipeline's
+    // halve-the-images recovery and the overnight pause streak, and widening it to a 200
+    // response is a separate decision, not a side effect of a rename.
+    expect(out.provenance.resourceFailureCode).toBeNull();
+  });
+
   it("records no failure on a draft that came through", async () => {
     h.generateAiResponse.mockResolvedValue(providerText('{"findings":[]}'));
     h.requestStructuredReport.mockResolvedValue(gatewayOk(["No significant abnormality."]));

@@ -800,6 +800,11 @@ async function runGenerateAiForTaskProbe(opts: {
     evalCount: d?.ollamaEvalCount ?? null,
     numPredict: callOpts.maxTokens ?? null,
     finishReason: d?.finishReason ?? null,
+    // The self-test is meant to be the same resolution path as the draft job, so it has to
+    // see the same two counters: without them a probe that filled the window is reported as
+    // one that spent its answer budget, and the panel then recommends the wrong fix.
+    promptEvalCount: d?.ollamaPromptEvalCount ?? null,
+    numCtx: opts.numCtx ?? null,
   });
   const errorCode =
     classified.code === "OK" || classified.code === "UNKNOWN"
