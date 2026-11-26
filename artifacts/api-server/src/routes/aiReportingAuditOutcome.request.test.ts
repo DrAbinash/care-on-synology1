@@ -21,11 +21,19 @@ import { afterEach, describe, expect, test, vi, beforeEach } from "vitest";
 let settingsJson: string;
 let auditInserts: Record<string, unknown>[];
 let patientReportRows: Array<Record<string, unknown>>;
-/** Non-empty only if a route asks Orthanc for frames; empty means text-only. */
-let pacsRows: Array<{ value: string }> = [];
+/** The `pacs_settings` rows the fake database returns: `key` plus `value`, as production stores them. */
+let pacsRows: Array<{ key: string; value: string }> = [];
 
-const { masterAiFlagState } = vi.hoisted(() => ({
+const { masterAiFlagState, pacsSettingsFake } = vi.hoisted(() => ({
   masterAiFlagState: { enabled: true },
+  // One object, exported under BOTH module paths below, because `db.select()`
+  // `.from(table)` in the fake dispatches on table IDENTITY. `getOrthancBaseUrl()`
+  // imports `pacsSettingsTable` from `@workspace/db/schema` while every other read
+  // here imports it from `@workspace/db`: a schema mock that omitted it threw
+  // "No pacsSettingsTable export is defined on the mock", and a second literal
+  // would have resolved the identity dispatch to nothing and silently returned the
+  // default `[]`. The shared object is what makes `pacsRows` mean anything.
+  pacsSettingsFake: { key: "key", category: "category", value: "value" },
 }));
 
 vi.mock("../lib/featureFlags", () => ({
@@ -36,7 +44,7 @@ vi.mock("../lib/featureFlags", () => ({
 vi.mock("@workspace/db", () => {
   const aiProviderSettingsTable = { provider: "provider", settingsJson: "settings_json" };
   const aiPromptTemplatesTable = { name: "name", isActive: "is_active", promptContent: "prompt_content", id: "id" };
-  const pacsSettingsTable = { key: "key", category: "category", value: "value" };
+  const pacsSettingsTable = pacsSettingsFake;
   const aiReportingAuditLogsTable = { marker: "ai_reporting_audit_logs" };
   const aiReportingDraftsTable = { marker: "ai_reporting_drafts" };
   const patientReportsTable = { marker: "patient_reports" };
@@ -54,6 +62,13 @@ vi.mock("@workspace/db", () => {
         const limitChain = { limit: async () => resolve() };
         return {
           where: () => ({ ...limitChain, orderBy: () => limitChain }),
+          // A bare `await db.select().from(table)` is what `getOrthancBaseUrl()`
+          // writes, and a real Drizzle query builder is thenable. Without this the
+          // await resolved to this object and `rows.find` threw.
+          then: (
+            onFulfilled: ((rows: unknown[]) => unknown) | undefined,
+            onRejected?: ((reason: unknown) => unknown) | undefined,
+          ) => Promise.resolve(resolve()).then(onFulfilled, onRejected),
         };
       },
     }),
@@ -106,6 +121,11 @@ vi.mock("@workspace/db", () => {
 vi.mock("@workspace/db/schema", () => ({
   radiologyWorklistTable: {},
   radiologyReportDraftsTable: {},
+  // `studyImageFetch.ts` imports this one from `@workspace/db/schema`, not from
+  // `@workspace/db`, so a partial schema mock that omits it throws the moment the
+  // route reaches `getOrthancBaseUrl()`. Same object as the `@workspace/db` mock's
+  // copy, for the identity dispatch described above.
+  pacsSettingsTable: pacsSettingsFake,
 }));
 
 vi.mock("../middleware/requireStaffAuth", () => ({
@@ -366,7 +386,16 @@ const ROUTES = [
         anonymize: false,
         allowedRoles: [],
       });
-      pacsRows = [{ value: "http://orthanc.internal:9000" }];
+      // The key this clinic actually uses. `orthanc_base_url` has no row here, which
+      // is the whole defect: the interactive lane read only that one key, resolved no
+      // base, got zero frames, and `/image-review` answers 400 before it files an
+      // audit row — so these five cases could not run at all until the resolver grew
+      // the settings keys. `orthanc_url` is the one that carries the address.
+      pacsRows = [{ key: "orthanc_url", value: "http://orthanc.internal:9000" }];
+      // The env vars outrank the settings rows, so leaving a machine's own
+      // ORTHANC_INTERNAL_URL in the environment would test that instead of this.
+      vi.stubEnv("ORTHANC_INTERNAL_URL", "");
+      vi.stubEnv("ORTHANC_URL", "");
       vi.stubGlobal(
         "fetch",
         vi.fn(async (input: unknown) => {
@@ -443,6 +472,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe("AI audit `success` — an answer with no usable content is not a successful generation", () => {

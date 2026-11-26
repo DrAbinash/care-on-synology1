@@ -18,7 +18,6 @@ import {
   aiReportingAuditLogsTable,
   aiReportingDraftsTable,
   aiPromptTemplatesTable,
-  pacsSettingsTable,
   patientsTable,
   aiDicomFindingsTable,
   ragDocumentEmbeddingsTable,
@@ -80,6 +79,7 @@ import {
 } from "../lib/ai/interactiveStudyBinding";
 import { resolveTestModel } from "../lib/ai/testProviderModel";
 import { DICOM_REDACTION_PERFORMED } from "../lib/ai/dicomRedaction";
+import { getOrthancBaseUrl, orthancAuthHeaders } from "../lib/ai/studyImageFetch";
 import {
   AiReportingDraftRequestSchema,
   AiReportingQueryRequestSchema,
@@ -157,15 +157,6 @@ export const AI_PROMPT_TEMPLATES: Record<string, string> = {
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-async function getSetting(key: string, category: string): Promise<string | null> {
-  const row = await db
-    .select({ value: pacsSettingsTable.value })
-    .from(pacsSettingsTable)
-    .where(and(eq(pacsSettingsTable.key, key), eq(pacsSettingsTable.category, category)))
-    .limit(1);
-  return row[0]?.value ?? null;
-}
-
 function getStaffSession(req: StaffAuthRequest) {
   return req.staffSession ?? null;
 }
@@ -303,12 +294,16 @@ async function fetchStudyImages(opts: {
     imageByteSizes: [],
     totalImageBytes: 0,
   };
-  const orthancBase = await getSetting("orthanc_base_url", "orthanc");
-  if (!orthancBase) return empty;
+  // The same resolution the overnight drafts use. This path used to read the single
+  // settings key `orthanc_base_url`, which has no row in this clinic (the address lives
+  // in `orthanc_url` / `orthanc_dicomweb_url`), so `orthancBase` was always null and
+  // every interactive draft answered from the examination name alone — measured
+  // 2026-11-26 on a study whose 15 series Orthanc served fine at /dicom-web.
+  const base = await getOrthancBaseUrl();
+  if (!base) return empty;
 
-  const base = orthancBase.replace(/\/$/, "");
   const dicomWebBase = `${base}/dicom-web`;
-  const jsonHeaders: Record<string, string> = { Accept: "application/json" };
+  const jsonHeaders: Record<string, string> = { ...orthancAuthHeaders(), Accept: "application/json" };
 
   type DcmTag = { Value?: (string | { Alphabetic?: string })[] };
   type DcmEntry = Record<string, DcmTag>;
@@ -369,7 +364,7 @@ async function fetchStudyImages(opts: {
     // 3. Fetch rendered JPEG
     const rendered = await fetch(
       `${dicomWebBase}/studies/${opts.studyInstanceUID}/series/${seriesUID}/instances/${instanceUID}/rendered`,
-      { headers: { Accept: "image/jpeg" } },
+      { headers: { ...orthancAuthHeaders(), Accept: "image/jpeg" } },
     ).catch(() => null);
     if (!rendered?.ok) continue;
 
