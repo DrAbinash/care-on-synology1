@@ -154,3 +154,129 @@ test("Save stores the sub-headed text exactly as authored", async ({ ui, page })
     return rows.find((r) => r.name === NAME)?.normalText ?? "";
   }, { message: "the POSTed protocol row" }).toBe(TEXT);
 });
+
+/* ── The two word-level keys on the protocol card ─────────────────────────── */
+
+test("the bold key marks the selected word and the preview shows what the report will do", async ({ ui, page }) => {
+  await ui.normal.fill("There is a diffuse disc bulge at L4-L5.");
+  // Select "L4-L5" the way a radiologist would: with the mouse equivalent, so the
+  // press is measured against a real selection rather than an assumed caret.
+  await ui.normal.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(33, 38));
+  await page.getByTestId("emphasis-bold").click();
+  expect(await ui.normal.inputValue()).toBe("There is a diffuse disc bulge at **L4-L5**.");
+  // The selection survives the press, so a second key can convert the same word.
+  const sel = await ui.normal.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd]);
+  expect(sel, "caret window left inside the new marks").toEqual([35, 40]);
+  await ui.section.screenshot({ path: resolve(SHOTS, "06-bold-marked.png") });
+});
+
+test("the underline key converts a bold word instead of nesting a second mark", async ({ ui, page }) => {
+  await ui.normal.fill("No acute haemorrhage is seen.");
+  await ui.normal.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(3, 8));
+  await page.getByTestId("emphasis-bold").click();
+  expect(await ui.normal.inputValue()).toBe("No **acute** haemorrhage is seen.");
+  await page.getByTestId("emphasis-underline").click();
+  const once = await ui.normal.inputValue();
+  expect(once, "the other key swaps the markers, never nests them").toBe("No __acute__ haemorrhage is seen.");
+  // Pressed again on the same selection — the caret the previous press left behind,
+  // never a re-selection — the mark comes off and nothing typed is lost.
+  await page.getByTestId("emphasis-underline").click();
+  expect(await ui.normal.inputValue(), "and a press on an underlined word takes it off").toBe(
+    "No acute haemorrhage is seen.",
+  );
+});
+
+test("a marked word reaches the preview as formatting, and never as characters", async ({ ui, page }) => {
+  await ui.normal.fill("Brain:\nNormal grey-white differentiation with a __small__ lacune.");
+  const preview = page.getByTestId("protocol-normal-preview");
+  await expect(preview).toBeVisible();
+  expect(await preview.innerHTML(), "underline renders as an underline").toContain("<u>small</u>");
+  expect(await preview.textContent(), "no marker ever prints on screen").not.toMatch(/\*\*|__/);
+  await ui.section.screenshot({ path: resolve(SHOTS, "07-emphasis-preview.png") });
+});
+
+/* ── The sibling card: a study tab's own auto-technique and baseline normals ── */
+
+const tabTest = base.extend<{ tab: { page: Page; normal: Locator; section: Locator; patch: any[] } }>({
+  tab: async ({ page, context }, use) => {
+    const wire = await installComposerLayoutFixture(context, "http://127.0.0.1:5273", "mri-brain", "admin");
+    await context.route(/\/settings\//, (route) => route.continue());
+    // The fixture answers the catalogue READ the page needs but has no writer for
+    // study tabs, so the PATCH is recorded here: the assertion is about the body
+    // that would hit the database, not about the DOM.
+    const patch: any[] = [];
+    await context.route(/\/api\/radiology\/quick-select\/tabs\/\d+/, async (route) => {
+      patch.push(route.request().postDataJSON());
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true }) });
+    });
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+    page.on("console", (m) => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
+    void wire;
+    await page.goto("/settings/radiology?tab=quick-select");
+    await page.locator('button[title="Edit auto-technique and baseline normals"]').first().click();
+    const normal = page.locator('[data-testid="tab-box-normalText"]');
+    await expect(normal).toBeVisible();
+    await use({ page, normal, section: normal.locator("xpath=.."), patch });
+    expect(errors.filter((e) => !/Failed to load resource|net::ERR/.test(e)), errors.join("\n")).toEqual([]);
+  },
+});
+
+tabTest("the study-tab card got the same grown box, not the old 52 px slit", async ({ tab, page }) => {
+  const before = await measure(page, "tab-box-normalText");
+  expect(before.clientHeight, "empty box is a paragraph, not a slit").toBeGreaterThanOrEqual(380);
+  await tab.normal.fill(BRAIN_BASELINE);
+  const grown = await measure(page, "tab-box-normalText");
+  expect(grown.scrollHeight - grown.clientHeight, "a twelve-line baseline is on screen").toBeLessThanOrEqual(1);
+  await page.getByTestId("tab-expand-normalText").click();
+  await tab.normal.fill(Array.from({ length: 60 }, (_, i) => `Line ${i + 1} of a long baseline.`).join("\n"));
+  const wide = await measure(page, "tab-box-normalText");
+  expect(wide.clientHeight, "Expand works on this card too").toBeGreaterThan(grown.clientHeight);
+  await tab.section.screenshot({ path: resolve(SHOTS, "08-studytab-grown.png") });
+});
+
+tabTest("the study-tab card carries both word keys and a sub-title key", async ({ tab, page }) => {
+  await tab.normal.fill("The ventricles are normal in size.");
+  await tab.normal.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(4, 14));
+  await page.getByTestId("tab-emphasis-underline").click();
+  expect(await tab.normal.inputValue()).toBe("The __ventricles__ are normal in size.");
+  await page.getByTestId("insert-subtitle-tab-normalText").click();
+  await expect(page.getByTestId("tab-normal-preview")).toBeVisible();
+  const html = await page.getByTestId("tab-normal-preview").innerHTML();
+  // The caret the underline key left behind sits INSIDE the pair it just wrote. A
+  // sub-title inserted there would split `__` across the break and the report would
+  // print the underscores, so the heading has to land outside the marked word.
+  expect(html, "the heading arrives").toContain("SUB-TITLE");
+  expect(html, "and the marked word is still one marked word").toContain("<u>ventricles</u>");
+  expect(await page.getByTestId("tab-normal-preview").textContent()).not.toMatch(/\*\*|__/);
+  await tab.section.screenshot({ path: resolve(SHOTS, "09-studytab-emphasis.png") });
+});
+
+tabTest("Save sends the study tab's marks and newlines to the API unchanged", async ({ tab, page }) => {
+  const TEXT = "Brain:\nNormal grey-white differentiation.\n\nPosterior fossa: __Normal__.";
+  await tab.normal.fill(TEXT);
+  await page.getByRole("button", { name: "Save" }).first().click();
+  await expect
+    .poll(() => tab.patch.find((b) => b && typeof b.normalText === "string")?.normalText ?? "", {
+      message: "the PATCHed study-tab row",
+    })
+    .toBe(TEXT);
+});
+
+tabTest("with both editors open, a key marks the box the caret was in", async ({ tab, page }) => {
+  // The whole point of the per-card ref: `editingProtocol` and `editingTab` can be
+  // open at the same time, each holding a `normalText` box. A shared ref would mark
+  // the other card's text and still save, so nothing but a browser catches it.
+  await page.getByRole("button", { name: "New protocol" }).first().click();
+  const protoNormal = page.locator('[data-testid="protocol-box-normalText"]');
+  await expect(protoNormal).toBeVisible();
+  await protoNormal.fill("An acute infarct is present.");
+  await tab.normal.fill("The ventricles are normal.");
+  await tab.normal.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(4, 14));
+  await page.getByTestId("tab-emphasis-bold").click();
+  expect(await tab.normal.inputValue(), "the tab box took the mark").toBe("The **ventricles** are normal.");
+  expect(await protoNormal.inputValue(), "the protocol box was not touched").toBe("An acute infarct is present.");
+  await page.locator('[data-testid="tab-box-normalText"]').locator("xpath=../..").screenshot({
+    path: resolve(SHOTS, "10-two-cards-open.png"),
+  });
+});

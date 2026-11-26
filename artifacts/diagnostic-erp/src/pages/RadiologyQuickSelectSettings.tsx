@@ -8,7 +8,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
-import { ChevronDown, ChevronRight, Plus, Trash2, Pencil, X, Save, Maximize2, Minimize2, Heading } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Trash2, Pencil, X, Save, Maximize2, Minimize2, Heading, Bold, Underline } from "lucide-react";
+import { wrapInlineEmphasis, type InlineEmphasisKind } from "@workspace/report-quality";
 import type { QuickFinding, QuickStudyTab, QuickMeasurement, QuickProtocol, QuickClinicalHistoryChip } from "@/components/radiology/QuickFindingsPanel";
 import StructuredQuestionsEditor from "@/components/radiology/StructuredQuestionsEditor";
 import { MacroBoxEditor, type ChocolateEditorState } from "@/components/radiology/zai-workspace/chocolate-box-macros";
@@ -88,8 +89,12 @@ function AuthoringBox(props: {
   expanded: boolean;
   areaRef?: RefObject<HTMLTextAreaElement | null>;
   placeholder?: string;
+  /** The protocol card and the study-tab card both hold a `normalText` box and can
+   *  be open at the same time, so the field name alone is not a unique id. Defaults
+   *  to the protocol card's own, which every existing assertion reads. */
+  testIdPrefix?: string;
 }) {
-  const { field, value, onChange, expanded, placeholder } = props;
+  const { field, value, onChange, expanded, placeholder, testIdPrefix = "protocol-box" } = props;
   const own = useRef<HTMLTextAreaElement | null>(null);
   const ref = props.areaRef ?? own;
   const { minPx } = PROTOCOL_BOX_SIZES[field];
@@ -109,22 +114,23 @@ function AuthoringBox(props: {
       onChange={(e) => onChange(e.target.value)}
       className="text-sm leading-6 resize-none"
       style={{ minHeight: minPx, overflowY: "auto" }}
-      data-testid={`protocol-box-${field}`}
+      data-testid={`${testIdPrefix}-${field}`}
     />
   );
 }
 
 /** One press: grow this box to the viewport, or fit it back to its content. */
-function ExpandToggle({ field, expanded, onToggle }: {
+function ExpandToggle({ field, expanded, onToggle, testIdPrefix = "expand" }: {
   field: ProtocolBoxField;
   expanded: boolean;
   onToggle: (field: ProtocolBoxField) => void;
+  testIdPrefix?: string;
 }) {
   return (
     <Button
       size="sm"
       variant="ghost"
-      data-testid={`expand-${field}`}
+      data-testid={`${testIdPrefix}-${field}`}
       className="h-6 gap-1 px-2 text-[10px] text-muted-foreground hover:text-foreground"
       onClick={() => onToggle(field)}
       title={expanded ? "Fit this box back to the page" : "Use the whole screen to write"}
@@ -132,6 +138,64 @@ function ExpandToggle({ field, expanded, onToggle }: {
       {expanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
       {expanded ? "Collapse" : "Expand"}
     </Button>
+  );
+}
+
+/**
+ * Bold / underline for the word under the caret.
+ *
+ * A radiologist does not remember that `__word__` means underline and `**word**`
+ * means bold — and typing the wrong pair puts the characters on a signed document,
+ * because the marks are only formatting if the renderer recognises them. So the two
+ * marks are offered as keys, and `wrapInlineEmphasis` is the rule behind them: press
+ * once to mark the selection, press again on the same selection to take it off, and
+ * pressing the other key converts the mark instead of nesting it. Every character
+ * the author typed is kept in all three cases.
+ */
+function EmphasisButtons({ areaRef, value, onChange, testIdPrefix = "emphasis" }: {
+  areaRef: RefObject<HTMLTextAreaElement | null>;
+  value: string;
+  onChange: (value: string) => void;
+  testIdPrefix?: string;
+}) {
+  const press = (kind: InlineEmphasisKind) => {
+    const el = areaRef.current;
+    // No focused box (a press before the caret was ever placed) marks the end of
+    // the text rather than guessing at a word.
+    const from = el ? el.selectionStart : value.length;
+    const to = el ? el.selectionEnd : value.length;
+    const next = wrapInlineEmphasis(value, from, to, kind);
+    onChange(next.text);
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(next.selectionStart, next.selectionEnd);
+    });
+  };
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-6 px-1.5"
+        aria-label="Bold the selected word"
+        title="Bold the selected word — prints bold on the page, the PDF and in Word"
+        data-testid={`${testIdPrefix}-bold`}
+        onClick={() => press("bold")}
+      >
+        <Bold size={11} />
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        className="h-6 px-1.5"
+        aria-label="Underline the selected word"
+        title="Underline the selected word — prints underlined on the page, the PDF and in Word"
+        data-testid={`${testIdPrefix}-underline`}
+        onClick={() => press("underline")}
+      >
+        <Underline size={11} />
+      </Button>
+    </>
   );
 }
 
@@ -167,26 +231,50 @@ export default function RadiologyQuickSelectSettings() {
   const [expandedBox, setExpandedBox] = useState<Record<ProtocolBoxField, boolean>>({
     checklist: false, techniqueText: false, normalText: false, recommendationText: false,
   });
+  /** The study-tab card holds the same two kinds of box as a protocol, and is a
+   *  different editor that can be open at the same time — so it gets its own
+   *  per-field expanded state rather than sharing the protocol's. */
+  const [expandedTabBox, setExpandedTabBox] = useState<Record<ProtocolBoxField, boolean>>({
+    checklist: false, techniqueText: false, normalText: false, recommendationText: false,
+  });
   const normalAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const tabNormalAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const toggleBox = (field: ProtocolBoxField) =>
     setExpandedBox((p) => ({ ...p, [field]: !p[field] }));
+  const toggleTabBox = (field: ProtocolBoxField) =>
+    setExpandedTabBox((p) => ({ ...p, [field]: !p[field] }));
 
   /**
    * Sub-title at the caret. The button is a shortcut for the convention, not a
    * new format: an own-line `Label:` is what `findingsDocument.ts` already parses
    * on all four output surfaces, and it saves with the protocol row.
    */
-  function insertProtocolSubTitle() {
-    if (!editingProtocol) return;
-    const el = normalAreaRef.current;
-    const caret = el ? el.selectionStart : editingProtocol.normalText.length;
-    const next = insertSubTitleAt(editingProtocol.normalText, caret);
-    setEditingProtocol({ ...editingProtocol, normalText: next.text });
+  function insertSubTitleInto(
+    areaRef: RefObject<HTMLTextAreaElement | null>,
+    value: string,
+    apply: (next: string) => void,
+  ) {
+    const el = areaRef.current;
+    const caret = el ? el.selectionStart : value.length;
+    const next = insertSubTitleAt(value, caret);
+    apply(next.text);
     requestAnimationFrame(() => {
       el?.focus();
       el?.setSelectionRange(next.caret, next.caret);
     });
+  }
+
+  function insertProtocolSubTitle() {
+    if (!editingProtocol) return;
+    insertSubTitleInto(normalAreaRef, editingProtocol.normalText, (v) =>
+      setEditingProtocol((p) => (p ? { ...p, normalText: v } : p)));
+  }
+
+  function insertTabSubTitle() {
+    if (!editingTab) return;
+    insertSubTitleInto(tabNormalAreaRef, editingTab.normalText, (v) =>
+      setEditingTab((t) => (t ? { ...t, normalText: v } : t)));
   }
 
   const { data, isLoading } = useQuery<QuickSelectData>({
@@ -763,6 +851,11 @@ export default function RadiologyQuickSelectSettings() {
             <div className="mb-1 flex items-center justify-between gap-2">
               <Label className="text-[11px]">Normal paragraph ("+ normals" one-click button text)</Label>
               <div className="flex items-center gap-1">
+                <EmphasisButtons
+                  areaRef={normalAreaRef}
+                  value={editingProtocol.normalText}
+                  onChange={(v) => setEditingProtocol((p) => (p ? { ...p, normalText: v } : p))}
+                />
                 <Button
                   size="sm"
                   variant="outline"
@@ -886,12 +979,66 @@ export default function RadiologyQuickSelectSettings() {
         <div className="rounded-xl border bg-card p-4 space-y-2 shadow">
           <p className="text-xs font-semibold">Edit &ldquo;{editingTab.name}&rdquo; — Abnormality Engine texts</p>
           <div>
-            <Label className="text-[11px]">Auto technique (fills Technique when this tab is selected and Technique is empty)</Label>
-            <Textarea value={editingTab.techniqueText} onChange={(e) => setEditingTab({ ...editingTab, techniqueText: e.target.value })} className="text-sm min-h-[40px]" />
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <Label className="text-[11px]">Auto technique (fills Technique when this tab is selected and Technique is empty)</Label>
+              <ExpandToggle field="techniqueText" expanded={expandedTabBox.techniqueText} onToggle={toggleTabBox} testIdPrefix="tab-expand" />
+            </div>
+            <AuthoringBox
+              field="techniqueText"
+              value={editingTab.techniqueText}
+              expanded={expandedTabBox.techniqueText}
+              testIdPrefix="tab-box"
+              onChange={(v) => setEditingTab((t) => (t ? { ...t, techniqueText: v } : t))}
+            />
           </div>
           <div>
-            <Label className="text-[11px]">Baseline normals (one-click &ldquo;+ baseline normals&rdquo; button text)</Label>
-            <Textarea value={editingTab.normalText} onChange={(e) => setEditingTab({ ...editingTab, normalText: e.target.value })} className="text-sm min-h-[52px]" />
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <Label className="text-[11px]">Baseline normals (one-click &ldquo;+ baseline normals&rdquo; button text)</Label>
+              <div className="flex items-center gap-1">
+                <EmphasisButtons
+                  areaRef={tabNormalAreaRef}
+                  value={editingTab.normalText}
+                  testIdPrefix="tab-emphasis"
+                  onChange={(v) => setEditingTab((t) => (t ? { ...t, normalText: v } : t))}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 gap-1 px-2 text-[10px]"
+                  data-testid="insert-subtitle-tab-normalText"
+                  onClick={insertTabSubTitle}
+                  title="Start a sub-title at the caret. Type your heading in place of SUB-TITLE — it prints bold and underlined, and saves with the study."
+                >
+                  <Heading size={11} /> Sub-title
+                </Button>
+                <ExpandToggle field="normalText" expanded={expandedTabBox.normalText} onToggle={toggleTabBox} testIdPrefix="tab-expand" />
+              </div>
+            </div>
+            <AuthoringBox
+              field="normalText"
+              areaRef={tabNormalAreaRef}
+              value={editingTab.normalText}
+              expanded={expandedTabBox.normalText}
+              testIdPrefix="tab-box"
+              onChange={(v) => setEditingTab((t) => (t ? { ...t, normalText: v } : t))}
+              placeholder={"Brain:\nNormal grey-white differentiation.\n\nPosterior fossa:\nNormal."}
+            />
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              A line that is only <code className="rounded bg-muted px-1">Brain:</code> is a sub-title, and a
+              word the two keys mark prints <strong>bold</strong> or <u>underlined</u>. Both are what the
+              report already honours; nothing else about this box changes.
+            </p>
+            {headingsInFindings(editingTab.normalText).length > 0 && (
+              <div className="mt-1 rounded-md border bg-white p-2" data-testid="tab-normal-preview">
+                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  How it prints
+                </p>
+                <div
+                  className="text-[13px] leading-6 text-foreground"
+                  dangerouslySetInnerHTML={{ __html: protocolTextPreviewHtml(editingTab.normalText) }}
+                />
+              </div>
+            )}
           </div>
           <div className="flex gap-2 justify-end">
             <Button size="sm" variant="outline" className="h-7" onClick={() => setEditingTab(null)}>
