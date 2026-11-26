@@ -179,6 +179,14 @@ export function classifyOvernightProviderFailure(opts: {
   evalCount?: number | null;
   numPredict?: number | null;
   finishReason?: string | null;
+  /**
+   * The input-side token counter and the window that was given, both from the same response.
+   * Without them an HTTP 200 that stopped at the window edge is indistinguishable from one
+   * that spent its answer budget, and the overnight lane has been recording the first as the
+   * second — see `detectContextEdgeTruncation`.
+   */
+  promptEvalCount?: number | null;
+  numCtx?: number | null;
   /** False when text arrived but no usable draft could be built from it. */
   parserSuccess?: boolean | null;
 }): {
@@ -202,6 +210,8 @@ export function classifyOvernightProviderFailure(opts: {
     evalCount: opts.evalCount,
     numPredict: opts.numPredict,
     finishReason: opts.finishReason,
+    promptEvalCount: opts.promptEvalCount,
+    numCtx: opts.numCtx,
   });
 
   if (classified.code === "GPU_OUT_OF_MEMORY") {

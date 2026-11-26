@@ -77,6 +77,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       responseLength?: number | null;
       thinkingLength?: number | null;
       evalCount?: number | null;
+      promptEvalCount?: number | null;
       finishReason?: string | null;
     } | null = null;
 
@@ -271,6 +272,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           responseLength: direct.diagnostics.responseLength,
           thinkingLength: direct.diagnostics.thinkingLength,
           evalCount: direct.diagnostics.ollamaEvalCount,
+          promptEvalCount: direct.diagnostics.ollamaPromptEvalCount,
           finishReason: direct.diagnostics.finishReason,
         }
       : null;
@@ -286,6 +288,8 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         evalCount: lastDiag?.evalCount,
         numPredict: vision.policy.maxTokens,
         finishReason: lastDiag?.finishReason,
+        promptEvalCount: lastDiag?.promptEvalCount,
+        numCtx: vision.numCtx,
       });
       return {
         draft: {
@@ -368,6 +372,8 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         evalCount: lastDiag?.evalCount ?? null,
         numPredict: vision.policy.maxTokens,
         finishReason: lastDiag?.finishReason ?? null,
+        promptEvalCount: lastDiag?.promptEvalCount ?? null,
+        numCtx: vision.numCtx,
         // The gateway reached us with text that produced no draft; that is what
         // parserSuccess=false means here.
         parserSuccess: false,

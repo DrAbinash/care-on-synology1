@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyResourceFailure,
+  detectContextEdgeTruncation,
   detectOutputBudgetExhausted,
 } from "./providerResourceErrors";
 
@@ -64,5 +65,141 @@ describe("classifyResourceFailure", () => {
       thinkingLength: 0,
     });
     expect(r.code).toBe("EMPTY_MODEL_OUTPUT");
+  });
+});
+
+describe("detectContextEdgeTruncation", () => {
+  it("is true for the shape the clinic's overnight rows actually have", () => {
+    // 689 production drafts recorded `eval=181–901` against `num_predict=4096` at
+    // `num_ctx=16384`. Stopping at 367 of 4,096 tokens is only possible if the window closed
+    // first, and prompt_eval + eval reaching num_ctx is the arithmetic that says so.
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 367,
+        numPredict: 4096,
+        promptEvalCount: 16_017,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(true);
+  });
+
+  it("is false when the answer budget is what ran out", () => {
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 4096,
+        numPredict: 4096,
+        promptEvalCount: 7_300,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(false);
+  });
+
+  it("is false without the input counter, rather than guessing at a cause", () => {
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 367,
+        numPredict: 4096,
+        promptEvalCount: null,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(false);
+  });
+
+  it("is false while the window still has room", () => {
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 367,
+        numPredict: 4096,
+        promptEvalCount: 9_000,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(false);
+  });
+
+  it("is false once any content arrived", () => {
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 40,
+        evalCount: 16_000,
+        numPredict: 4096,
+        promptEvalCount: 16_017,
+        numCtx: 16_384,
+        finishReason: "length",
+      }),
+    ).toBe(false);
+  });
+
+  it("is false when the model stopped on its own", () => {
+    expect(
+      detectContextEdgeTruncation({
+        responseLength: 0,
+        evalCount: 367,
+        numPredict: 4096,
+        promptEvalCount: 16_017,
+        numCtx: 16_384,
+        finishReason: "stop",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("classifyResourceFailure — window full vs answer budget spent", () => {
+  it("names the window, not the answer budget, when the films left no room to answer", () => {
+    const r = classifyResourceFailure({
+      success: true,
+      httpStatus: 200,
+      responseLength: 0,
+      evalCount: 367,
+      numPredict: 4096,
+      thinkingLength: 1555,
+      finishReason: "length",
+      promptEvalCount: 16_017,
+      numCtx: 16_384,
+    });
+    expect(r.code).toBe("CONTEXT_BUDGET_EXCEEDED");
+    // The detail has to carry the numbers that decided it, so the row proves its own cause.
+    expect(r.detail).toContain("prompt_eval=16017");
+    expect(r.detail).toContain("eval=367");
+    expect(r.detail).toContain("num_ctx=16384");
+    expect(r.detail).not.toContain("budget exhausted");
+  });
+
+  it("keeps the answer-budget name when the budget really was spent, and shows both counters", () => {
+    const r = classifyResourceFailure({
+      success: true,
+      httpStatus: 200,
+      responseLength: 0,
+      evalCount: 4096,
+      numPredict: 4096,
+      thinkingLength: 19_900,
+      finishReason: "length",
+      promptEvalCount: 7_300,
+      numCtx: 16_384,
+    });
+    expect(r.code).toBe("OUTPUT_BUDGET_EXHAUSTED");
+    expect(r.detail).toContain("num_predict budget exhausted");
+    expect(r.detail).toContain("prompt_eval=7300");
+    expect(r.detail).toContain("num_ctx=16384");
+  });
+
+  it("does not reach for the window when the producer sent no input counter", () => {
+    const r = classifyResourceFailure({
+      success: true,
+      httpStatus: 200,
+      responseLength: 0,
+      evalCount: 367,
+      numPredict: 4096,
+      thinkingLength: 1555,
+      finishReason: "length",
+    });
+    expect(r.code).toBe("OUTPUT_BUDGET_EXHAUSTED");
   });
 });

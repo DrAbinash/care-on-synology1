@@ -69,6 +69,41 @@ export function detectOutputBudgetExhausted(opts: {
   return false;
 }
 
+/**
+ * HTTP 200, no content, `done_reason: "length"` — and the answer budget was NOT the limit:
+ * the films filled the window, so generation stopped at `num_ctx` having used only a few
+ * hundred of the 4,096 tokens it asked for.
+ *
+ * This is what the clinic's overnight lane actually does. Its own records hold 689 drafts
+ * labelled "budget exhausted" whose numbers say otherwise: `eval=181–901` against
+ * `num_predict=4096` at `num_ctx=16384`, which only happens when prompt + output had
+ * already reached the window. The two shapes need opposite fixes — one wants a bigger
+ * answer ceiling, the other wants fewer images or a bigger window — so they must not share
+ * a name, and the mislabelling is why every attempt so far raised the ceiling.
+ *
+ * `prompt_eval_count` is the only counter that tells them apart, so without it the older
+ * reading is kept rather than guessed at.
+ */
+export function detectContextEdgeTruncation(opts: {
+  responseLength?: number | null;
+  evalCount?: number | null;
+  numPredict?: number | null;
+  promptEvalCount?: number | null;
+  numCtx?: number | null;
+  finishReason?: string | null;
+}): boolean {
+  if ((opts.responseLength ?? 0) > 0) return false;
+  if ((opts.finishReason ?? "").trim().toLowerCase() !== "length") return false;
+
+  const { evalCount, promptEvalCount, numCtx, numPredict } = opts;
+  if (evalCount == null || promptEvalCount == null || numCtx == null) return false;
+
+  // The budget ran out first: that is the other shape, and it keeps its own name.
+  if (numPredict != null && numPredict > 0 && evalCount >= numPredict) return false;
+
+  return promptEvalCount + evalCount >= numCtx;
+}
+
 /** Parse Ollama / CUDA OOM from HTTP body or thrown message (PHI-safe slice). */
 export function parseGpuOutOfMemory(errorMessage: string | null | undefined): {
   code: "GPU_OUT_OF_MEMORY";
@@ -95,6 +130,13 @@ export function classifyResourceFailure(opts: {
   evalCount?: number | null;
   numPredict?: number | null;
   finishReason?: string | null;
+  /**
+   * Ollama's input-side token counter, and the window the request was given. Together they
+   * are the only way to tell "the answer budget ran out" from "the window ran out before the
+   * answer could start" — both arrive as HTTP 200, no content, `done_reason: "length"`.
+   */
+  promptEvalCount?: number | null;
+  numCtx?: number | null;
 }): GpuifiedResourceFailure {
   const msg = opts.errorMessage ?? "";
   const codeHint = opts.errorCode ?? "";
@@ -145,6 +187,32 @@ export function classifyResourceFailure(opts: {
   }
 
   if (
+    opts.success &&
+    detectContextEdgeTruncation({
+      responseLength: opts.responseLength,
+      evalCount: opts.evalCount,
+      numPredict: opts.numPredict,
+      promptEvalCount: opts.promptEvalCount,
+      numCtx: opts.numCtx,
+      finishReason: opts.finishReason,
+    })
+  ) {
+    // CONTEXT_BUDGET_EXCEEDED rather than a new code: the HTTP-400 arm already means
+    // "this request does not fit the window", which is exactly what just happened, and the
+    // code already has an operator sentence, already stops retries, and is already what the
+    // pipeline's halve-the-images recovery keys off.
+    return {
+      code: "CONTEXT_BUDGET_EXCEEDED",
+      httpStatus: opts.httpStatus ?? 200,
+      detail:
+        `context window full before the answer could be written (prompt_eval=${opts.promptEvalCount} ` +
+        `eval=${opts.evalCount} num_ctx=${opts.numCtx} num_predict=${opts.numPredict ?? "—"} ` +
+        `thinkingLen=${opts.thinkingLength ?? 0})`,
+      stopLargerProbes: false,
+    };
+  }
+
+  if (
     codeHint === "OUTPUT_BUDGET_EXHAUSTED" ||
     (opts.success &&
       detectOutputBudgetExhausted({
@@ -162,7 +230,9 @@ export function classifyResourceFailure(opts: {
       code: "OUTPUT_BUDGET_EXHAUSTED",
       httpStatus: opts.httpStatus ?? 200,
       detail:
-        `num_predict budget exhausted with empty content (eval=${evalCount} num_predict=${numPredict} thinkingLen=${thinkingLength})`,
+        `num_predict budget exhausted with empty content (eval=${evalCount} num_predict=${numPredict} thinkingLen=${thinkingLength}` +
+        `${opts.promptEvalCount != null ? ` prompt_eval=${opts.promptEvalCount}` : ""}` +
+        `${opts.numCtx != null ? ` num_ctx=${opts.numCtx}` : ""})`,
       stopLargerProbes: false,
     };
   }
