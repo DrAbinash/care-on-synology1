@@ -10,6 +10,47 @@ export const PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX = 8192;
 /** Empirical tokens/image from live 6-image / 6453-token rejection (includes amortized prompt). */
 export const EMPIRICAL_TOKENS_PER_VISION_IMAGE = Math.ceil(6453 / 6); // 1076
 
+/**
+ * The largest context window CARE will ask a LOCAL model for, on any lane.
+ *
+ * One number, one piece of evidence, because two lanes now read it: the Report
+ * Composer (`composerContextBudget.COMPOSER_LOCAL_MAX_NUM_CTX` is this constant)
+ * and the interactive `/api/ai-reporting/draft` path. It used to be
+ * `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` (8192) — a figure derived from one
+ * measured 6-image MRI payload that fits inside it, then reused as an upper
+ * bound. That bound was the clinic's most effective draft-killer: on 2026-11-26
+ * the shipped planner refused 9 of 15 realistic report shapes before Ollama was
+ * ever asked, including the ordinary one (4 key images with 6 typed
+ * observations needs ~8,967 tokens and was denied by ~800). Production recorded
+ * the same refusal as `composer_context_budget_exceeded`.
+ *
+ * 16,384 is chosen from the box, not from a guess:
+ *  - Every model installed on the clinic AI PC advertises a window many times
+ *    larger (`/api/show` reads 131,072 for `gemma3:12b` and `medgemma1.5:4b`,
+ *    262,144 for `qwen3-vl:8b`, and the smallest row in the library is 40,960),
+ *    so nothing here asks a model for more than it claims to hold.
+ *  - Measured on that box with 4 images and a full-length typed lumbar report at
+ *    `num_ctx` 16,384: the request answered — valid Composer JSON, 2,726 characters
+ *    of Findings — in 107 s cold, and `/api/ps` reported the runner resident at
+ *    7.18 GB with `ctx=16384`. VRAM was not the limit; CARE's own constant was.
+ *  - It is asymmetric with the rest of CARE in the *safe* direction: cloud
+ *    composition was already allowed `CLOUD_COMPOSER_MAX_CONTEXT_TOKENS` = 16,384.
+ *    The clinic's own hardware had been held to half of what an outside vendor is
+ *    trusted with, while the patient data stays on site.
+ *
+ * Small requests are not inflated by it: a window is still chosen per request, so
+ * a one- or two-image draft asks for what it needs, not for 16,384.
+ */
+export const LOCAL_AI_MAX_NUM_CTX = 16_384;
+
+/**
+ * Answer room added to a draft request's input cost when sizing its window.
+ * `maxImagesForContextBudget` already reserves 1,024 output tokens when it caps
+ * the overnight image count; a draft that sizes its own window must reserve the
+ * same room or the two rules disagree about what fits.
+ */
+export const INTERACTIVE_DRAFT_OUTPUT_RESERVE_TOKENS = 1024;
+
 export interface ContextExceededInfo {
   code: "CONTEXT_BUDGET_EXCEEDED";
   requestTokens: number | null;
@@ -64,44 +105,68 @@ export function contextHeadroom(opts: {
 /**
  * Interactive /api/ai-reporting/draft num_ctx resolution.
  * Does NOT silently omit num_ctx (that forced Ollama's ~4096 default).
- * Prefers 8192 for multi-image MRI over blindly using 16384.
+ *
+ * The window is sized from the whole request — the films AND the report text the
+ * radiologist has already typed, which this prompt carries — never from the image
+ * count alone. It never asks for LESS than the flat
+ * `PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX` this lane used before it could see the
+ * prompt, so no request that already worked gets a smaller window.
  */
 export function resolveInteractiveDraftNumCtx(opts: {
   configuredNumCtx: number;
   imageCount: number;
+  /**
+   * Character count of the prompt about to be sent. LENGTH only, never content:
+   * the same convention `resolveOcrNumCtx` uses, so a budget decision cannot
+   * carry patient text into a log line or an audit row.
+   */
+  promptLength?: number | null;
   draftNumCtxOverride?: number | null;
-}): { requestedNumCtx: number; configuredNumCtx: number; reason: string } {
+}): {
+  requestedNumCtx: number;
+  configuredNumCtx: number;
+  estimatedInputTokens: number;
+  requiredTokens: number;
+  reason: string;
+} {
   const configured = Math.max(2048, Math.floor(opts.configuredNumCtx || OLLAMA_DEFAULT_CTX_WHEN_UNSET));
+  const promptLength = Math.max(0, Math.floor(opts.promptLength ?? 0));
+  const estimatedInputTokens = estimateVisionPromptTokens({ imageCount: opts.imageCount, promptLength });
+  const requiredTokens = estimatedInputTokens + INTERACTIVE_DRAFT_OUTPUT_RESERVE_TOKENS;
+  const ceiling = Math.max(LOCAL_AI_MAX_NUM_CTX, configured);
+
   if (opts.draftNumCtxOverride != null && Number.isFinite(opts.draftNumCtxOverride)) {
     const v = Math.max(2048, Math.floor(opts.draftNumCtxOverride));
     return {
       requestedNumCtx: v,
       configuredNumCtx: configured,
+      estimatedInputTokens,
+      requiredTokens,
       reason: "OLLAMA_DRAFT_NUM_CTX override",
     };
   }
-  if (opts.imageCount <= 1) {
-    const requested = Math.min(configured, PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX);
-    return {
-      requestedNumCtx: requested,
-      configuredNumCtx: configured,
-      reason: "single-image; explicit num_ctx (avoid silent Ollama ~4096 default)",
-    };
-  }
-  // Multi-image MRI ~6453 tokens observed: prefer 8192 over configured 16384.
-  // Still request at least 8192 even if configured is lower (otherwise repeats live failure).
-  const requested = Math.max(
-    PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX,
-    Math.min(configured, PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX),
-  );
-  return {
-    requestedNumCtx: requested,
-    configuredNumCtx: configured,
-    reason:
-      configured > PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX
-        ? `multi-image prefers ${PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX} over configured ${configured} (lowest that fits measured ~6453 tokens); set OLLAMA_DRAFT_NUM_CTX to raise`
-        : `multi-image requests ${requested} (configured=${configured})`,
-  };
+
+  // Exactly what this lane asked for before it could count the prompt: 8192 for a
+  // multi-image study, and never more than 8192 for a single film.
+  const previous =
+    opts.imageCount <= 1
+      ? Math.min(configured, PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX)
+      : Math.max(
+          PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX,
+          Math.min(configured, PREFERRED_MULTI_IMAGE_DRAFT_NUM_CTX),
+        );
+  const requestedNumCtx = Math.min(ceiling, Math.max(previous, requiredTokens));
+
+  const reason =
+    requestedNumCtx > previous
+      ? `${opts.imageCount} image(s) plus ${promptLength} characters of prompt ≈ ${estimatedInputTokens} tokens, `
+        + `+${INTERACTIVE_DRAFT_OUTPUT_RESERVE_TOKENS} reserved for the answer: ${previous} would not hold this `
+        + `request, so the window is ${requestedNumCtx} (ceiling ${ceiling}, configured ${configured})`
+      : `${opts.imageCount} image(s) plus ${promptLength} characters ≈ ${estimatedInputTokens} tokens, `
+        + `+${INTERACTIVE_DRAFT_OUTPUT_RESERVE_TOKENS} for the answer fits the ${previous} window this lane `
+        + `already asks for (configured ${configured}, ceiling ${ceiling})`;
+
+  return { requestedNumCtx, configuredNumCtx: configured, estimatedInputTokens, requiredTokens, reason };
 }
 
 /** Cap overnight image count so estimated tokens fit num_ctx with reserves. */
