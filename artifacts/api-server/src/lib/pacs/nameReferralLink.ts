@@ -15,6 +15,7 @@ import {
   type DicomInput,
   type MatchResult,
 } from "./matchingEngine";
+import { isNonExamBillLine, preferExamBillLines } from "./nonExamBillLines";
 
 /**
  * Modalities whose films reach CARE with no usable accession, so this lane is
@@ -73,6 +74,14 @@ export type RankedBillCandidate = {
    * the X-ray bucket in `calculateMatchScore`.
    */
   examRegionMatch: boolean;
+  /**
+   * The booked line is an add-on, not an examination (`MRI CONTRAST`, `PEN DRIVE
+   * / CD STORAGE`, `EXTRA FILM MRI`). See `nonExamBillLines.ts`. It cannot win an
+   * auto-link while an examination line is in the pool, which is what unsticks a
+   * film billed as MRI BRAIN + MRI CONTRAST: both lines score 90/GREEN against
+   * the one arriving film, and the gap rule refused the tie.
+   */
+  nonExamBillLine: boolean;
   /** ISO when the bill was raised, if the caller supplied it. */
   billCreatedAt: string | null;
   /**
@@ -203,6 +212,7 @@ export function rankBillCandidate(
     suggestable,
     autoLinkEligible,
     examRegionMatch: match.examRegionMatch,
+    nonExamBillLine: isNonExamBillLine(bill.testCode),
     billCreatedAt:
       bill.billCreatedAt instanceof Date
         ? bill.billCreatedAt.toISOString()
@@ -236,6 +246,10 @@ export function pickNameReferralSuggestions(
   return [...ranked]
     .filter((c) => c.suggestable && c.lane === "name_referral")
     .sort((a, b) => {
+      // Ordering only, never a removal: the operator can still reach a booked
+      // add-on, but the examination the film was actually shot for is what reads
+      // first when both carry the same points.
+      if (a.nonExamBillLine !== b.nonExamBillLine) return a.nonExamBillLine ? 1 : -1;
       if (b.points !== a.points) return b.points - a.points;
       if (b.nameSimilarity !== a.nameSimilarity) return b.nameSimilarity - a.nameSimilarity;
       if (b.referringDoctorSimilarity !== a.referringDoctorSimilarity) {
@@ -244,6 +258,28 @@ export function pickNameReferralSuggestions(
       return arrivalProximityTiebreak(a, b);
     })
     .slice(0, limit);
+}
+
+/**
+ * The candidates the name±referral auto-link may choose between.
+ *
+ * Exported because the caller's refusal reason has to count the same pool the
+ * selector does. Four of the six films the nightly reconciler refused as
+ * "ambiguous" on 26 Nov were one examination plus one booked `MRI CONTRAST` line
+ * on the same bill, both at 90/GREEN: with the add-on set aside there is nothing
+ * ambiguous about them, and a `filter(autoLinkEligible)` left in the caller would
+ * keep reporting them that way.
+ */
+export function nameReferralAutoLinkPool(
+  ranked: readonly RankedBillCandidate[],
+): RankedBillCandidate[] {
+  return preferExamBillLines(
+    ranked.filter((c) => c.autoLinkEligible),
+    (c) => c.nonExamBillLine,
+  ).sort((a, b) => {
+    if (b.points !== a.points) return b.points - a.points;
+    return b.nameSimilarity - a.nameSimilarity;
+  });
 }
 
 /**
@@ -269,12 +305,7 @@ export function selectUniqueNameReferralAutoLink(
   ranked: RankedBillCandidate[],
   minGap = NAME_REFERRAL_AUTO_GAP,
 ): RankedBillCandidate | null {
-  const eligible = ranked
-    .filter((c) => c.autoLinkEligible)
-    .sort((a, b) => {
-      if (b.points !== a.points) return b.points - a.points;
-      return b.nameSimilarity - a.nameSimilarity;
-    });
+  const eligible = nameReferralAutoLinkPool(ranked);
   if (eligible.length === 0) return null;
   if (eligible.length === 1) return eligible[0]!;
   const top = eligible[0]!;

@@ -46,6 +46,14 @@ export interface BilledTestInput {
   age?: string | null;
   sex?: string | null;
   testName: string;
+  /**
+   * The catalogue code behind `testName`. Carried so a caller can tell an
+   * examination from a booked add-on (`lib/pacs/nonExamBillLines.ts`) without a
+   * second query — the candidate selects already join `diagnostic_tests`.
+   * Never scored here: it cannot move a candidate's points, so it cannot push
+   * one across the auto-link threshold or the ambiguity gap.
+   */
+  testCode?: string | null;
   modality: string;
   accessionNumber: string;
   billNumber?: string | null;
