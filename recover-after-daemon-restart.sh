@@ -145,7 +145,12 @@
 #   not load is how a real DNS fault later goes unrepaired. It is not 0 either,
 #   because since 2026-11-22 this script's own header knows the PACS is in this
 #   blast radius.
-#   A person has to look; nothing more is restarted for it.
+#   A person has to look; nothing more is restarted for it. And inside the
+#   clinic window (IST 08:00–18:00, the ERP's own peak window, reused not
+#   re-declared) the imaging restart is HELD even in --fix, so an unattended tick
+#   cannot stop Orthanc while a console is mid-push: exit 12 prints the one
+#   command that does it by hand. Off-hours ticks keep the automatic repair and
+#   its cooldown. See clinic_peak_now().
 #
 #   Note the daemon's own readiness: /var/log/packages/ContainerManager.log
 #   documents a known-good start going "start daemon.." 01:25:28 -> "daemon is
@@ -214,6 +219,9 @@ PACS_READY_TIMEOUT="${PACS_READY_TIMEOUT:-180}"
 # the next, forever — the restart loop recover-stalled-daemon.sh documents for
 # the daemon would simply move to the imaging stack.
 PACS_RESTART_COOLDOWN_S="${PACS_RESTART_COOLDOWN_S:-3600}"
+# This cooldown is the SECOND gate, not the first: inside clinic hours the imaging
+# restart is held whatever the stamp says. See clinic_peak_now() below, which
+# reuses the ERP's own CLINIC_PEAK_HOURS_START/_END window rather than a new one.
 # The desk-visible DICOMweb leg. Queried with limit=1 so it costs one study
 # summary and no patient payload, and it is the SAME URL care-pacs' own
 # ohif healthcheck uses — asking /dicom-web/studies through the viewer proves
@@ -434,6 +442,71 @@ pacs_alias_state() {
 }
 
 pacs_viewer_ready() { [ "$(pacs_code "$PACS_PROBE_PATH" 15)" = "200" ]; }
+
+# ── Clinic hours: the window in which the imaging stack must not be touched ──
+# The owner's ruling on this feature, 2026-11-26. The unattended tick may repair
+# the ERP's names at any hour of the day, but an Orthanc restart is held while
+# the clinic is open, and the reason is neither load nor decorative caution:
+# stopping care-orthanc cuts every C-STORE a console is mid-way through pushing,
+# and a study that arrives in pieces is the defect this clinic has been unravelling
+# all month — the localiser lands, the recons do not, and finding them again needs
+# a console C-FIND keyed on the study UID and a person. The ERP's own peak window
+# is reused rather than re-declared (IST 08:00–18:00,
+# artifacts/api-server/src/lib/clinicPeakHours.ts, same two env overrides and the
+# same disable switch), so one definition of "clinic hours" governs both halves of
+# this box. A puller that stays dark until the evening is now repaired by the
+# retry queue and the carried-deficit check; an interrupted scanner push is not.
+#
+# IST is computed from the epoch rather than from TZ= because this script must not
+# assume tzdata on a Synology: +05:30 is 19,800 s and no DST has ever applied.
+#
+# CLINIC_PEAK_NOW_EPOCH is the seam the test harness pins the clock with. Nothing
+# in production sets it, and an unparsable value falls back to the real clock
+# rather than to whichever side of the window happens to be safer to assume.
+CLINIC_PEAK_START="${CLINIC_PEAK_HOURS_START:-08:00}"
+CLINIC_PEAK_END="${CLINIC_PEAK_HOURS_END:-18:00}"
+
+# HH:MM -> minutes, with a named fallback, because a typo in an override must not
+# silently move the window: 08:0 is not 08:00 and would otherwise read as "no
+# clinic hours at all", which is the reading that restarts Orthanc at noon.
+hm_to_minutes() {
+  local raw="${1//[[:space:]]/}" h m
+  case "$raw" in
+    *[0-9]:[0-9][0-9]) ;;
+    *) printf '%s\n' "$2"; return 0 ;;
+  esac
+  h="${raw%%:*}"; m="${raw##*:}"
+  h=$((10#$h)); m=$((10#$m))
+  if [ "$h" -gt 23 ] || [ "$m" -gt 59 ]; then
+    printf '%s\n' "$2"; return 0
+  fi
+  printf '%s\n' $((h * 60 + m))
+}
+
+clinic_peak_now() {
+  # Exactly the two values clinicPeakHours.ts reads, and nothing else: a synonym
+  # accepted here but ignored there (no, off) would disable this hold while the
+  # ERP still treated the window as open, which is the one divergence that could
+  # restart Orthanc at noon.
+  case "${CLINIC_PEAK_HOURS:-}" in
+    false|0) return 1 ;;
+  esac
+  local now start end mins
+  now="${CLINIC_PEAK_NOW_EPOCH:-}"
+  case "$now" in ''|*[!0-9]*) now="$(date +%s)" ;; esac
+  start="$(hm_to_minutes "$CLINIC_PEAK_START" 480)"
+  end="$(hm_to_minutes "$CLINIC_PEAK_END" 1080)"
+  mins=$(( ((now + 19800) / 60) % 1440 ))
+  [ "$start" = "$end" ] && return 1
+  if [ "$start" -lt "$end" ]; then
+    { [ "$mins" -ge "$start" ] && [ "$mins" -lt "$end" ]; } && return 0
+    return 1
+  fi
+  { [ "$mins" -ge "$start" ] || [ "$mins" -lt "$end" ]; } && return 0
+  return 1
+}
+
+clinic_peak_label() { printf '%s–%s IST' "$CLINIC_PEAK_START" "$CLINIC_PEAK_END"; }
 
 wait_for() {
   local what="$1" limit="$2" fn="$3" waited=0
@@ -675,6 +748,9 @@ if [ "$MODE" = "check" ]; then
   if [ "$PACS_STATE" = "missing" ]; then
     printf '  and for the imaging stack, in ITS order: %s restart %s, then the viewer if it still will not serve:\n' "docker compose -p $PACS_PROJECT_NAME" "$PACS_ORTHANC_SERVICE" | tee -a "$LOG"
     printf '    cd %s && docker compose -p %s restart %s\n' "$PACS_DEPLOY_DIR" "$PACS_PROJECT_NAME" "$PACS_ORTHANC_SERVICE" | tee -a "$LOG"
+    if clinic_peak_now; then
+      printf '  It is %s now, so %s --fix will NOT run that line for you: an unattended Orthanc restart inside clinic hours can cut a console push mid-exam. Run it yourself if the films are needed, and the first tick outside the window does it alone.\n' "$(clinic_peak_label)" "$0" | tee -a "$LOG"
+    fi
   fi
   exit 10
 fi
@@ -756,7 +832,10 @@ if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
     pacs_last="$(cat "$PACS_STAMP" 2>/dev/null || echo 0)"
     case "$pacs_last" in ''|*[!0-9]*) pacs_last=0 ;; esac
     pacs_since=$(( $(date +%s) - pacs_last ))
-    if [ "$pacs_since" -lt "$PACS_RESTART_COOLDOWN_S" ]; then
+    if clinic_peak_now; then
+      PACS_RESULT=held
+      warn "Held: it is $(clinic_peak_label), so nothing in the imaging stack is restarted unattended. Stopping Orthanc cuts the C-STORE a scanner is mid-way through pushing, and a study that arrives in pieces has to be hunted down again by console C-FIND and a person — the puller staying dark until the window closes is the smaller loss, because its retry queue and the carried-deficit check already pick that up. If films must open now, as root, ONE AT A TIME:  cd $PACS_DEPLOY_DIR && docker compose -p $PACS_PROJECT_NAME restart $PACS_ORTHANC_SERVICE  — and the first tick outside $(clinic_peak_label) does the same by itself."
+    elif [ "$pacs_since" -lt "$PACS_RESTART_COOLDOWN_S" ]; then
       PACS_RESULT=cooling
       warn "Not restarting the imaging stack: Orthanc was restarted ${pacs_since}s ago and the cooldown is ${PACS_RESTART_COOLDOWN_S}s. A viewer that stayed broken after that restart is not fixed by a second one, and a tick every five minutes would restart the imaging stack all night."
     else
@@ -828,6 +907,9 @@ if [ "$PACS_PROBE_RAN" = 1 ] && [ "$PACS_FINAL" != "200" ]; then
     cooling)
       printf '%s!%s Exit 12 — the imaging leg is down and its restart cooldown (%ss) has not expired, so Orthanc was not restarted twice.\n' \
         "$YELLOW" "$NC" "$PACS_RESTART_COOLDOWN_S" | tee -a "$LOG" ;;
+    held)
+      printf '%s!%s Exit 12 — the imaging leg is down inside %s, so Orthanc was NOT restarted: a restart cuts the C-STORE a scanner is mid-way through, and a study that arrives in pieces costs more than a puller that waits. The command printed above does it by hand if films are needed now; the first tick outside the clinic window does it automatically.\n' \
+        "$YELLOW" "$NC" "$(clinic_peak_label)" | tee -a "$LOG" ;;
     *)
       printf '%s!%s Exit 12 — the imaging leg was repaired as far as this script dares and it still will not serve.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
   esac

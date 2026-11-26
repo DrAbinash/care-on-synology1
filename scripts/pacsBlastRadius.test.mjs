@@ -57,6 +57,32 @@ const WORST_LEGITIMATE_START_S = Math.max(...Object.values(MEASURED_STARTS_S).fl
 /** The locks these scripts take by default, when nothing redirects them. */
 const GLOBAL_LOCKS = ["/tmp/care-recover.lock", "/tmp/care-daemon.lock"];
 
+/**
+ * The clinic window is read from a clock, and a suite that inherits the runner's
+ * hour would pass at 03:00 UTC and fail at 06:00 UTC — two verdicts from one
+ * commit, which is the worst kind of test. So the world pins it: off-hours unless
+ * a test asks for the window with `peak: true`. Both instants are fixed dates,
+ * not "now", so a re-run years from now reads the same.
+ *
+ * 2026-11-26T05:00Z is 10:30 IST, inside 08:00–18:00.
+ * 2026-11-26T13:00Z is 18:30 IST, one minute past the exclusive end.
+ */
+const PEAK_EPOCH = Math.floor(Date.parse("2026-11-26T05:00:00Z") / 1000);
+const OFF_PEAK_EPOCH = Math.floor(Date.parse("2026-11-26T13:00:00Z") / 1000);
+
+/**
+ * Every test here spawns bash, stub binaries and a real unix socket, and vitest
+ * gives a test 5,000 ms unless told otherwise. Measured running this file for
+ * real (2026-11-26, Windows arm, one file): 29 tests in 80.6 s, slowest single
+ * test 8.8 s — the two-tick hold-then-off-hours pass, which runs the script
+ * twice — and five tests over the default budget on that box. 60 s is seven
+ * times the slowest measured test, so it cannot mask a hang: a recovery script
+ * that wedges on a daemon call would sit far past a minute, and the whole file
+ * still fits the CI job's step budget. Same convention as
+ * scripts/dockerDaemonProbe.test.mjs.
+ */
+const TEST_TIMEOUT_MS = 60_000;
+
 const stubs = {
   curl: [
     "#!/bin/bash",
@@ -354,6 +380,9 @@ async function buildWorld(opts = {}) {
     // Whether the viewer comes back after a restart is the ladder's business,
     // not a reason for this suite to wait three minutes for it.
     PACS_READY_TIMEOUT: "12",
+    // The pinned clock the recovery script's clinic window reads. Off-hours by
+    // default so the restart arms are deterministic on any runner, anywhere.
+    CLINIC_PEAK_NOW_EPOCH: String(opts.peak ? PEAK_EPOCH : OFF_PEAK_EPOCH),
     STUB_CALLS: p(calls),
     STUB_IDX: p(idx),
     UP_CONTAINERS: up.join(" "),
@@ -428,7 +457,7 @@ function gitShow(ref, file) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe("the imaging leg of recover-after-daemon-restart.sh", () => {
+describe("the imaging leg of recover-after-daemon-restart.sh", { timeout: TEST_TIMEOUT_MS }, () => {
   test("a healthy ERP and a healthy viewer exit 0, asked through /dicom-web", async () => {
     const world = await buildWorld();
     const out = run(world.recoveryScriptPath, [], world.env);
@@ -526,6 +555,91 @@ describe("the imaging leg of recover-after-daemon-restart.sh", () => {
     world.kill();
   });
 
+  test("--fix inside clinic hours holds the Orthanc restart and says the reason", async () => {
+    // The owner's ruling on this feature: the imaging restart is not unattended
+    // while the clinic is open, because stopping Orthanc cuts the C-STORE a
+    // console is mid-way through pushing, and a study that arrives in pieces has
+    // to be hunted down again by hand.
+    const world = await buildWorld({ healthz: "200", viewer: "502", dns: { pacs: "missing" }, peak: true });
+    const out = run(world.recoveryScriptPath, ["--fix"], world.env);
+
+    expect(out.status, out.stderr).toBe(12);
+    expect(world.restarts(), "the whole point: no unattended Orthanc restart between 08:00 and 18:00 IST").toEqual([]);
+    expect(out.stdout).toContain("Held: it is 08:00–18:00 IST");
+    expect(out.stdout).toContain("cuts the C-STORE a scanner is mid-way through pushing");
+    expect(out.stdout, "the operator still gets the one command that works").toContain(
+      "docker compose -p care-pacs restart orthanc",
+    );
+    expect(out.stdout).toContain("Exit 12 — the imaging leg is down inside 08:00–18:00 IST, so Orthanc was NOT restarted");
+    world.kill();
+  });
+
+  test("a hold does not spend the cooldown, so the first off-hours tick does the restart", async () => {
+    // Four rungs: two probes for the held tick, then the off-hours tick's probe
+    // and the 200 that only arrives after Orthanc was actually restarted.
+    const world = await buildWorld({
+      healthz: "200", viewer: "502|502|502|200", dns: { pacs: "missing" }, peak: true,
+    });
+    const held = run(world.recoveryScriptPath, ["--fix"], world.env);
+
+    expect(held.status, held.stderr).toBe(12);
+    expect(world.restarts()).toEqual([]);
+    expect(existsSync(join(world.logs, "recover-last-pacs-restart")),
+      "a tick that restarted nothing must not stamp itself as having restarted something").toBe(false);
+
+    world.env.CLINIC_PEAK_NOW_EPOCH = String(OFF_PEAK_EPOCH);
+    const later = run(world.recoveryScriptPath, ["--fix"], world.env);
+
+    expect(later.status, later.stderr).toBe(0);
+    expect(world.restarts(), "the window held the restart; it did not cancel it").toEqual([
+      "COMPOSE project=care-pacs action=restart targets=orthanc",
+    ]);
+    world.kill();
+  });
+
+  test("--check inside the window prints the command AND the fact that --fix will not run it", async () => {
+    const world = await buildWorld({ healthz: "200", viewer: "502", dns: { pacs: "missing" }, peak: true });
+    const out = run(world.recoveryScriptPath, [], world.env);
+
+    expect(out.status, out.stderr).toBe(10);
+    expect(out.stdout).toContain("docker compose -p care-pacs restart orthanc");
+    expect(out.stdout).toContain("will NOT run that line for you");
+    expect(world.restarts()).toEqual([]);
+    world.kill();
+  });
+
+  test("CLINIC_PEAK_HOURS=false turns the hold off, the same switch the ERP half reads", async () => {
+    const world = await buildWorld({
+      healthz: "200", viewer: "502|200", dns: { pacs: "missing" }, peak: true,
+      env: { CLINIC_PEAK_HOURS: "false" },
+    });
+    const out = run(world.recoveryScriptPath, ["--fix"], world.env);
+
+    expect(out.status, out.stderr).toBe(0);
+    expect(world.restarts(), "an operator who disables the window gets the automatic repair back").toEqual([
+      "COMPOSE project=care-pacs action=restart targets=orthanc",
+    ]);
+    expect(out.stdout).not.toContain("Held: it is");
+    world.kill();
+  });
+
+  test("a value the ERP half does not read cannot switch the hold off either", async () => {
+    // clinicPeakHours.ts recognises only "false" and "0". If this script also
+    // accepted no/off, an operator setting one of those would keep the ERP's
+    // peak-hour pause in place while removing the only thing that stops an
+    // unattended Orthanc restart mid-exam.
+    const world = await buildWorld({
+      healthz: "200", viewer: "502", dns: { pacs: "missing" }, peak: true,
+      env: { CLINIC_PEAK_HOURS: "off" },
+    });
+    const out = run(world.recoveryScriptPath, ["--fix"], world.env);
+
+    expect(out.status, out.stderr).toBe(12);
+    expect(out.stdout).toContain("Held: it is");
+    expect(world.restarts()).toEqual([]);
+    world.kill();
+  });
+
   test("a deployed imaging stack whose viewer cannot be inspected is loud, and never restarted", async () => {
     const world = await buildWorld({ healthz: "200", containersDown: ["care-ohif"] });
     const out = run(world.recoveryScriptPath, ["--fix"], world.env);
@@ -589,7 +703,7 @@ describe("the imaging leg of recover-after-daemon-restart.sh", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe("the ERP half on a box with no imaging stack", () => {
+describe("the ERP half on a box with no imaging stack", { timeout: TEST_TIMEOUT_MS }, () => {
   const scenario = {
     pacs: false,
     healthz: "502|200",
@@ -647,7 +761,7 @@ describe("the ERP half on a box with no imaging stack", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe("the daemon load bound in recover-stalled-daemon.sh", () => {
+describe("the daemon load bound in recover-stalled-daemon.sh", { timeout: TEST_TIMEOUT_MS }, () => {
   test("the default sits above the worst legitimate start ever measured", () => {
     const text = readFileSync(STALLED, "utf8");
     const bound = Number(/BOUND_S="\$\{DAEMON_STALL_BOUND_S:-(\d+)\}"/.exec(text)?.[1] ?? "NaN");
@@ -714,7 +828,7 @@ describe("the daemon load bound in recover-stalled-daemon.sh", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe("the guard's capture of dockerd's own words", () => {
+describe("the guard's capture of dockerd's own words", { timeout: TEST_TIMEOUT_MS }, () => {
   const START_A = "Sun 2026-11-22 08:39:50 IST";
   const START_B = "Sun 2026-11-22 15:04:12 IST";
 
@@ -794,6 +908,8 @@ describe("the guard's capture of dockerd's own words", () => {
     expect(first.status, first.stderr).toBe(0);
     expect(first.stdout).toContain("rc=12");
     expect(first.stdout).toContain("NOT disarmed");
+    expect(first.stdout, "the operator is told the window, not just the code")
+      .toContain("does NOT restart Orthanc");
     expect(first.stdout).not.toContain("DISARMED");
     expect(readFileSync(join(world.guard, "recover-guard-state"), "utf8").split(" ")[0]).toBe("12");
 
@@ -818,7 +934,7 @@ describe("the guard's capture of dockerd's own words", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-describe("the harness itself", () => {
+describe("the harness itself", { timeout: TEST_TIMEOUT_MS }, () => {
   test("the stubs were reached, and the machine-global locks were left as found", async () => {
     const before = GLOBAL_LOCKS.map((l) => bashSees('[ -e "$1" ] && echo YES || echo NO', l));
     const world = await buildWorld({ healthz: "200", viewer: "502", dns: { pacs: "missing" } });
