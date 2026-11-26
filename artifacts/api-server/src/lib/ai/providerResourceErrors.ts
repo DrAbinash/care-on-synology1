@@ -74,12 +74,13 @@ export function detectOutputBudgetExhausted(opts: {
  * the films filled the window, so generation stopped at `num_ctx` having used only a few
  * hundred of the 4,096 tokens it asked for.
  *
- * This is what the clinic's overnight lane actually does. Its own records hold 689 drafts
- * labelled "budget exhausted" whose numbers say otherwise: `eval=181–901` against
- * `num_predict=4096` at `num_ctx=16384`, which only happens when prompt + output had
- * already reached the window. The two shapes need opposite fixes — one wants a bigger
- * answer ceiling, the other wants fewer images or a bigger window — so they must not share
- * a name, and the mislabelling is why every attempt so far raised the ceiling.
+ * This is what the clinic's overnight lane actually does. Its own records hold 709 drafts
+ * labelled "budget exhausted", and 692 of them used less than the budget they asked for
+ * (`eval=181–905` against `num_predict=4096`, 683 of them at `num_ctx=16384` with 13
+ * images). Stopping that far short while `done_reason` still says "length" means the other
+ * limit closed first — the window. The two shapes need opposite fixes: one wants a bigger
+ * answer ceiling, the other fewer images or a bigger window, so they must not share a name,
+ * and the shared name is why every attempt so far raised the ceiling.
  *
  * `prompt_eval_count` is the only counter that tells them apart, so without it the older
  * reading is kept rather than guessed at.
