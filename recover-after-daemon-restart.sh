@@ -34,8 +34,24 @@
 #      harder to diagnose than case 1, and it cost roughly 1.5 h because nobody had
 #      a runbook: the only fix is to restart the containers so they re-register.
 #
-#   Orthanc is NOT in this blast radius: pacs_settings reaches it by IP
-#   (172.16.1.139:8042), not by service name, so the PACS leg keeps working.
+#   THE PACS WAS EXCLUDED FROM THIS BLAST RADIUS ON A WRONG BASIS, AND IS NOW
+#   COVERED. The paragraph removed here read "Orthanc is NOT in this blast
+#   radius: pacs_settings reaches it by IP (172.16.1.139:8042), not by service
+#   name, so the PACS leg keeps working". It reasoned from ONE file — how the
+#   ERP dials Orthanc — while the damage was in another: the viewer's own nginx
+#   resolved Orthanc by service name for /dicom-web and /wado. Measured in
+#   care-ohif's logs on this box: 666 "could not be resolved" lines in one
+#   15-minute window and 590 in another, every one of them a 502 on a study the
+#   desk had just opened. care-pacs PR #42 replaced that upstream with a literal
+#   address, which is why the 2026-11-22 outage is the first in this family
+#   where the PACS lost nothing while the ERP lost about 56 minutes of billing-
+#   desk time. Three PACS sidecars still dial Orthanc by container name
+#   (ORTHANC_URL defaults to http://care-orthanc:8042 in orthanc-puller,
+#   care-erp-sync and orthanc-retention), so the daemon's lost DNS is still
+#   their fault to take. Nothing below is concluded from a config file any more:
+#   the PACS leg is PROBED through the viewer's own /dicom-web path, because
+#   Orthanc answering on its own socket says nothing about the route the viewer
+#   uses to reach it.
 #
 # WHY THE ORDER IS db, redis, api, web — AND WHY IT IS ONE AT A TIME
 #   Running `compose restart db redis api` in one command brought care-api up at
@@ -99,10 +115,13 @@
 #   Containers surviving with their ORIGINAL StartedAt proves live-restore; the
 #   script going from "aliases missing" to "all endpoints 200" proves the recovery.
 #   Exit 11 is a different fault: the daemon does not serve, so nothing here can
-#   run. Inside the 18-33 min load bound that means wait and re-run in a few
-#   minutes; past the bound it means the unit needs restarting, which is
-#   recover-stalled-daemon.sh's job and not this one's. Exit 9 means the DNS probe
-#   itself could not run — read its raw output, do not restart on a guess.
+#   run. Inside the load bound that means wait and re-run in a few minutes — the
+#   bound is 4,500 s, because an unattended crash start was measured at
+#   41 m 45 s, 61 m 15 s and 64 m 19 s on 2026-11-22 and 18-33 min is only what
+#   a DELIBERATE restart takes. Past the bound it means the unit needs
+#   restarting, which is recover-stalled-daemon.sh's job and not this one's.
+#   Exit 9 means the DNS probe itself could not run — read its raw output, do
+#   not restart on a guess.
 #
 # EXIT CODES — these are an interface, because an unattended variant would read
 #   them:  0 healthy or recovered · 2 unknown argument · 3 refused, a deploy holds
@@ -117,7 +136,21 @@
 #   every code above 3 describes a script that reached a verdict, and the two
 #   outages in this family (04:03 on 2026-11-18, 01:36 on 2026-11-22) produced no
 #   verdict at all — the script hung inside the dead CLI holding /tmp/
-#   care-recover.lock, and the watchdog ticks behind it each refused to run.
+#   care-recover.lock, and the watchdog ticks behind it each refused to run ·
+#   12 the ERP half recovered but the PACS viewer leg did not — or care-pacs is
+#   deployed here and its viewer container is not running at all, which is a
+#   second door the desk cannot open and this script cannot bring up.
+#   It is NOT in the guard's disarm set (5-8) on purpose: the desk's billing is
+#   already back, and disarming the ERP guard because a radiology viewer would
+#   not load is how a real DNS fault later goes unrepaired. It is not 0 either,
+#   because since 2026-11-22 this script's own header knows the PACS is in this
+#   blast radius.
+#   A person has to look; nothing more is restarted for it. And inside the
+#   clinic window (IST 08:00–18:00, the ERP's own peak window, reused not
+#   re-declared) the imaging restart is HELD even in --fix, so an unattended tick
+#   cannot stop Orthanc while a console is mid-push: exit 12 prints the one
+#   command that does it by hand. Off-hours ticks keep the automatic repair and
+#   its cooldown. See clinic_peak_now().
 #
 #   Note the daemon's own readiness: /var/log/packages/ContainerManager.log
 #   documents a known-good start going "start daemon.." 01:25:28 -> "daemon is
@@ -127,9 +160,13 @@
 #   hang, and MainPID plus HTTP probes are what answer whether it is healthy.
 #   Measured again the same day, and longer: the 11:32:46 restart did not let the
 #   unit report `active` until 12:05:50 — 33 m 04 s — while the daemon was
-#   already serving requests. So expect 18–33 minutes of silence, and never judge
-#   the daemon by the client returning or by ActiveState alone. During this
-#   morning's outage that misread nearly caused a second all-container stop.
+#   already serving requests. So expect 18–33 minutes of silence for a restart
+#   somebody asked for, and never judge the daemon by the client returning or by
+#   ActiveState alone. During this morning's outage that misread nearly caused a
+#   second all-container stop. The unattended starts are the longer half of the
+#   same measurement, and they are the ones that set the escalation bound:
+#   /var/log/systemd.log on 2026-11-22 records three daemon deaths finishing
+#   41 m 45 s, 61 m 15 s (01:36:42 -> 02:37:57) and 64 m 19 s after they started.
 # =============================================================================
 
 set -euo pipefail
@@ -152,6 +189,44 @@ DB_SERVICE="db";      DB_CONTAINER="care-db"
 REDIS_SERVICE="redis"; REDIS_CONTAINER="care-redis"
 API_SERVICE="api";     API_CONTAINER="care-api"
 WEB_SERVICE="web";     WEB_CONTAINER="care-web"
+
+# The imaging stack is a SEPARATE compose project on the SAME daemon, so the
+# same daemon restart that drops the ERP's service records drops its peers.
+# Nothing here needs care-pacs to be installed: every PACS leg below is gated
+# on pacs_installed(), and a box without it behaves exactly as it did before.
+#
+# The names are the compose SERVICE names in care-pacs' docker-compose.yml
+# (project name `care-pacs`, deployed at /volume1/docker/care-pacs) and the
+# container_names they produce. `orthanc` comes before `ohif` because ohif
+# declares depends_on: [orthanc] — the same dependency order that puts db
+# before api in the ERP half, and for the same reason.
+PACS_DEPLOY_DIR="${PACS_DEPLOY_DIR:-/volume1/docker/care-pacs}"
+PACS_PROJECT_NAME="${PACS_PROJECT_NAME:-care-pacs}"
+PACS_ORTHANC_SERVICE="orthanc"; PACS_ORTHANC_CONTAINER="care-orthanc"
+PACS_SYNC_SERVICE="care-erp-sync"; PACS_SYNC_CONTAINER="care-erp-sync"
+PACS_VIEWER_SERVICE="ohif";      PACS_VIEWER_CONTAINER="care-ohif"
+# The viewer's published port: OHIF is what the radiologist opens, and its own
+# nginx is the thing that used to resolve Orthanc by name.
+PACS_VIEWER_PORT="${PACS_VIEWER_PORT:-3010}"
+# Orthanc's own published API port. Used ONLY to tell "Orthanc is not there"
+# apart from "the viewer cannot reach it" — never as proof the PACS works.
+PACS_ORTHANC_PORT="${PACS_ORTHANC_PORT:-8042}"
+PACS_READY_TIMEOUT="${PACS_READY_TIMEOUT:-180}"
+# At most one imaging restart per window, stamped in the log directory. Needed
+# because the PACS half deliberately does not exit with the ERP's disarm codes
+# (5-8), so without a cooldown a viewer that stays broken after its Orthanc was
+# restarted would have Orthanc restarted again on the next 5-minute tick, and
+# the next, forever — the restart loop recover-stalled-daemon.sh documents for
+# the daemon would simply move to the imaging stack.
+PACS_RESTART_COOLDOWN_S="${PACS_RESTART_COOLDOWN_S:-3600}"
+# This cooldown is the SECOND gate, not the first: inside clinic hours the imaging
+# restart is held whatever the stamp says. See clinic_peak_now() below, which
+# reuses the ERP's own CLINIC_PEAK_HOURS_START/_END window rather than a new one.
+# The desk-visible DICOMweb leg. Queried with limit=1 so it costs one study
+# summary and no patient payload, and it is the SAME URL care-pacs' own
+# ohif healthcheck uses — asking /dicom-web/studies through the viewer proves
+# nginx reached Orthanc, which asking Orthanc's own :8042/system cannot.
+PACS_PROBE_PATH="/dicom-web/studies?limit=1"
 
 # Where the locks live. They are machine-global by default so that two runs of
 # this script cannot overlap and so a deploy can refuse to start beside a
@@ -223,6 +298,31 @@ LOG="${LOG_DIR}/recover-${RUN_ID}.log"
 
 dc() { (cd "$DEPLOY_DIR" && docker compose -p "$PROJECT_NAME" "$@"); }
 
+# The same thing for the imaging project. It is a DIFFERENT compose file in a
+# DIFFERENT directory with a DIFFERENT project name, and the ERP's DEPLOY_DIR
+# must never be used for it — `compose -p care-pacs restart orthanc` run from
+# the ERP checkout would address a service that does not exist there.
+dc_pacs() { (cd "$PACS_DEPLOY_DIR" && docker compose -p "$PACS_PROJECT_NAME" "$@"); }
+
+# Is the imaging stack deployed here? Split in two because the two halves are
+# asked for different reasons: the compose file says whether this box has an
+# imaging leg at all, and the container check says whether that leg can be
+# probed today. The second is a daemon call, so it is timed like di() is — an
+# untimed inspect of a loading dockerd is the hang that held
+# /tmp/care-recover.lock for the whole of 2026-11-22. Its answer is a read-only
+# one, and deliberately the weakest in this script: a "no" only ever SKIPS the
+# viewer probe, it never restarts a container, so a timeout that cannot be told
+# apart from a stack that was never brought up costs a probe rather than
+# bouncing the imaging stack. Step 1 defers the verdict it would produce to the
+# far side of the daemon-serve gate, where the two can be told apart.
+pacs_declared() { [ -f "$PACS_DEPLOY_DIR/docker-compose.yml" ]; }
+
+pacs_running() {
+  timeout "${DOCKER_INSPECT_TIMEOUT:-15}" docker inspect -f '{{.State.Status}}' \
+    "$PACS_VIEWER_CONTAINER" >/dev/null 2>&1 || return 1
+  return 0
+}
+
 # Read exactly one key out of .env; never print the file, which holds secrets.
 host_port() {
   local p=""
@@ -290,6 +390,124 @@ redis_ready() {
   [ "$(timeout 12 docker exec "$REDIS_CONTAINER" redis-cli ping 2>/dev/null | tr -d '\r' || true)" = "PONG" ]
 }
 
+# ── The PACS legs ────────────────────────────────────────────────────────────
+# The viewer's DICOMweb path, requested from the host on the port a
+# radiologist's browser uses. This is the probe that answers "can a study be
+# opened?", because it walks the viewer's nginx to Orthanc the way the viewer
+# does. Orthanc answering on its own :8042 cannot answer that — a healthy
+# Orthanc behind a viewer that cannot resolve it is precisely the 2026-11-22
+# shape, and it is why this file used to get it wrong.
+pacs_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time "${2:-10}" \
+    "http://127.0.0.1:${PACS_VIEWER_PORT}$1" || true
+}
+
+# Is Orthanc itself up, as asked of its own published port? A 401/403 counts as
+# UP: it means Orthanc answered and simply refuses an unauthenticated /system,
+# which is the opposite of no answer at all.
+orthanc_answers() {
+  local c
+  c="$(curl -s -o /dev/null -w '%{http_code}' --max-time "${1:-10}" \
+    "http://127.0.0.1:${PACS_ORTHANC_PORT}/system" || true)"
+  case "$c" in 200|401|403) return 0 ;; *) return 1 ;; esac
+}
+
+# Does the name the imaging sidecars dial resolve? Asked from inside one of them
+# with its own runtime, because that is the leg that breaks: orthanc-puller,
+# care-erp-sync and orthanc-retention all default ORTHANC_URL to
+# http://care-orthanc:8042, and care-erp-sync logged 329 consecutive
+# NameResolutionErrors for exactly that name on 2026-11-21 while Orthanc itself
+# stayed up. nslookup is not installed in python:3.11-slim, so the probe uses
+# socket.gethostbyname — the call the application itself makes. The host is
+# passed in the environment rather than interpolated into the source.
+#
+# Three answers, not two, with the same discipline as alias_state(): a probe
+# that could not run must never be read as "resolves", because "nothing is
+# missing" is what unlocks a restart.
+pacs_alias_state() {
+  local out rc=0 first
+  out="$(timeout 20 docker exec -e PACS_DNS_PROBE_HOST="$PACS_ORTHANC_CONTAINER" \
+    "$PACS_SYNC_CONTAINER" python -c \
+    'import os,socket;print(socket.gethostbyname(os.environ["PACS_DNS_PROBE_HOST"]))' 2>&1)" || rc=$?
+  first="$(printf '%s' "$out" | head -1)"
+  case "$out" in
+    *gaierror*|*NameError*|*"not resolved"*|*TemporaryHostError*)
+      printf 'missing\t%s\n' "$first"; return 0 ;;
+  esac
+  if [ "$rc" = 0 ]; then
+    printf 'ok\t%s\n' "$first"
+  else
+    printf 'dead\t%s (docker exec rc=%s)\n' "${first:-no output}" "$rc"
+  fi
+}
+
+pacs_viewer_ready() { [ "$(pacs_code "$PACS_PROBE_PATH" 15)" = "200" ]; }
+
+# ── Clinic hours: the window in which the imaging stack must not be touched ──
+# The owner's ruling on this feature, 2026-11-26. The unattended tick may repair
+# the ERP's names at any hour of the day, but an Orthanc restart is held while
+# the clinic is open, and the reason is neither load nor decorative caution:
+# stopping care-orthanc cuts every C-STORE a console is mid-way through pushing,
+# and a study that arrives in pieces is the defect this clinic has been unravelling
+# all month — the localiser lands, the recons do not, and finding them again needs
+# a console C-FIND keyed on the study UID and a person. The ERP's own peak window
+# is reused rather than re-declared (IST 08:00–18:00,
+# artifacts/api-server/src/lib/clinicPeakHours.ts, same two env overrides and the
+# same disable switch), so one definition of "clinic hours" governs both halves of
+# this box. A puller that stays dark until the evening is now repaired by the
+# retry queue and the carried-deficit check; an interrupted scanner push is not.
+#
+# IST is computed from the epoch rather than from TZ= because this script must not
+# assume tzdata on a Synology: +05:30 is 19,800 s and no DST has ever applied.
+#
+# CLINIC_PEAK_NOW_EPOCH is the seam the test harness pins the clock with. Nothing
+# in production sets it, and an unparsable value falls back to the real clock
+# rather than to whichever side of the window happens to be safer to assume.
+CLINIC_PEAK_START="${CLINIC_PEAK_HOURS_START:-08:00}"
+CLINIC_PEAK_END="${CLINIC_PEAK_HOURS_END:-18:00}"
+
+# HH:MM -> minutes, with a named fallback, because a typo in an override must not
+# silently move the window: 08:0 is not 08:00 and would otherwise read as "no
+# clinic hours at all", which is the reading that restarts Orthanc at noon.
+hm_to_minutes() {
+  local raw="${1//[[:space:]]/}" h m
+  case "$raw" in
+    *[0-9]:[0-9][0-9]) ;;
+    *) printf '%s\n' "$2"; return 0 ;;
+  esac
+  h="${raw%%:*}"; m="${raw##*:}"
+  h=$((10#$h)); m=$((10#$m))
+  if [ "$h" -gt 23 ] || [ "$m" -gt 59 ]; then
+    printf '%s\n' "$2"; return 0
+  fi
+  printf '%s\n' $((h * 60 + m))
+}
+
+clinic_peak_now() {
+  # Exactly the two values clinicPeakHours.ts reads, and nothing else: a synonym
+  # accepted here but ignored there (no, off) would disable this hold while the
+  # ERP still treated the window as open, which is the one divergence that could
+  # restart Orthanc at noon.
+  case "${CLINIC_PEAK_HOURS:-}" in
+    false|0) return 1 ;;
+  esac
+  local now start end mins
+  now="${CLINIC_PEAK_NOW_EPOCH:-}"
+  case "$now" in ''|*[!0-9]*) now="$(date +%s)" ;; esac
+  start="$(hm_to_minutes "$CLINIC_PEAK_START" 480)"
+  end="$(hm_to_minutes "$CLINIC_PEAK_END" 1080)"
+  mins=$(( ((now + 19800) / 60) % 1440 ))
+  [ "$start" = "$end" ] && return 1
+  if [ "$start" -lt "$end" ]; then
+    { [ "$mins" -ge "$start" ] && [ "$mins" -lt "$end" ]; } && return 0
+    return 1
+  fi
+  { [ "$mins" -ge "$start" ] || [ "$mins" -lt "$end" ]; } && return 0
+  return 1
+}
+
+clinic_peak_label() { printf '%s–%s IST' "$CLINIC_PEAK_START" "$CLINIC_PEAK_END"; }
+
 wait_for() {
   local what="$1" limit="$2" fn="$3" waited=0
   until "$fn"; do
@@ -333,17 +551,59 @@ HOST_PORT_NO="$(host_port)"
 BASE="http://127.0.0.1:${HOST_PORT_NO}"
 
 # ── Step 1: is the clinic broken at all? ─────────────────────────────────────
+# TWO doors are asked, because the desk has two: the ERP is the bill and the
+# viewer is the film. Until 2026-11-22 this step asked the first and then
+# vouched for the second from a config file. Both doors are plain HTTP against a
+# published port, so neither can hang on a wedged daemon, and the one daemon
+# call this step makes — is the viewer container even up? — is timed for exactly
+# the reason di() is: an untimed inspect of a loading dockerd is the hang that
+# held /tmp/care-recover.lock for the whole of 2026-11-22. Its answer is only
+# ever used to SKIP a probe, never to restart something, which is why a timeout
+# here is safe to read as "not up"; the verdict it produces is deferred to the
+# far side of the daemon-serve gate, where the two readings can be told apart.
 echo "" | tee -a "$LOG"
 info "Probing the ERP through the port the desk uses ($BASE)"
 hz="$(code "$BASE" /api/healthz 15)"
 printf '  /api/healthz  → %s\n' "${hz:-no answer}" | tee -a "$LOG"
+
+PACS_CODE=""
+PACS_PROBE_RAN=0
+PACS_NOT_INSPECTABLE=0
+DEFER_IMAGING_VERDICT=0
+if pacs_declared; then
+  if pacs_running; then
+    PACS_CODE="$(pacs_code "$PACS_PROBE_PATH" 15)"
+    PACS_PROBE_RAN=1
+    printf '  %s → %s   via http://127.0.0.1:%s (care-pacs viewer)\n' \
+      "$PACS_PROBE_PATH" "${PACS_CODE:-no answer}" "$PACS_VIEWER_PORT" | tee -a "$LOG"
+  else
+    PACS_NOT_INSPECTABLE=1
+    warn "care-pacs is deployed at $PACS_DEPLOY_DIR but no $PACS_VIEWER_CONTAINER container can be inspected — the imaging stack is not running, so its leg is not probed and not claimed either."
+  fi
+fi
+
 if [ "$hz" = "200" ]; then
-  body="$(curl -s --max-time 12 "$BASE/api/health" || true)"
-  ok "The ERP is answering. Nothing for this script to do."
-  printf '  commit=%s  artifactSha256=%s\n' \
-    "$(printf '%s' "$body" | sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | head -c 12)" \
-    "$(printf '%s' "$body" | sed -n 's/.*"artifactSha256":"\([0-9a-f]*\)".*/\1/p' | head -c 16)" | tee -a "$LOG"
-  exit 0
+  if [ "$PACS_NOT_INSPECTABLE" = 1 ]; then
+    # Deferred, not decided: an inspect that timed out against a wedged daemon
+    # looks exactly like a stack that was never brought up, and the two have
+    # different escalations (exit 11 with the unit restart named, versus exit 12
+    # with nothing restarted). Step 2 asks the daemon over its socket first.
+    DEFER_IMAGING_VERDICT=1
+  elif [ "$PACS_PROBE_RAN" = 0 ] || [ "$PACS_CODE" = "200" ]; then
+    body="$(curl -s --max-time 12 "$BASE/api/health" || true)"
+    if [ "$PACS_PROBE_RAN" = 0 ]; then
+      ok "The ERP is answering, and no care-pacs stack is declared here. Nothing for this script to do."
+    else
+      ok "The ERP and the imaging viewer are both answering. Nothing for this script to do."
+    fi
+    printf '  commit=%s  artifactSha256=%s\n' \
+      "$(printf '%s' "$body" | sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | head -c 12)" \
+      "$(printf '%s' "$body" | sed -n 's/.*"artifactSha256":"\([0-9a-f]*\)".*/\1/p' | head -c 16)" | tee -a "$LOG"
+    exit 0
+  else
+    warn "The ERP is answering but the imaging viewer is not ($PACS_CODE) — the desk is still down."
+    printf '  The ERP half below has nothing to repair; the imaging half is diagnosed like any other leg.\n' | tee -a "$LOG"
+  fi
 fi
 
 # ── Step 2: prove WHY before restarting anything ─────────────────────────────
@@ -353,8 +613,9 @@ echo "" | tee -a "$LOG"
 # anything at all: every action below — inspect, exec, logs, compose restart —
 # is a request to the daemon, so a daemon that is not serving makes this script
 # a hang, not a repair. Tonight's fault (2026-11-22, 01:36:42 IST: dockerd
-# restarted itself and never finished starting) is that case, and it is the
-# other half of the family this script only covers half of. The escalation for
+# restarted itself and was still not finished 40 minutes later) is that case,
+# and it is the other half of the family this script only covers half of. The
+# escalation for
 # it lives in recover-stalled-daemon.sh, which is the only script in the family
 # whose one action does NOT go through the daemon.
 daemon_probe_rc=0
@@ -373,11 +634,28 @@ elif [ "$daemon_probe_rc" != 0 ]; then
   printf '  Do not run this script. Read and run:\n' | tee -a "$LOG"
   printf '    %s\n' "$STALLED_DAEMON_PATH" | tee -a "$LOG"
   printf '  which measures how long THIS MainPID has been failing to finish starting against the\n' | tee -a "$LOG"
-  printf '  measured 18-33 min load bound, and only then restarts the unit — as root.\n' | tee -a "$LOG"
+  printf '  load bound (4,500 s by default: deliberate restarts measure 18-33 min, unattended\n' | tee -a "$LOG"
+  printf '  crash starts measured 41m45s, 61m15s and 64m19s), and only then restarts the unit.\n' | tee -a "$LOG"
   printf '  Exiting BEFORE the container loop is the point: the untimed inspect on the next\n' | tee -a "$LOG"
   printf '  line is what silences a watchdog for the length of an outage.\n' | tee -a "$LOG"
   exit 11
 fi
+
+# The deferred imaging verdict, asked only now that the daemon has proved it
+# serves. From here downward a stack that was never brought up and a wedged
+# daemon that swallowed the timed inspect are the same single fact — an
+# uninspectable container — and they have different escalations. The second has
+# already exited 11 above with the unit restart named, which is why the verdict
+# could not be given in Step 1.
+if [ "$DEFER_IMAGING_VERDICT" = 1 ]; then
+  printf '  The daemon serves, so %s really is not running: no study will open, and this\n' "$PACS_VIEWER_CONTAINER" | tee -a "$LOG"
+  printf '  script does not bring up a stack that was never started. Read:\n' | tee -a "$LOG"
+  printf '    cd %s && docker compose -p %s ps\n' "$PACS_DEPLOY_DIR" "$PACS_PROJECT_NAME" | tee -a "$LOG"
+  printf '%s!%s Exit 12 — the ERP is answering and the imaging stack is not up. Nothing was restarted,\n' "$YELLOW" "$NC" | tee -a "$LOG"
+  printf '  and this does NOT disarm the guard: a later DNS fault on the billing desk is still acted on.\n' | tee -a "$LOG"
+  exit 12
+fi
+
 info "Diagnosing — containers first, then the service names the app dials"
 for c in "$WEB_CONTAINER" "$API_CONTAINER" "$DB_CONTAINER" "$REDIS_CONTAINER"; do
   printf '  %-12s %s\n' "$c" "$(di --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$c")" | tee -a "$LOG"
@@ -403,6 +681,34 @@ done
 nginx_reason="$(timeout 15 docker logs --since 15m "$WEB_CONTAINER" 2>&1 | grep -c 'could not be resolved' || true)"
 printf '  nginx "could not be resolved" lines in the last 15 min: %s\n' "$nginx_reason" | tee -a "$LOG"
 
+# ── The imaging half of the same question ────────────────────────────────────
+# Asked only when the viewer actually failed Step 1, and answered with the same
+# three states as the ERP names: a probe that could not run is never read as
+# "resolves", and here it is also never read as "Orthanc is missing" — the
+# restart below would drop every film the desk has open.
+PACS_STATE="not-probed"
+PACS_RAW=""
+if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
+  echo "" | tee -a "$LOG"
+  info "Diagnosing the imaging stack ($PACS_PROJECT_NAME at $PACS_DEPLOY_DIR)"
+  for c in "$PACS_ORTHANC_CONTAINER" "$PACS_SYNC_CONTAINER" "$PACS_VIEWER_CONTAINER"; do
+    printf '  %-18s %s\n' "$c" "$(di --format '{{.State.Status}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$c")" | tee -a "$LOG"
+  done
+  resp="$(pacs_alias_state)"
+  PACS_STATE="${resp%%$'\t'*}"
+  PACS_RAW="${resp#*$'\t'}"
+  case "$PACS_STATE" in
+    missing) printf '  %-14s → does not resolve from inside %s\n' "$PACS_ORTHANC_CONTAINER" "$PACS_SYNC_CONTAINER" | tee -a "$LOG" ;;
+    ok)      printf '  %-14s → resolves\n' "$PACS_ORTHANC_CONTAINER" | tee -a "$LOG" ;;
+    *)       printf '  %-14s → PROBE DID NOT RUN: %s\n' "$PACS_ORTHANC_CONTAINER" "$PACS_RAW" | tee -a "$LOG" ;;
+  esac
+  if orthanc_answers 10; then
+    printf '  Orthanc itself: answers on :%s\n' "$PACS_ORTHANC_PORT" | tee -a "$LOG"
+  else
+    printf '  Orthanc itself: NO ANSWER on :%s\n' "$PACS_ORTHANC_PORT" | tee -a "$LOG"
+  fi
+fi
+
 if [ -n "${UNKNOWN// /}" ]; then
   warn "Could not read the DNS state for:$UNKNOWN — nslookup did not answer from inside $WEB_CONTAINER."
   printf '  This script will not restart the clinic on a guess. Read the raw output above;\n' | tee -a "$LOG"
@@ -410,10 +716,23 @@ if [ -n "${UNKNOWN// /}" ]; then
   exit 9
 fi
 
-if [ -z "${MISSING// /}" ]; then
+# A PACS probe that could not read the name must not send the imaging half down
+# the exit-9 path — the ERP's own DNS state was readable, so the ERP verdict
+# stands — but it does stop the imaging restart, which is why the repair below
+# only accepts PACS_STATE=missing.
+if [ "$PACS_STATE" = dead ]; then
+  warn "The imaging DNS probe did not run ($PACS_RAW), so this script will not restart the PACS on a guess."
+  printf '  Read: docker logs --tail 60 %s\n' "$PACS_SYNC_CONTAINER" | tee -a "$LOG"
+fi
+
+if [ -z "${MISSING// /}" ] && [ "$PACS_STATE" != "missing" ]; then
   warn "No service name is missing, so this is NOT the live-restore DNS defect."
   printf '  Do not let this script restart services blind. Read:\n' | tee -a "$LOG"
   printf '    docker logs --tail 80 %s\n    docker logs --tail 40 %s\n' "$API_CONTAINER" "$DB_CONTAINER" | tee -a "$LOG"
+  if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
+    printf '  The viewer is not serving %s and no name is missing, so it is not this defect either:\n' "$PACS_PROBE_PATH" | tee -a "$LOG"
+    printf '    docker logs --tail 80 %s\n    %s\n' "$PACS_VIEWER_CONTAINER" "curl -sS -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:${PACS_VIEWER_PORT}${PACS_PROBE_PATH}" | tee -a "$LOG"
+  fi
   printf '  and if the database is the fault, stop and call the owner.\n' | tee -a "$LOG"
   exit 4
 fi
@@ -422,21 +741,32 @@ if [ "$MODE" = "check" ]; then
   echo "" | tee -a "$LOG"
   info "This is --check, so nothing was restarted. The fix, in the order that works:"
   printf '    %s --fix\n' "$0" | tee -a "$LOG"
-  printf '  or by hand, ONE AT A TIME, waiting between each: docker compose -p %s restart db\n' "$PROJECT_NAME" | tee -a "$LOG"
-  printf '  (a single \`restart db redis api\` starts the api before Postgres accepts connections)\n' | tee -a "$LOG"
+  if [ -n "${MISSING// /}" ]; then
+    printf '  or by hand, ONE AT A TIME, waiting between each: docker compose -p %s restart db\n' "$PROJECT_NAME" | tee -a "$LOG"
+    printf '  (a single \`restart db redis api\` starts the api before Postgres accepts connections)\n' | tee -a "$LOG"
+  fi
+  if [ "$PACS_STATE" = "missing" ]; then
+    printf '  and for the imaging stack, in ITS order: %s restart %s, then the viewer if it still will not serve:\n' "docker compose -p $PACS_PROJECT_NAME" "$PACS_ORTHANC_SERVICE" | tee -a "$LOG"
+    printf '    cd %s && docker compose -p %s restart %s\n' "$PACS_DEPLOY_DIR" "$PACS_PROJECT_NAME" "$PACS_ORTHANC_SERVICE" | tee -a "$LOG"
+    if clinic_peak_now; then
+      printf '  It is %s now, so %s --fix will NOT run that line for you: an unattended Orthanc restart inside clinic hours can cut a console push mid-exam. Run it yourself if the films are needed, and the first tick outside the window does it alone.\n' "$(clinic_peak_label)" "$0" | tee -a "$LOG"
+    fi
+  fi
   exit 10
 fi
 
 # ── Step 3: recover, one service at a time, gated on usefulness ──────────────
-DB_ID_BEFORE="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
-DB_VOL_BEFORE="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
-[ -n "$DB_ID_BEFORE" ] || warn "care-db identity could not be read BEFORE the repair, so the after-comparison below cannot prove it was not recreated."
-
+#
+# Each half is entered ONLY on its own proof. On 2026-11-22 the ERP and the
+# PACS failed and recovered on different clocks, and a script that restarted
+# both because one of them looked sick would bounce a working billing desk to
+# fix a viewer — or the other way round, which is what the old "PACS is not
+# affected" line amounted to.
 restart_one() {
-  local svc="$1" container="$2" limit="$3" probe="$4"
+  local svc="$1" container="$2" limit="$3" probe="$4" runner="${5:-dc}"
   echo "" | tee -a "$LOG"
   info "Restarting $svc ($container) — it re-registers its DNS endpoint"
-  if ! dc restart "$svc" 2>&1 | tee -a "$LOG"; then
+  if ! "$runner" restart "$svc" 2>&1 | tee -a "$LOG"; then
     printf '%s✗ %s did not restart.%s Full log: %s\n' "$RED" "$svc" "$NC" "$LOG" | tee -a "$LOG"
     exit 5
   fi
@@ -448,26 +778,88 @@ restart_one() {
   ok "$container is up and answering its own readiness probe"
 }
 
-# db first: every later service dials it.
-restart_one "$DB_SERVICE" "$DB_CONTAINER" "$DB_READY_TIMEOUT" pg_ready
-restart_one "$REDIS_SERVICE" "$REDIS_CONTAINER" "$REDIS_READY_TIMEOUT" redis_ready
-restart_one "$API_SERVICE" "$API_CONTAINER" "$API_READY_TIMEOUT" ""
-# web only if its own alias is gone; nginx already resolves what exists.
-case " $MISSING " in
-  *" $WEB_SERVICE "*) restart_one "$WEB_SERVICE" "$WEB_CONTAINER" 120 "" ;;
-  *) echo "" | tee -a "$LOG"; info "Skipping $WEB_SERVICE — its endpoint already resolved, and restarting nginx would drop the desk's page for nothing" ;;
-esac
+if [ -n "${MISSING// /}" ]; then
+  DB_ID_BEFORE="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
+  DB_VOL_BEFORE="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
+  [ -n "$DB_ID_BEFORE" ] || warn "care-db identity could not be read BEFORE the repair, so the after-comparison below cannot prove it was not recreated."
 
-# care-db must be the same container on the same volume: a `restart` never
-# recreates, and if that proof fails something else has already gone wrong.
-DB_ID_AFTER="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
-DB_VOL_AFTER="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
-if [ "$DB_ID_BEFORE" != "$DB_ID_AFTER" ] || [ "$DB_VOL_BEFORE" != "$DB_VOL_AFTER" ]; then
-  printf '\n%s✗ STOP%s — care-db changed identity or volume (%s/%s → %s/%s). This script never recreates the database; find out what did before the clinic writes another report.\n' \
-    "$BOLD" "$RED" "$DB_ID_BEFORE" "$DB_VOL_BEFORE" "$DB_ID_AFTER" "$DB_VOL_AFTER" | tee -a "$LOG"
-  exit 7
+  # db first: every later service dials it.
+  restart_one "$DB_SERVICE" "$DB_CONTAINER" "$DB_READY_TIMEOUT" pg_ready
+  restart_one "$REDIS_SERVICE" "$REDIS_CONTAINER" "$REDIS_READY_TIMEOUT" redis_ready
+  restart_one "$API_SERVICE" "$API_CONTAINER" "$API_READY_TIMEOUT" ""
+  # web only if its own alias is gone; nginx already resolves what exists.
+  case " $MISSING " in
+    *" $WEB_SERVICE "*) restart_one "$WEB_SERVICE" "$WEB_CONTAINER" 120 "" ;;
+    *) echo "" | tee -a "$LOG"; info "Skipping $WEB_SERVICE — its endpoint already resolved, and restarting nginx would drop the desk's page for nothing" ;;
+  esac
+
+  # care-db must be the same container on the same volume: a `restart` never
+  # recreates, and if that proof fails something else has already gone wrong.
+  DB_ID_AFTER="$(di_q --format '{{.Id}}' "$DB_CONTAINER")"
+  DB_VOL_AFTER="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$DB_CONTAINER")"
+  if [ "$DB_ID_BEFORE" != "$DB_ID_AFTER" ] || [ "$DB_VOL_BEFORE" != "$DB_VOL_AFTER" ]; then
+    printf '\n%s✗ STOP%s — care-db changed identity or volume (%s/%s → %s/%s). This script never recreates the database; find out what did before the clinic writes another report.\n' \
+      "$BOLD" "$RED" "$DB_ID_BEFORE" "$DB_VOL_BEFORE" "$DB_ID_AFTER" "$DB_VOL_AFTER" | tee -a "$LOG"
+    exit 7
+  fi
+  ok "care-db is the same container on the same volume (id ${DB_ID_AFTER:0:12})"
+else
+  echo "" | tee -a "$LOG"
+  info "Skipping the ERP half — none of api/db/redis/web lost its name, so restarting them would bounce a working billing desk"
 fi
-ok "care-db is the same container on the same volume (id ${DB_ID_AFTER:0:12})"
+
+# ── Step 3b: the imaging half, in ITS dependency order ──────────────────────
+# orthanc first and the viewer last, because ohif declares depends_on:
+# [orthanc], because it is Orthanc's DNS record the daemon dropped, and because
+# the sidecars dial Orthanc's name rather than their own — restarting them
+# re-registers nothing. Restarting the viewer is the last resort and not the
+# first move: a radiologist mid-report loses every open study when its container
+# stops, and on 2026-11-22 that is exactly the action this file used to wave
+# through as "not affected".
+#
+# This half deliberately never exits with the ERP's mutation codes. 5, 6 and 7
+# describe the DATABASE repair, and the guard's disarm set is written around the
+# door that bills the patient: a viewer that stays broken must not silence the
+# ERP recovery for the rest of the night. The imaging verdict is exit 12,
+# reported in Step 5.
+PACS_RESULT=skipped
+PACS_STAMP="$LOG_DIR/recover-last-pacs-restart"
+if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
+  PACS_RESULT=unrecovered
+  if [ "$PACS_STATE" != "missing" ]; then
+    PACS_RESULT=unproven
+  else
+    pacs_last="$(cat "$PACS_STAMP" 2>/dev/null || echo 0)"
+    case "$pacs_last" in ''|*[!0-9]*) pacs_last=0 ;; esac
+    pacs_since=$(( $(date +%s) - pacs_last ))
+    if clinic_peak_now; then
+      PACS_RESULT=held
+      warn "Held: it is $(clinic_peak_label), so nothing in the imaging stack is restarted unattended. Stopping Orthanc cuts the C-STORE a scanner is mid-way through pushing, and a study that arrives in pieces has to be hunted down again by console C-FIND and a person — the puller staying dark until the window closes is the smaller loss, because its retry queue and the carried-deficit check already pick that up. If films must open now, as root, ONE AT A TIME:  cd $PACS_DEPLOY_DIR && docker compose -p $PACS_PROJECT_NAME restart $PACS_ORTHANC_SERVICE  — and the first tick outside $(clinic_peak_label) does the same by itself."
+    elif [ "$pacs_since" -lt "$PACS_RESTART_COOLDOWN_S" ]; then
+      PACS_RESULT=cooling
+      warn "Not restarting the imaging stack: Orthanc was restarted ${pacs_since}s ago and the cooldown is ${PACS_RESTART_COOLDOWN_S}s. A viewer that stayed broken after that restart is not fixed by a second one, and a tick every five minutes would restart the imaging stack all night."
+    else
+      echo "" | tee -a "$LOG"
+      info "Restarting $PACS_ORTHANC_SERVICE ($PACS_ORTHANC_CONTAINER) — its name is what the imaging sidecars dial"
+      date +%s > "$PACS_STAMP" 2>/dev/null || warn "  Could not stamp $PACS_STAMP, so the next tick will not know this restart happened."
+      if dc_pacs restart "$PACS_ORTHANC_SERVICE" 2>&1 | tee -a "$LOG"; then
+        if ! wait_for "$PACS_VIEWER_CONTAINER to serve $PACS_PROBE_PATH" "$PACS_READY_TIMEOUT" pacs_viewer_ready; then
+          # Orthanc came back and re-registered, and the film still will not
+          # load. If Orthanc answers its own published port the fault has moved
+          # to the viewer's leg, which is the last service in the imaging order.
+          if orthanc_answers 10; then
+            warn "  Orthanc answers on :$PACS_ORTHANC_PORT but $PACS_VIEWER_CONTAINER still does not serve $PACS_PROBE_PATH"
+            info "Restarting $PACS_VIEWER_SERVICE ($PACS_VIEWER_CONTAINER) — last in the imaging dependency order"
+            dc_pacs restart "$PACS_VIEWER_SERVICE" 2>&1 | tee -a "$LOG" || true
+            wait_for "$PACS_VIEWER_CONTAINER" "$PACS_READY_TIMEOUT" pacs_viewer_ready || true
+          fi
+        fi
+      else
+        warn "  $PACS_ORTHANC_CONTAINER did not restart. Not retrying it, and not charging the failure to the ERP's exit codes."
+      fi
+    fi
+  fi
+fi
 
 # ── Step 4: prove the desk can work, by looping not sampling ─────────────────
 echo "" | tee -a "$LOG"
@@ -487,11 +879,43 @@ for p in /nginx-health /erp/ /erp/radiology /api/health/schema /api/portal/setti
   printf '  %-22s → %s\n' "$p" "$(code "$BASE" "$p" 15)" | tee -a "$LOG"
 done
 
+# ── Step 5: the imaging verdict, on its own clock ───────────────────────────
+# Asked whenever the viewer was probed, so an operator is never handed "PACS is
+# fine" by a script that did not ask it. This is the leg the ERP half used to
+# declare unaffected from one config file while care-ohif's nginx logged 666
+# unresolved-Orthanc lines inside a single 15-minute window.
+PACS_FINAL=""
+if [ "$PACS_PROBE_RAN" = 1 ]; then
+  echo "" | tee -a "$LOG"
+  PACS_FINAL="$(pacs_code "$PACS_PROBE_PATH" 15)"
+  printf '  %-22s → %s\n' "PACS $PACS_PROBE_PATH" "${PACS_FINAL:-no answer}" | tee -a "$LOG"
+fi
+
 echo "" | tee -a "$LOG"
 info "Remaining checks this script cannot do for you"
-printf '  PACS is reached by IP, so it is not affected — but confirm at a desk:\n' | tee -a "$LOG"
-printf '    staff login, open one study in OHIF, sign one report (signing needs a published presentation)\n' | tee -a "$LOG"
-printf '  Orthanc itself:  curl -s -o /dev/null -w "%%{http_code}\\n" http://127.0.0.1:8042/system\n' | tee -a "$LOG"
+printf '    staff login, one bill saved, one report signed (signing needs a published presentation)\n' | tee -a "$LOG"
+
+if [ "$PACS_PROBE_RAN" = 1 ] && [ "$PACS_FINAL" != "200" ]; then
+  printf '  The IMAGING viewer is not serving %s (%s), so no study will open.\n' \
+    "$PACS_PROBE_PATH" "${PACS_FINAL:-no answer}" | tee -a "$LOG"
+  printf '  Read, in this order:\n' | tee -a "$LOG"
+  printf '    docker logs --tail 80 %s\n    docker logs --tail 60 %s\n' "$PACS_VIEWER_CONTAINER" "$PACS_SYNC_CONTAINER" | tee -a "$LOG"
+  printf '    curl -sS -o /dev/null -w "%%{http_code}\\n" http://127.0.0.1:%s/system   # Orthanc, asked directly\n' "$PACS_ORTHANC_PORT" | tee -a "$LOG"
+  case "$PACS_RESULT" in
+    unproven)
+      printf '%s!%s Exit 12 — the imaging leg is down and its DNS state could not be read, so nothing inside it was restarted.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
+    cooling)
+      printf '%s!%s Exit 12 — the imaging leg is down and its restart cooldown (%ss) has not expired, so Orthanc was not restarted twice.\n' \
+        "$YELLOW" "$NC" "$PACS_RESTART_COOLDOWN_S" | tee -a "$LOG" ;;
+    held)
+      printf '%s!%s Exit 12 — the imaging leg is down inside %s, so Orthanc was NOT restarted: a restart cuts the C-STORE a scanner is mid-way through, and a study that arrives in pieces costs more than a puller that waits. The command printed above does it by hand if films are needed now; the first tick outside the clinic window does it automatically.\n' \
+        "$YELLOW" "$NC" "$(clinic_peak_label)" | tee -a "$LOG" ;;
+    *)
+      printf '%s!%s Exit 12 — the imaging leg was repaired as far as this script dares and it still will not serve.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
+  esac
+  printf '  The ERP half is answering, so this does NOT disarm the guard: a later DNS fault on the billing desk is still acted on.\n' | tee -a "$LOG"
+  exit 12
+fi
 
 echo "" | tee -a "$LOG"
 ok "Recovery complete. Full log: $LOG"

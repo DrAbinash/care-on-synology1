@@ -8,13 +8,19 @@
 #
 #   2026-11-18  04:03-04:50 IST  dockerd wedged in D during a build; service DNS
 #                                gone after the daemon came back; ERP 502.
-#   2026-11-22  01:36:42 IST     dockerd restarted itself and NEVER finished
-#                                starting. MainPID present, socket accepting,
+#   2026-11-22  01:36:42 IST     dockerd restarted itself and did not finish
+#                                starting for 61 m 15 s — /var/log/systemd.log
+#                                logs `Started Docker Application Container
+#                                Engine.` at 02:37:57. 37 minutes into that,
+#                                with MainPID present, the socket accepting,
 #                                `docker ps` given 150 s and returning zero
-#                                bytes, unit still `activating (start)`. The ERP
-#                                went 502 in 0.06 s (nginx -> embedded DNS ->
-#                                nothing), while care-api itself stayed up and
-#                                kept its Postgres and Redis connections.
+#                                bytes and the unit still `activating (start)`,
+#                                it looked exactly like a daemon that never
+#                                would, and this script's first version said it
+#                                never had. The ERP went 502 in 0.06 s (nginx ->
+#                                embedded DNS -> nothing), while care-api itself
+#                                stayed up and kept its Postgres and Redis
+#                                connections.
 #
 #   recover-after-daemon-restart.sh repairs the SECOND half of that — the lost
 #   DNS — by restarting one service at a time until it is useful. It cannot
@@ -32,15 +38,25 @@
 #   daemon unit — the one action that is not routed through the daemon — and
 #   then hand off to recover-after-daemon-restart.sh --fix for the DNS repair.
 #
-#   The bound is not decoration. That script's own header measures a deliberate
-#   `systemctl restart pkg-ContainerManager-dockerd.service` as taking 17 m 54 s
-#   (01:25:28 "start daemon.." → 01:43:44 "daemon is ready") and once 33 m 04 s
-#   (11:32:46 → 12:05:50) before the unit reported active, all of it NORMAL
-#   loading of 36 containers. Restarting during that window is how a second
-#   all-container stop nearly happened on 2026-11-18. So the default bound is
-#   2,400 s — 40 minutes, i.e. the worst measured legitimate start plus a
-#   7-minute margin — and the leg is measured from the MainPID's own start, not
-#   from wall-clock guesses.
+#   The bound is not decoration, and it has to cover TWO different kinds of
+#   start. A DELIBERATE `systemctl restart pkg-ContainerManager-dockerd.service`
+#   was measured at 17 m 54 s (01:25:28 "start daemon.." → 01:43:44 "daemon is
+#   ready") and once 33 m 04 s (11:32:46 → 12:05:50) before the unit reported
+#   active, all of it NORMAL loading of 36 containers. An UNATTENDED start — the
+#   daemon dying on its own with `main process exited, code=exited, status=2/
+#   INVALIDARGUMENT` and systemd reviving it — was measured three times on
+#   2026-11-22 in /var/log/systemd.log at 41 m 45 s, 61 m 15 s and 64 m 19 s, and
+#   that death happens several times a week.
+#
+#   The old default bound of 2,400 s (40 min) sat BELOW the shortest of those
+#   three. A scheduled `--act` tick at minute 45 of a legitimately-loading daemon
+#   would therefore have called `systemctl restart` on a daemon that was 16
+#   minutes from finishing, and reset an hour-long clock from zero — the exact
+#   second all-container stop this paragraph already warns about from 2026-11-18.
+#   The bound is now 4,500 s (75 min): the worst measured legitimate start,
+#   3,859 s, plus the same 7-minute margin the old bound claimed (4,279 s),
+#   rounded up. The leg is measured from the MainPID's own start, not from
+#   wall-clock guesses.
 #
 # SAFETY
 #   * Read-only by default. Run it with no arguments and it prints what it found
@@ -87,7 +103,7 @@ WEB_CONTAINER=care-web
 SOCK="${DOCKER_SOCKET:-/var/run/docker.sock}"
 LOG_DIR="${DAEMON_LOG_DIR:-/volume1/docker/care-deploy-logs}"
 RECOVER_SCRIPT="${DAEMON_RECOVER_SCRIPT:-/volume1/docker/care-erp-github/recover-after-daemon-restart.sh}"
-BOUND_S="${DAEMON_STALL_BOUND_S:-2400}"
+BOUND_S="${DAEMON_STALL_BOUND_S:-4500}"
 CLI_TIMEOUT_S="${DAEMON_CLI_TIMEOUT_S:-25}"
 COOLDOWN_S="${DAEMON_ESCALATE_COOLDOWN_S:-3600}"
 HOST_PORT="${DESK_PORT:-8888}"
@@ -219,7 +235,7 @@ say " daemon MainPID=$pid state=$state age=${age}s cpuAccumulated=$cpu  [$unit]"
 # adding system time, a daemon blocked on one syscall does not. On 2026-11-22 it
 # went 20s at 16 min to 37s at 30 min — progressing, so the bound was right to wait.
 if [ "$age" -lt "$BOUND_S" ]; then
-  say " Inside the load bound: ${age}s < ${BOUND_S}s. The measured legitimate range is 18-33 minutes, so this is still a daemon that may finish. Doing nothing."
+  say " Inside the load bound: ${age}s < ${BOUND_S}s. Measured legitimate starts are 18-33 min after a deliberate restart and up to 64m19s after an unattended crash, so this is still a daemon that may finish. Doing nothing."
   exit 4
 fi
 
@@ -251,6 +267,10 @@ say " systemctl restart rc=$restart_rc at $(date)"
 
 info "Waiting for the daemon to answer"
 waited=0
+# This 2,400 is not the load bound, and it stays where it is: the start being
+# waited for here is one this script just asked for, measured at 17 m 54 s and
+# 33 m 04 s, so 40 minutes is that path plus the same 7-minute margin. The
+# 4,500 s bound above is for a start nobody asked for.
 while [ "$waited" -lt 2400 ]; do
   timeout "$CLI_TIMEOUT_S" "$D" ps -q >/dev/null 2>&1 && break
   sleep 20; waited=$((waited+20))

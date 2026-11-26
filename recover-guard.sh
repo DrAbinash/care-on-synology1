@@ -32,6 +32,19 @@
 #     4 a different outage          9 the DNS probe itself could not run
 #    10 only --check ever returns this
 #    11 the daemon does not serve — see below, this one is the loud one
+#    12 the ERP recovered and the imaging viewer did not — see below, this one
+#       is loud for exactly the same reason and must never disarm the ERP half
+#
+#   WHY rc=12 IS NOT IN THE DISARM SET
+#   The recovery script now probes the PACS viewer's own /dicom-web leg, because
+#   its old line "PACS is reached by IP, so it is not affected" was measured
+#   false: care-ohif's nginx logged 666 "could not be resolved" lines in one
+#   15-minute window and 590 in another, while the ERP and the PACS were failing
+#   on different clocks. If a viewer that will not load disarmed this guard, the
+#   next DNS fault on the billing desk would find the guard switched off — and
+#   the disarm set exists to stop retries against a damaged DATABASE, which a
+#   viewer restart cannot damage. So 12 is reported and logged and left for a
+#   person, and the guard keeps running.
 #
 #   WHAT THIS GUARD ACTUALLY DID ON 2026-11-22, and why rc=11 exists
 #   The paragraph this one replaces claimed that when the docker socket does not
@@ -135,6 +148,73 @@ mkdir -p "$GUARD_DIR" 2>/dev/null || {
   exit 1
 }
 
+# ── dockerd's own words, caught inside the retention window ─────────────────
+# journald on this box is VOLATILE and keeps 5-15 minutes, which is the entire
+# reason nobody has ever read why the daemon died: by the time a person asks,
+# the line `main process exited, code=exited, status=2/INVALIDARGUMENT` is gone
+# and /var/log/systemd.log only shows that a new one started. This guard already
+# runs every 5 minutes as root, so it is the one thing awake often enough to
+# read the journal while the death text is still in it — and it needs no
+# journald configuration change, which on DSM means no PackageCenter rewrite.
+#
+# It dumps only when ExecMainStartTimestamp has CHANGED, i.e. at the start of a
+# new daemon instance: that is the moment the PREVIOUS instance's exit lines are
+# still the newest thing the unit wrote. The first tick after this is installed
+# records a baseline and dumps nothing, because a baseline journal is not a
+# death record and would be read as one at 02:00.
+#
+# Everything here is read-only against the running system: journalctl reads,
+# `> file` writes only inside this guard's own log directory, and a box with no
+# journalctl, no systemctl or an unwritable directory logs one line and carries
+# on guarding. Nothing in this block can stop a recovery from running.
+DOCKERD_UNIT="${DOCKERD_UNIT:-pkg-ContainerManager-dockerd.service}"
+JOURNAL_STAMP="$GUARD_DIR/dockerd-last-start-timestamp"
+JOURNAL_KEEP="${JOURNAL_KEEP:-12}"
+JOURNAL_DUMP_TIMEOUT="${JOURNAL_DUMP_TIMEOUT:-25}"
+
+catch_dockerd_journal() {
+  seen="$(systemctl show "$DOCKERD_UNIT" -p ExecMainStartTimestamp 2>/dev/null \
+          | sed -n 's/^ExecMainStartTimestamp=//p')"
+  if [ -z "$seen" ]; then
+    log "JOURNAL — systemctl gave no ExecMainStartTimestamp for $DOCKERD_UNIT, so a new daemon start cannot be told apart. Skipping."
+    return 0
+  fi
+  known="$(cat "$JOURNAL_STAMP" 2>/dev/null || true)"
+  if [ "$known" != "$seen" ]; then
+    if [ -z "$known" ]; then
+      printf '%s\n' "$seen" > "$JOURNAL_STAMP" 2>/dev/null \
+        || log "JOURNAL — cannot write $JOURNAL_STAMP; every tick will now look like a new daemon start."
+      log "JOURNAL — baseline daemon start recorded ($seen); nothing dumped, because no death has been observed yet."
+      return 0
+    fi
+    printf '%s\n' "$seen" > "$JOURNAL_STAMP" 2>/dev/null || true
+    JOUT="$GUARD_DIR/dockerd-journal-$(date -u +%Y%m%dT%H%M%SZ).log"
+    if command -v journalctl >/dev/null 2>&1; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout "$JOURNAL_DUMP_TIMEOUT" journalctl --no-pager -u "$DOCKERD_UNIT" > "$JOUT" 2>/dev/null || true
+      else
+        journalctl --no-pager -u "$DOCKERD_UNIT" > "$JOUT" 2>/dev/null || true
+      fi
+    else
+      : > "$JOUT"
+      log "JOURNAL — no journalctl on this host."
+    fi
+    if [ -s "$JOUT" ]; then
+      log "JOURNAL — NEW dockerd start detected ($known -> $seen). Dumped $(wc -l < "$JOUT") lines of $DOCKERD_UNIT while the previous instance's own exit text is still inside the 5-15 min retention: $JOUT"
+    else
+      log "JOURNAL — NEW dockerd start detected ($known -> $seen) but journalctl returned nothing for $DOCKERD_UNIT; read /var/log/packages/ContainerManager.log instead."
+    fi
+    # Bound the directory: these are small text dumps, but a box that dies every
+    # night for a month must not fill a volume with them. The glob is anchored to
+    # this function's own filename prefix, so nothing else can be matched.
+    for old in $(ls -1t "$GUARD_DIR"/dockerd-journal-*.log 2>/dev/null | tail -n +$((JOURNAL_KEEP + 1))); do
+      rm -f "$old" 2>/dev/null || true
+    done
+  fi
+  return 0
+}
+catch_dockerd_journal
+
 if [ ! -x "$SCRIPT" ]; then
   log "ERROR — $SCRIPT is missing or not executable; nothing to guard. Re-arm the task only after it is installed."
   exit 1
@@ -179,7 +259,8 @@ case "$rc" in
     ;;
   4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it" ;;
   9) log "rc=9 — the DNS probe could not run while the daemon serves; read the recovery log, no action taken" ;;
-  11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  $STALLED_DAEMON  (read-only: it prints this MainPID's own age against the measured 18-33 min load bound and what it would do), then  $STALLED_DAEMON --act  only past the bound. Recovery log in $GUARD_DIR" ;;
+  11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  $STALLED_DAEMON  (read-only: it prints this MainPID's own age against the load bound and what it would do), then  $STALLED_DAEMON --act  only past the bound. The bound is 4,500 s by default, not the 2,400 s it used to be: deliberate restarts measure 18-33 min but unattended crash starts were measured at 41m45s, 61m15s and 64m19s; escalating inside one of those restarts the hour-long clock from zero. Daemon-journal dumps taken at each new start are in $GUARD_DIR. Recovery log in $GUARD_DIR" ;;
+  12) log "rc=12 — the ERP is answering again but the PACS viewer still will not serve /dicom-web, so studies will not open. NOT disarmed: the billing desk is protected and this is not a database fault. Inside ${CLINIC_PEAK_HOURS_START:-08:00}–${CLINIC_PEAK_HOURS_END:-18:00} IST this guard does NOT restart Orthanc either, because a restart cuts a console push mid-exam — the recovery log prints the one command that does it by hand, and the first tick outside the window runs it alone. Read the imaging lines at the end of the recovery log, and docker logs --tail 80 care-ohif" ;;
   10) log "rc=10 — unexpected in fix mode" ;;
   5|6|7|8) log "rc=$rc — recovery ran and FAILED. Guard is DISARMED until $ACK exists." ;;
   *) log "rc=$rc — see the recovery log in $GUARD_DIR" ;;
