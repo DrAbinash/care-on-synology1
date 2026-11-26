@@ -32,6 +32,7 @@ import {
   RADIOLOGY_CLOSING_STATEMENT_CLASS,
   radiologyClosingStatementHtmlIfAbsent,
   IMPRESSION_SECTION_CSS,
+  inlineEmphasisHtml,
   markImpressionSectionHtml,
 } from "@workspace/report-quality";
 import {
@@ -57,21 +58,17 @@ export function escapeHtml(s: string | null | undefined): string {
 }
 
 /**
- * `**emphasis**` / `__emphasis__` in a plain-text report field, folded into the
- * bold the printed page already uses. The two patterns are exactly the ones the
- * in-app PDF applies (`reportPdfGenerator.parseInlineMarkdown`), so one report
- * cannot print bold on the PDF and a literal `**` on the paper.
+ * `**emphasis**` → bold and `__emphasis__` → underline in a plain-text report field.
  *
- * Takes ALREADY-ESCAPED text: the only markup this introduces is the tag it writes
- * itself, which is why every call site escapes first rather than after.
+ * The rule is not spelled here any more: `report-quality/src/text/inlineEmphasis.ts`
+ * owns it for every surface the report reaches (this page, the live print body, the
+ * in-app PDF, the .docx sheet, the screen preview), because three private copies of
+ * the pattern used to fold BOTH marks into bold and so no surface could print an
+ * underline. `escapeHtml` is handed to it as the escaper, which keeps the invariant
+ * the folding depends on — markup is folded AFTER escaping, so emphasis can never
+ * carry a tag in from a report's own text.
  */
-export function inlineEmphasisHtml(escaped: string): string {
-  return escaped.replace(
-    /\*\*([^*]+)\*\*|__([^_]+)__/g,
-    (_whole, starRun: string | undefined, underscoreRun: string | undefined) =>
-      `<strong>${starRun ?? underscoreRun}</strong>`,
-  );
-}
+export { inlineEmphasisHtml };
 
 /** A print body is a run of block elements, and the producers that build it join
  *  those blocks with a newline (`radiologyReportPrintLiveMerge.ts:195`). `.body`
@@ -802,8 +799,8 @@ export function renderReportDocument(
    *  emphasis is folded into the page's own bold rather than printed as `**`. */
   const impressionBlockHtml = model.impression
     ? model.typeLabel === "RADIOLOGY"
-      ? `<div class="impression"><strong>Impression: ${inlineEmphasisHtml(escapeHtml(model.impression))}</strong></div>`
-      : `<div class="impression"><strong>Impression:</strong> ${inlineEmphasisHtml(escapeHtml(model.impression))}</div>`
+      ? `<div class="impression"><strong>Impression: ${inlineEmphasisHtml(model.impression, escapeHtml)}</strong></div>`
+      : `<div class="impression"><strong>Impression:</strong> ${inlineEmphasisHtml(model.impression, escapeHtml)}</div>`
     : "";
 
   /** A radiology impression is not the slot above — the column is nulled for
@@ -823,7 +820,7 @@ export function renderReportDocument(
   const bodyHtml = markedBodyHtml
     ? `<div class="body">${withoutStructuralNewlines(markedBodyHtml)}</div>`
     : model.bodyText
-      ? `<div class="body">${inlineEmphasisHtml(escapeHtml(model.bodyText))}</div>`
+      ? `<div class="body">${inlineEmphasisHtml(model.bodyText, escapeHtml)}</div>`
       : "";
 
   /** The owner's fixed closing statement (policy 2026-10-27): every radiology

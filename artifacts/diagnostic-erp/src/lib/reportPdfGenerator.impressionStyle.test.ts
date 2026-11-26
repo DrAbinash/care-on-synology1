@@ -8,7 +8,7 @@
 import { describe, it, expect } from "vitest";
 import { generateReportPDF, DEFAULT_PRINT_SETTINGS } from "./reportPdfGenerator";
 import { buildLivePrintBodyHtml } from "./radiologyReportPrintLiveMerge";
-import { createInstrumentedPdf, type InstrumentedDoc } from "./testSupport/instrumentedPdf";
+import { createInstrumentedPdf, getDrawnLines, type InstrumentedDoc } from "./testSupport/instrumentedPdf";
 
 const clinic = { name: "TEST DIAGNOSTICS", address: "TEST ADDRESS", phone: "TEST PHONE", email: "t@e.com" };
 
@@ -64,21 +64,17 @@ describe("impression style reaches the PDF generator", () => {
     for (const style of ["numbered", "bulleted", "plain"] as const) {
       const r = render(style);
       // In `plain` both items share one drawn paragraph, so compare positions in
-      // the rendered stream rather than expecting two separate draws.
-      const stream = r.drawnTexts
-        .filter((t) => t.text.includes("L4-L5 diffuse disc bulge") || t.text.includes("L5-S1 posterior disc protrusion"))
-        .map((t) => t.text)
-        .join(" | ");
+      // the rendered stream rather than expecting two separate draws. And the
+      // stream is LINES, not draws: an impression is emitted word by word so a
+      // mark can carry its own weight (`getDrawnLines`).
+      const lines = getDrawnLines(r).filter((l) => /disc (bulge|protrusion)/.test(l.text));
+      const stream = lines.map((l) => l.text).join(" | ");
       const i = stream.indexOf("L4-L5 diffuse disc bulge");
       const j = stream.indexOf("L5-S1 posterior disc protrusion");
       expect(i, `item 1 missing in ${style}`).toBeGreaterThanOrEqual(0);
       expect(j, `item 2 missing in ${style}`).toBeGreaterThanOrEqual(0);
       expect(j > i, `order reversed in ${style}: ${stream}`).toBe(true);
-      const pages = new Set(
-        r.drawnTexts
-          .filter((t) => t.text.includes("disc bulge") || t.text.includes("disc protrusion"))
-          .map((t) => t.page),
-      );
+      const pages = new Set(lines.map((l) => l.page));
       expect(pages.size, `impression split across pages in ${style}`).toBe(1);
     }
   });
@@ -129,11 +125,13 @@ function pdfImpressionText(impression: string, style: "bulleted" | "numbered" | 
     clinic,
     { save: false, doc: inst.doc },
   );
-  // Draw order, markers left out — how the marker is drawn is the suite above.
-  const items = inst.drawnTexts
-    .map((t) => t.text)
-    .filter((s) => s.includes(STEM_1) || s.includes(STEM_2));
-  return style === "plain" ? items.join("") : items.join("\n");
+  // Drawn LINES, in draw order, with the document's own list marker left out —
+  // how the marker is drawn is the suite above. Lines and not draws because an
+  // impression is emitted word by word once a mark can carry its own weight.
+  return getDrawnLines(inst)
+    .map((l) => l.text.replace(/^(\d+\.\s|•\s|•$)/, ""))
+    .filter((s) => s.includes(STEM_1) || s.includes(STEM_2))
+    .join(style === "plain" ? " " : "\n");
 }
 
 function printImpressionText(impression: string, style: "bulleted" | "numbered" | "plain"): string {

@@ -25,6 +25,7 @@ import {
   RADIOLOGY_CLOSING_STATEMENT,
   RADIOLOGY_CLOSING_STATEMENT_CLASS,
   containsRadiologyClosingStatement,
+  inlineEmphasisHtml,
 } from "@workspace/report-quality";
 
 /** The standing note that has closed this clinic's radiology documents all along.
@@ -136,14 +137,25 @@ const PROV_CLASS: Record<ProvenanceVisualKind, string> = {
   other: "prov-other",
 };
 
+/**
+ * The screen preview's body writer: provenance tint, then the shared word-level
+ * marks, then the caller's line breaks.
+ *
+ * Emphasis is folded per PROVENANCE SEGMENT, not across the whole text, because a
+ * `**` pair that straddles two differently-sourced runs has no single span to carry
+ * it. A segment split by an AI-template boundary can therefore show one literal
+ * asterisk pair where the print page bolds the word — an editor-only blemish in a
+ * run of text that is already colour-coded by origin, and the safe direction: the
+ * mark never silently disappears from the screen while it prints.
+ */
 function htmlWithProvenance(text: string, provenance: FieldProvenanceMap | undefined): string {
   if (!provenance || Object.keys(provenance).length === 0) {
-    return escHtml(text).replaceAll("\n", "<br/>");
+    return inlineEmphasisHtml(text, escHtml).replaceAll("\n", "<br/>");
   }
   return provenanceMapToSegments(text, provenance).map((seg) => {
     const kind = provenanceVisualKind(seg.sources);
     const cls = PROV_CLASS[kind];
-    const inner = escHtml(seg.text);
+    const inner = inlineEmphasisHtml(seg.text, escHtml);
     if (!cls) return inner;
     return `<span class="${cls} preview-prov" title="${escHtml(formatProvenanceHover(seg.sources))}">${inner}</span>`;
   }).join("<br/>");
@@ -222,7 +234,10 @@ export function techniqueSectionText(raw: string | null | undefined): string {
  * convention this reads.
  *
  * `renderBody` lets a caller keep its own paragraph treatment — the print path
- * passes the **bold** markdown formatter, the preview passes provenance tinting.
+ * passes the print body's markdown formatter, the preview passes provenance tinting.
+ * The default escapes, folds the same `**bold**` / `__underline__` marks and breaks
+ * lines, so a caller that only overrides the heading markup still shows the emphasis
+ * the document will print.
  */
 export function renderFindingsDocumentHtml(
   findingsText: string,
@@ -245,7 +260,7 @@ export function renderFindingsDocumentHtml(
   const margin = opts.margin ?? "0 0 12px";
   const emphasize = opts.emphasizeAbnormal !== false;
   const renderBody = opts.renderBody
-    ?? ((t: string) => escHtml(t).replaceAll("\n", "<br/>"));
+    ?? ((t: string) => inlineEmphasisHtml(t, escHtml).replaceAll("\n", "<br/>"));
   const renderHeading = opts.renderHeading
     ?? ((label: string) => `<div class="section-heading">${escHtml(label)}</div>`);
   const blocks = parseFindingsDocument(findingsText);
@@ -340,7 +355,7 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
       .map(([label, item]) => {
         const raw = item.text.trim();
         const sentence = raw || (item.normal ? "Normal." : "—");
-        const body = escHtml(sentence).replaceAll("\n", "<br/>");
+        const body = inlineEmphasisHtml(sentence, escHtml).replaceAll("\n", "<br/>");
         const bodyHtml = item.normal ? body : `<strong>${body}</strong>`;
         return `<p style="margin:${sp} 0;break-after:avoid-page;page-break-after:avoid;"><strong>${escHtml(fmtHeading(label, hc))}:</strong> ${bodyHtml}</p>`;
       })
@@ -375,7 +390,7 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
         const seg = provenanceMapToSegments(b, opts.impressionProvenance ?? {})[0];
         const kind = seg ? provenanceVisualKind(seg.sources) : "manual";
         const cls = PROV_CLASS[kind];
-        const inner = escHtml(b);
+        const inner = inlineEmphasisHtml(b, escHtml);
         const wrapped = cls ? `<span class="${cls} preview-prov">${inner}</span>` : inner;
         return `<li>${wrapped}</li>`;
       }).join("")}</ol>`;
@@ -386,7 +401,7 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
         const seg = provenanceMapToSegments(b, opts.impressionProvenance ?? {})[0];
         const kind = seg ? provenanceVisualKind(seg.sources) : "manual";
         const cls = PROV_CLASS[kind];
-        const inner = escHtml(b);
+        const inner = inlineEmphasisHtml(b, escHtml);
         const wrapped = cls ? `<span class="${cls} preview-prov">${inner}</span>` : inner;
         return `<li>${wrapped}</li>`;
       }).join("")}</ul>`;
@@ -438,8 +453,8 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
     <hr style="border:none;border-top:2.2px solid #000;border-bottom:0.9px solid #000;height:3.2px;margin:8px 0;" />
     <h2 style="text-align:center;text-decoration:underline;font-size:16pt;margin:10px 0;break-after:avoid-page;page-break-after:avoid;"><strong>${escHtml(opts.studyName)}</strong></h2>
     <h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Technique", hc)}</u></h3>
-    <p style="margin:0 0 ${sp};font-size:13pt;">${escHtml(opts.technique)}</p>
-    ${opts.clinicalHistory ? `<h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Clinical History", hc)}</u></h3><p style="margin:0 0 ${sp};font-size:13pt;">${escHtml(opts.clinicalHistory)}</p>` : ""}
+    <p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.technique, escHtml)}</p>
+    ${opts.clinicalHistory ? `<h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Clinical History", hc)}</u></h3><p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.clinicalHistory, escHtml)}</p>` : ""}
     <hr style="border:none;border-top:2px solid #000;margin:8px 0;" />
     <h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Findings / Observation", hc)}</u></h3>
     ${findingsHtml}
@@ -447,7 +462,7 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
     <h3 style="${hStyle(`${sp2} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Impression", hc)}</u></h3>
     ${impressionHtml}
     ${opts.recommendation?.trim() ? `<h3 style="${hStyle(`${sp2} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Recommendation", hc)}</u></h3>
-    <p style="margin:0 0 ${sp};font-size:13pt;">${escHtml(opts.recommendation.trim())}</p>` : ""}
+    <p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.recommendation.trim(), escHtml)}</p>` : ""}
     <hr style="border:none;border-top:1px solid #999;margin:${sp2} 0 4px;" />
     <p class="${RADIOLOGY_CLOSING_STATEMENT_CLASS}" style="font-size:11pt;color:#666;font-style:italic;margin:0;">${escHtml(closingFooterText)}</p>
     ${opts.signerLine ? `<p style="text-align:right;margin:18px 0 0;font-size:13pt;"><strong>${escHtml(opts.signerLine)}</strong></p>` : ""}

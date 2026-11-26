@@ -28,6 +28,7 @@ import { hydratePrintPreviewKeyImages } from "./radiologyReportPdfExport";
 import { findingsMapToText } from "./findingsMapText";
 import {
   containsRadiologyClosingStatement,
+  inlineEmphasisHtml,
   withoutRadiologyClosingStatement,
 } from "@workspace/report-quality";
 import { extractBuiltCanalApTableHtml, insertCanalTableIntoBody } from "@workspace/measurements";
@@ -82,20 +83,9 @@ function normalizePrintPlainText(raw: string): string {
     .replace(/\u00A0/g, " ");
 }
 
-/** Escape HTML then honour **bold** / __bold__ markdown for print findings. */
+/** Escape HTML then honour the shared word-level marks: `**bold**` and `__underline__`. */
 export function formatPrintBodyHtml(text: string): string {
-  const normalized = normalizePrintPlainText(text);
-  const parts: string[] = [];
-  const re = /\*\*([^*]+)\*\*|__([^_]+)__/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(normalized)) != null) {
-    if (m.index > last) parts.push(escHtml(normalized.slice(last, m.index)));
-    parts.push(`<strong>${escHtml(m[1] ?? m[2] ?? "")}</strong>`);
-    last = m.index + m[0].length;
-  }
-  if (last < normalized.length) parts.push(escHtml(normalized.slice(last)));
-  return parts.join("").replaceAll("\n", "<br/>");
+  return inlineEmphasisHtml(normalizePrintPlainText(text), escHtml).replaceAll("\n", "<br/>");
 }
 
 function renderImpressionSectionHtml(

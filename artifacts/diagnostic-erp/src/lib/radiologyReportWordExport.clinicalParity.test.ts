@@ -28,6 +28,7 @@ import { chromium } from "playwright";
 import { saveAs } from "file-saver";
 
 import { exportRadiologyReportToWord } from "./radiologyReportWordExport";
+import { formatPrintBodyHtml } from "./radiologyReportPrintLiveMerge";
 import { reportedScopeNote } from "@workspace/report-quality";
 import { renderHtmlToPdf } from "../../../api-server/src/lib/htmlToPdf";
 import {
@@ -247,4 +248,47 @@ describe("the signed Word file carries what the signed page prints", () => {
       expect(wordLower, `the PDF has "${needle}" but the Word file does not`).toContain(needle.toLowerCase());
     }
   }, 180_000);
+});
+
+/**
+ * The word-level marks as CHARACTER FORMATTING in the archive a referrer keeps.
+ *
+ * Everything above compares prose, which is exactly the check that passes while a
+ * `**marked**` word reaches the sheet as six asterisks and two words. So this reads
+ * the runs out of `word/document.xml`: the marked word must carry the formatting and
+ * the markers must be gone. The input is what production actually hands the exporter —
+ * `formatPrintBodyHtml`, the function that builds the print body's paragraphs — and
+ * the output is the file `exportRadiologyReportToWord()` packs.
+ */
+describe("the marks reach the .docx as formatting, not as characters", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.mocked(saveAs).mockClear();
+  });
+
+  /** One Findings paragraph, marked the way the radiologist marks it. */
+  const MARKED = "Broad-based disc bulge at **L4-L5** with __central__ canal stenosis.";
+
+  it("bolds and underlines the marked words and prints no markers", async () => {
+    const body = `<div class="section-heading">FINDINGS</div><p>${formatPrintBodyHtml(MARKED)}</p>`;
+    // Precondition: the page really was asked to emphasise two different ways.
+    expect(body).toContain("<strong>L4-L5</strong>");
+    expect(body).toContain("<u>central</u>");
+
+    const word = await wordArtifact(body);
+    const runs = [...word.xml.matchAll(/<w:r\b[\s\S]*?<\/w:r>/g)].map((m) => m[0]);
+    const textOf = (run: string) => (run.match(/<w:t[^>]*>([\s\S]*?)<\/w:t>/)?.[1] ?? "").trim();
+
+    const underlined = runs.filter((r) => /<w:u\b/.test(r)).map(textOf);
+    // Section headings have always been underlined in the sheet, so the claim is
+    // about the body: exactly one underlined body run, and it is the marked word.
+    expect(underlined.filter((t) => t !== "FINDINGS"), "underlined body runs").toEqual(["central"]);
+    expect(underlined, "a bold mark must not turn into an underline").not.toContain("L4-L5");
+    expect(runs.filter((r) => /<w:b\b(?![a-z])/.test(r)).map(textOf), "bold runs").toContain("L4-L5");
+    // `word.text` joins runs with a space, and an emphasised word sits between two
+    // space-bearing runs, so the sentence reads with doubled gaps until collapsed.
+    const flat = word.text.replace(/\s+/g, " ");
+    expect(flat).toContain("Broad-based disc bulge at L4-L5 with central canal stenosis.");
+    expect(flat).not.toMatch(/\*\*|__/);
+  });
 });

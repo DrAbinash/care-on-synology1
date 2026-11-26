@@ -14,9 +14,23 @@ export interface DrawnText {
   y: number;
 }
 
+/** One `doc.line()` — the only way a PDF test can see a rule, since an underline
+ *  is drawn, not written, and so appears in no text draw at all. `width` is the
+ *  line width in force when it was ruled, which is what separates a word's
+ *  underline (hairline) from a section rule or a letter-pad divider. */
+export interface DrawnRule {
+  page: number;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  width: number;
+}
+
 export interface InstrumentedDoc {
   doc: jsPDF;
   drawnTexts: DrawnText[];
+  drawnRules: DrawnRule[];
 }
 
 /**
@@ -26,13 +40,34 @@ export interface InstrumentedDoc {
  * shape, including the ones jspdf-autotable draws table cells through.
  */
 type TextCall = Parameters<jsPDF["text"]>;
+type LineCall = Parameters<jsPDF["line"]>;
 
 export function createInstrumentedPdf(
   ...args: ConstructorParameters<typeof jsPDF>
 ): InstrumentedDoc {
   const doc = new jsPDF(...args);
   const drawnTexts: DrawnText[] = [];
+  const drawnRules: DrawnRule[] = [];
   const originalText = doc.text.bind(doc);
+  const originalLine = doc.line.bind(doc);
+  const originalLineWidth = doc.setLineWidth.bind(doc);
+  // jsPDF's own default, in the millimetres every test in this repo renders with.
+  let lineWidth = 0.2000249987493747;
+
+  doc.setLineWidth = (w: number): jsPDF => {
+    lineWidth = w;
+    return originalLineWidth(w);
+  };
+
+  doc.line = (...call: LineCall): jsPDF => {
+    const [x1, y1, x2, y2] = call;
+    drawnRules.push({
+      page: doc.getCurrentPageInfo().pageNumber,
+      x1, y1, x2, y2,
+      width: lineWidth,
+    });
+    return originalLine(...call);
+  };
 
   doc.text = (...call: TextCall): jsPDF => {
     const [content, x, y] = call;
@@ -48,7 +83,7 @@ export function createInstrumentedPdf(
     return originalText(...call);
   };
 
-  return { doc, drawnTexts };
+  return { doc, drawnTexts, drawnRules };
 }
 
 /** All text drawn on one page, in draw order. */
@@ -70,4 +105,35 @@ export function getAllText({ drawnTexts }: Pick<InstrumentedDoc, "drawnTexts">):
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export interface DrawnLine {
+  page: number;
+  y: number;
+  text: string;
+}
+
+/**
+ * The draw stream grouped back into the LINES a reader sees.
+ *
+ * Emphasised prose is emitted word by word (`drawInlineMarkdown`), so `drawnTexts`
+ * alone can never answer "what does this line say" — and a test that joins every
+ * draw instead loses where one line ended and the next began, which is the whole
+ * content of a pagination or wrapped-impression assertion. Consecutive draws on the
+ * same page at the same baseline are therefore stitched in draw order, inter-word
+ * space draws included, and each line's whitespace collapsed the same way
+ * `getAllText` collapses the stream.
+ */
+export function getDrawnLines(
+  { drawnTexts }: Pick<InstrumentedDoc, "drawnTexts">,
+): DrawnLine[] {
+  const lines: DrawnLine[] = [];
+  for (const t of drawnTexts) {
+    const last = lines[lines.length - 1];
+    if (last && last.page === t.page && Math.abs(last.y - t.y) < 0.005) last.text += t.text;
+    else lines.push({ page: t.page, y: t.y, text: t.text });
+  }
+  return lines
+    .map((l) => ({ ...l, text: l.text.replace(/\s+/g, " ").trim() }))
+    .filter((l) => l.text !== "");
 }
