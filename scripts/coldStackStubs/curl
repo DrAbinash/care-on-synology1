@@ -1,0 +1,47 @@
+#!/bin/bash
+# Stub `curl` for the recover-cold-stack harness. Three shapes are asked:
+#   --unix-socket … /version   → does the daemon serve?  (exit $daemon.rc)
+#   -w '%{http_code}' …/healthz → is the desk dark?      (prints $healthz.code)
+#   plain GET …/health         → the identity body       (prints $health.body)
+# Logged so a scenario can prove the stub was reached rather than the real curl.
+printf 'curl %s\n' "$*" >> "$CALLS"
+val() { if [ -f "$STATE/$1" ]; then cat "$STATE/$1"; fi; }
+num() { if [ -s "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s' "$2"; fi; }
+
+unix=0; fmt=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --unix-socket) unix=1; shift 2 ;;
+    -w) fmt="${2:-}"; shift 2 ;;
+    --max-time|-o) shift 2 ;;
+    -s|--silent) shift ;;
+    http*|*) url="$1"; shift ;;
+  esac
+done
+
+if [ "$unix" = 1 ]; then
+  exit "$(num daemon.rc 0)"
+fi
+case "$url" in
+  */api/healthz)
+    # healthz.follows_stack=1 makes the ERP answer 200 only once all four containers
+    # are running, so a scenario can test the RECOVERY rather than a fixture that
+    # already claims success. With it off, $healthz.code is the answer, which is how
+    # the 26 Nov pinned-drift state looks: everything Up, /api/healthz still 503.
+    code="$(num healthz.code 503)"
+    if [ "$(num healthz.follows_stack 0)" = 1 ]; then
+      all=1
+      for c in care-db care-redis care-api care-web; do
+        case "$(val "status.$c")" in running*) ;; *) all=0 ;; esac
+      done
+      [ "$all" = 1 ] && code=200
+    fi
+    [ -n "$fmt" ] && printf '%s' "$code"
+    exit "$(num healthz.rc 0)" ;;
+  */api/health)
+    val health.body
+    [ -n "$fmt" ] && printf '%s' "$(num health.code 200)"
+    exit 0 ;;
+esac
+printf 'UNSTUBBED curl url: %s\n' "$url" >&2
+exit 1
