@@ -30,6 +30,7 @@ import {
   type TranscriptionSession, type VoiceProviderKind, type VoiceSettings, type TranscribeCapabilities,
 } from "@/lib/voiceTranscription";
 import { normalizeRadiologyDictation } from "@/lib/voiceDictationNormalize";
+import type { VoicePolishOutcome } from "@/lib/voiceDictationPolish";
 
 export type VoiceAuditOutcome = "executed" | "cancelled" | "rejected";
 
@@ -49,6 +50,9 @@ export interface VoicePending {
   editableText: string | null;
   /** Un-normalized engine transcript for the active dictation session. */
   rawTranscript?: string | null;
+  /** Set when the dictated text went through the optional AI cleanup pass, so
+   *  the preview can say which engine touched it and whether it left the clinic. */
+  polish?: VoicePolishOutcome | null;
 }
 
 export interface UseVoiceSessionOptions {
@@ -65,8 +69,11 @@ export interface UseVoiceSessionOptions {
   /**
    * Optional polish for dictation text. Prefer deterministic normalization
    * only — do NOT wire an autonomous rewriting model here for clinical safety.
+   * The caller owns the guard rails this implies: a conservative endpoint-side
+   * safety gate, and a deadline short enough that a slow local model degrades
+   * to the deterministic text instead of stalling the preview.
    */
-  cleanupDictation?: (raw: string) => Promise<string>;
+  cleanupDictation?: (raw: string) => Promise<VoicePolishOutcome>;
 }
 
 export type VoicePhase = "idle" | "requesting-permission" | "listening" | "processing";
@@ -131,6 +138,10 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
   const sessionRef = useRef<TranscriptionSession | null>(null);
   const nonceRef = useRef(0);
   const bindingRef = useRef<VoiceCaptureBinding>({ studyId: null, nonce: 0 });
+  /** Supersedes an in-flight AI cleanup the way nonceRef supersedes a capture:
+   *  bumped by every new dictation, by Cancel and by a fresh recording, so a slow
+   *  model can never drop its answer into a preview the operator has moved on from. */
+  const dictationSeqRef = useRef(0);
 
   const auditIfNeeded = useCallback((parse: ParsedVoiceCommand, outcome: VoiceAuditOutcome) => {
     if (!shouldAuditVoiceCommand(parse.intent)) return;
@@ -207,6 +218,67 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     executeNow(parse);
   }, [executeNow, auditIfNeeded, confirmPending]);
 
+  /**
+   * THE dictation door. Both capture paths — the field microphone's single
+   * utterance and the hands-free stream — come through here, so a clinic that
+   * turns the optional AI cleanup on cannot get polished text from one button and
+   * raw text from the other. Deterministic normalisation always runs; the cleanup
+   * is an overlay that may only replace the text when it really polished.
+   *
+   * `capture` distinguishes the two only in what happens to the meter: a single
+   * utterance ends the recording (idle), hands-free keeps listening.
+   */
+  const previewDictation = useCallback((transcript: string, capture: "single" | "handsfree") => {
+    const current = optsRef.current;
+    const { rawTranscript, normalizedTranscript } = normalizeRadiologyDictation(transcript);
+    const baseText = normalizeDictationText(normalizedTranscript, { autoPunctuation: current.settings.autoPunctuation });
+    const seq = ++dictationSeqRef.current;
+    const open = (text: string, polishOutcome: VoicePolishOutcome | null = null) => {
+      if (seq !== dictationSeqRef.current) return;
+      const parse: ParsedVoiceCommand = {
+        rawTranscript,
+        normalizedTranscript: text,
+        intent: { type: "dictate", target: dictationTargetRef.current, mode: "append", text },
+        parameters: { text },
+        confidenceBand: "CLEAR",
+        alternatives: [],
+        parseErrors: [],
+      };
+      setPending({
+        parse,
+        verdict: evaluateVoiceCommand(parse, current.getContext()),
+        editableText: text,
+        rawTranscript,
+        polish: polishOutcome,
+      });
+      setFeedback(null);
+      if (capture === "single") setPhase("idle");
+    };
+    const polish = current.cleanupDictation;
+    if (!polish) { open(baseText); return; }
+    if (capture === "single") setPhase("processing");
+    setFeedback("Cleaning dictation…");
+    // A cleanup that THROWS synchronously (not just one that rejects) must not
+    // take the dictated sentence with it, so the call itself is inside the guard.
+    let request: Promise<VoicePolishOutcome>;
+    try {
+      request = Promise.resolve(polish(baseText));
+    } catch {
+      open(baseText);
+      return;
+    }
+    void request
+      // Only a REAL polish may replace the deterministic text. On a refusal
+      // the endpoint answers with its own normalizer, which knows nothing of
+      // CARE's house spellings or unit table — taking it would silently undo
+      // normalizeRadiologyDictation for the one utterance that failed a gate.
+      .then((outcome) => open(
+        outcome?.polished && (outcome.text || "").trim() ? outcome.text.trim() : baseText,
+        outcome ?? null,
+      ))
+      .catch(() => open(baseText));
+  }, []);
+
   const handleFinalTranscript = useCallback((transcript: string, providerConfidence: number | null, bound: VoiceCaptureBinding) => {
     setInterim("");
     setCaptureTrigger(null);
@@ -236,38 +308,12 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
       }
       // Dictation mode: whole utterance → deterministic normalize → editable preview.
       // NEVER auto-submit. Optional cleanupDictation must stay conservative (no AI rewrite).
-      const { rawTranscript, normalizedTranscript } = normalizeRadiologyDictation(transcript);
-      const baseText = normalizeDictationText(normalizedTranscript, { autoPunctuation: current.settings.autoPunctuation });
-      const openDictationPreview = (text: string) => {
-        const parse: ParsedVoiceCommand = {
-          rawTranscript,
-          normalizedTranscript: text,
-          intent: { type: "dictate", target: dictationTargetRef.current, mode: "append", text },
-          parameters: { text },
-          confidenceBand: "CLEAR",
-          alternatives: [],
-          parseErrors: [],
-        };
-        const verdict = evaluateVoiceCommand(parse, current.getContext());
-        setPending({ parse, verdict, editableText: text, rawTranscript });
-        setPhase("idle");
-        setFeedback(null);
-      };
-      const polish = current.cleanupDictation;
-      if (polish) {
-        setPhase("processing");
-        setFeedback("Cleaning dictation…");
-        void polish(baseText)
-          .then((cleaned) => openDictationPreview((cleaned || baseText).trim() || baseText))
-          .catch(() => openDictationPreview(baseText));
-        return;
-      }
-      openDictationPreview(baseText);
+      previewDictation(transcript, "single");
       return;
     }
     setPhase("idle");
     handleParsed(parseVoiceTranscript(transcript, { providerConfidence }));
-  }, [handleParsed]);
+  }, [handleParsed, previewDictation]);
 
   const startListening = useCallback((trigger: "ptt" | "toggle") => {
     // Double-click / rapid Start must never create two recognizers.
@@ -283,6 +329,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     setInterim("");
     setPhase("requesting-permission");
     nonceRef.current += 1;
+    dictationSeqRef.current += 1;
     const bound: VoiceCaptureBinding = { studyId: optsRef.current.studyId ?? null, nonce: nonceRef.current };
     bindingRef.current = bound;
     setCaptureTrigger(trigger);
@@ -372,23 +419,11 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
       return;
     }
     if (modeRef.current === "dictation" && !isVoiceControlCommand(intent)) {
-      const { rawTranscript, normalizedTranscript } = normalizeRadiologyDictation(transcript);
-      const text = normalizeDictationText(normalizedTranscript, { autoPunctuation: current.settings.autoPunctuation });
-      const dictParse: ParsedVoiceCommand = {
-        rawTranscript, normalizedTranscript: text,
-        intent: { type: "dictate", target: dictationTargetRef.current, mode: "append", text },
-        parameters: { text }, confidenceBand: "CLEAR", alternatives: [], parseErrors: [],
-      };
-      setPending({
-        parse: dictParse,
-        verdict: evaluateVoiceCommand(dictParse, current.getContext()),
-        editableText: text,
-        rawTranscript,
-      });
+      previewDictation(transcript, "handsfree");
       return;
     }
     handleParsed(parse);
-  }, [handleParsed, confirmPending, auditIfNeeded]);
+  }, [handleParsed, confirmPending, auditIfNeeded, previewDictation]);
 
   const startHandsFree = useCallback(() => {
     if (!handsFreeCapable || !providerKind || sessionRef.current) return;
@@ -397,6 +432,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     setFeedback("✓ Hands-free on — say “go to sleep” to pause, “cancel” to exit");
     setLastTranscript("");
     nonceRef.current += 1;
+    dictationSeqRef.current += 1;
     const bound: VoiceCaptureBinding = { studyId: optsRef.current.studyId ?? null, nonce: nonceRef.current };
     bindingRef.current = bound;
     asleepRef.current = false;
@@ -430,6 +466,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     sessionRef.current?.stop();
     sessionRef.current = null;
     nonceRef.current += 1;
+    dictationSeqRef.current += 1;
     setHandsFree(false);
     setAsleep(false);
     asleepRef.current = false;
@@ -451,6 +488,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     sessionRef.current?.abort();
     sessionRef.current = null;
     nonceRef.current += 1; // any in-flight result is now stale
+    dictationSeqRef.current += 1; // …including an in-flight AI cleanup
     setPhase("idle");
     setInterim("");
     setCaptureTrigger(null);

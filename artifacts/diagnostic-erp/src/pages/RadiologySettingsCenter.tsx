@@ -1807,6 +1807,23 @@ function VoiceSettingsPanel({ settings, upsertSetting, isAdmin }: {
             <Label htmlFor="voice-punct" className="text-xs cursor-pointer">Auto punctuation (capitalize + terminal period, spoken “full stop/comma/new line”)</Label>
           </div>
 
+          <div className="sm:col-span-2 space-y-1">
+            <div className="flex items-center gap-2">
+              <Switch id="voice-ai-polish" checked={getRaw("voice_ai_polish_enabled") === "true"} disabled={!isAdmin}
+                onCheckedChange={(v) => set("voice_ai_polish_enabled", v ? "true" : "false")} />
+              <Label htmlFor="voice-ai-polish" className="text-xs cursor-pointer">AI cleanup of dictated text</Label>
+            </div>
+            <p className="text-[11px] text-muted-foreground pl-7">
+              Punctuation, formatting and obvious speech-to-text spelling only. A server-side
+              gate refuses any rewrite that moves a number, a side or a negation, and the
+              deterministically-normalised text is used instead. The Reporting Workspace names
+              the engine on every preview, including whether the words left the clinic:
+              the request goes to whichever provider the Model Routing page gives the
+              <strong> dictation polish </strong>task — route it to a local model to keep
+              dictated findings on-premises.
+            </p>
+          </div>
+
           <div className="space-y-1">
             <Label className="text-xs">Transcription provider</Label>
             <select className="w-full h-9 text-sm border rounded-md px-2 bg-background" disabled={!isAdmin}

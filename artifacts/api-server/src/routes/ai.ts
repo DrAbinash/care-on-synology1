@@ -324,13 +324,30 @@ router.post("/transcribe", requireStaffAuth, async (req, res) => {
 // Optional AI dictation polish — OPT-IN and guard-railed. Cleans punctuation /
 // formatting / obvious STT spelling only; a hard safety gate (isPolishSafe)
 // rejects any rewrite that changes a number, laterality, or negation, in which
-// case the deterministically-normalised original is returned. Route the
-// "dictation_polish" task to a LOCAL model to keep PHI on-prem. This endpoint
+// case the deterministically-normalised original is returned. This endpoint
 // never fails the caller — it always returns usable text.
+//
+// Every response also carries `engine` and `reason`, because "the AI rewrote my
+// dictation" is a claim the radiologist can only check if the answer says who
+// did it, whether the text left the clinic, and why a rewrite was refused.
+// `engine` comes from the execution identity (`AiQueryResult.execution`), which
+// is written by the code that opened the socket — not from what this route
+// hoped the task route would resolve to.
+type PolishEngine = { provider: string; model: string | null; locality: "local" | "cloud" };
+type PolishReason = "empty" | "disabled" | "polished" | "safety_gate" | "provider_error";
+
+function describePolishEngine(execution: { provider: string; model: string | null; locality: "local" | "cloud" } | undefined): PolishEngine | null {
+  if (!execution) return null;
+  return { provider: execution.provider, model: execution.model, locality: execution.locality };
+}
+
 router.post("/transcribe/polish", requireStaffAuth, async (req, res) => {
   const b = (req.body ?? {}) as Record<string, unknown>;
   const input = typeof b.text === "string" ? b.text : "";
-  if (!input.trim()) { res.json({ text: "", polished: false }); return; }
+  if (!input.trim()) {
+    res.json({ text: "", polished: false, engine: null, reason: "empty" });
+    return;
+  }
 
   // Deterministic normalisation always applies (safe). The AI pass is opt-in.
   const normalized = normalizeDictation(input);
@@ -344,21 +361,30 @@ router.post("/transcribe/polish", requireStaffAuth, async (req, res) => {
     enabled = rows.find((r) => r.key === "voice_ai_polish_enabled")?.value?.trim() === "true";
   } catch { /* settings unreadable → stay disabled */ }
 
-  if (!enabled) { res.json({ text: normalized, polished: false }); return; }
+  if (!enabled) {
+    res.json({ text: normalized, polished: false, engine: null, reason: "disabled" });
+    return;
+  }
 
   try {
     const prompt = `${PROMPT_DICTATION_POLISH}\n\nDictation:\n"""\n${normalized}\n"""`;
-    const aiText = await legacyAiGenerate("dictation_polish", prompt, { maxTokens: 1024 });
-    const cleaned = normalizeDictation(aiText.replace(/^"""/, "").replace(/"""$/, "").trim());
+    const result = await generateAiForTask("dictation_polish", prompt, [], { maxTokens: 1024 });
+    const engine = describePolishEngine(result.execution);
+    if (!result.success) {
+      req.log?.warn({ err: result.error }, "dictation polish failed — returning normalized original");
+      res.json({ text: normalized, polished: false, engine, reason: "provider_error" });
+      return;
+    }
+    const cleaned = normalizeDictation(result.text.replace(/^"""/, "").replace(/"""$/, "").trim());
     if (isPolishSafe(normalized, cleaned)) {
-      res.json({ text: cleaned, polished: true });
+      res.json({ text: cleaned, polished: true, engine, reason: "polished" });
     } else {
       req.log?.warn("dictation polish rejected by safety gate — returning normalized original");
-      res.json({ text: normalized, polished: false });
+      res.json({ text: normalized, polished: false, engine, reason: "safety_gate" });
     }
   } catch (err: unknown) {
     req.log?.warn({ err }, "dictation polish failed — returning normalized original");
-    res.json({ text: normalized, polished: false });
+    res.json({ text: normalized, polished: false, engine: null, reason: "provider_error" });
   }
 });
 
