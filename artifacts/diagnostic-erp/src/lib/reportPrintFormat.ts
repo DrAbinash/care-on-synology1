@@ -32,6 +32,16 @@
  * moves 3 px a press into every door, and the two disagreed whenever they were set
  * apart. The clinic-level choice still lives in report preferences and is still what
  * `Settings` means; the per-report choice is here alone.
+ *
+ * CORRECTION to the paragraph above, found while wiring the fallback to this
+ * pathway (#1481) and stated here because the claim was published in #1480: the
+ * chip did NOT reach the .docx. The Word parser walks the DOM by tag and class
+ * (`parseReportHtmlToBlocks` / `parseInlineHtml` in `radiologyReportWordExport.ts`)
+ * and never reads an inline `style` attribute, so a gap that lived only in CSS was
+ * invisible to it — the sheet was sized by `wordGapTwips` from these steps, not by
+ * whatever the fallback HTML said. The chip's reach was the fallback preview alone:
+ * the on-screen document when the server render is unavailable. Everything else in
+ * the paragraph stands, including the reason it was removed.
  */
 
 export type PrintFormatAdjustment = { fontSizeSteps: number; spacingSteps: number };
@@ -306,4 +316,81 @@ export function pdfBodySizePt(
 export function pdfGapMm(baseMm: number, a: PrintFormatAdjustment | null | undefined): number {
   if (!hasPrintFormatAdjustment(a)) return baseMm;
   return Math.max(0, baseMm + (a as PrintFormatAdjustment).spacingSteps * MM_PER_SPACING_STEP);
+}
+
+/**
+ * The same steps again, this time in the units of the one CSS door that is not the
+ * server: the client fallback preview.
+ *
+ * WHY THIS EXISTS. `buildPreviewHtml` (radiologyReportPreviewHtml.ts) is the
+ * document the workspace draws when the server render is unavailable, and before
+ * #1481 it sized its prose from a literal `13pt` and its gaps from a binary clinic
+ * preference (`sectionSpacing` — 10 px/12 px spaced, 2 px/4 px compact). Neither
+ * number read these steps, so the press that grew the server preview left this one
+ * untouched: on the degraded path — the path a workstation is actually on when the
+ * API is unreachable — Font and Spacing were dead controls again, which is the
+ * exact defect this module was written to close. This makes it the fifth door on
+ * the same pathway instead of a sixth size system.
+ *
+ * The rates are the SERVER's, read off `institutionalReportStyle.ts`
+ * (`FONT_STEP_PX` 1, `GAP_STEP_PX` 3, `SECTION_GAP_STEP_PX` 4, `LINE_HEIGHT_STEP`
+ * 0.05) rather than re-derived, because this door renders CSS the way the server
+ * does and must not answer to a second arithmetic. They are restated here as
+ * constants rather than imported: the ERP package cannot import from `@workspace/api-server`,
+ * and a pinned test asserts the two agree.
+ *
+ * NOT FLOORED, unlike the Word and PDF doors. A CSS margin may legitimately go
+ * negative and the server lets it (its 8 px line-gap base at Spacing −4 emits
+ * −4 px); flooring here would make the fallback stop moving at the very press where
+ * the page keeps moving, which is the disagreement this pathway exists to remove.
+ *
+ * The BASES still differ and that is correct: this door's prose is a literal 13 pt
+ * while the letter-pad's is the clinic's Style tier (9/10/11 pt), so `Settings` is
+ * not the same number on the two — the doctrine behind the picker's delta labels.
+ * What is identical is how far the prose and the air move per press, which is what
+ * the radiologist is using.
+ */
+
+const CSS_PX_PER_SPACING_STEP = 3;
+const CSS_PX_PER_SECTION_SPACING_STEP = 4;
+const CSS_LINE_HEIGHT_PER_SPACING_STEP = 0.05;
+
+/** The stepped prose size as a CSS value. At no steps this returns the door's own
+ *  literal untouched, which is what keeps a report nobody resized byte-identical.
+ *  The sign is written out (`- 2px`, not `+-2px`), matching the server's rule. */
+export function cssBodyFontSize(
+  a: PrintFormatAdjustment | null | undefined,
+  basePt: number,
+): string {
+  if (!hasPrintFormatAdjustment(a)) return `${basePt}pt`;
+  const steps = (a as PrintFormatAdjustment).fontSizeSteps;
+  if (!steps) return `${basePt}pt`;
+  return `calc(${basePt}pt ${steps > 0 ? "+" : "-"} ${Math.abs(steps)}px)`;
+}
+
+/** A block gap in px — the 3 px line rate, added to this door's own base. */
+export function cssGapPx(basePx: number, a: PrintFormatAdjustment | null | undefined): number {
+  if (!hasPrintFormatAdjustment(a)) return basePx;
+  return basePx + (a as PrintFormatAdjustment).spacingSteps * CSS_PX_PER_SPACING_STEP;
+}
+
+/** The 4 px section rate — the air above a heading that starts a new section. */
+export function cssSectionGapPx(
+  basePx: number,
+  a: PrintFormatAdjustment | null | undefined,
+): number {
+  if (!hasPrintFormatAdjustment(a)) return basePx;
+  return basePx + (a as PrintFormatAdjustment).spacingSteps * CSS_PX_PER_SECTION_SPACING_STEP;
+}
+
+/** The line advance, stepped the way the server steps it. Stated as a unitless
+ *  ratio string because that is how both doors write it into CSS. */
+export function cssLineHeight(
+  baseRatio: number,
+  a: PrintFormatAdjustment | null | undefined,
+): string {
+  if (!hasPrintFormatAdjustment(a)) return String(baseRatio);
+  const steps = (a as PrintFormatAdjustment).spacingSteps;
+  if (!steps) return String(baseRatio);
+  return (baseRatio + steps * CSS_LINE_HEIGHT_PER_SPACING_STEP).toFixed(2);
 }

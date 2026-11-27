@@ -22,6 +22,13 @@ import { parseFindingsDocument } from "./findingsDocument";
 import { findingsMapToText } from "./findingsMapText";
 import { isAbnormalFindingsLine } from "./abnormalEmphasis";
 import {
+  cssBodyFontSize,
+  cssGapPx,
+  cssLineHeight,
+  cssSectionGapPx,
+  type PrintFormatAdjustment,
+} from "./reportPrintFormat";
+import {
   RADIOLOGY_CLOSING_STATEMENT,
   RADIOLOGY_CLOSING_STATEMENT_CLASS,
   containsRadiologyClosingStatement,
@@ -109,6 +116,15 @@ export type BuildPreviewHtmlOpts = {
   }>;
   headingCase?: ReportHeadingCase;
   sectionSpacing?: ReportSectionSpacing;
+  /**
+   * The radiologist's per-report ± steps — the same two numbers that go on the
+   * print URL, freeze into the signed artifact and size the .docx and the draft
+   * PDF. `sectionSpacing` above is the clinic's Style-level base; this is the
+   * deviation from it, and it is added on top rather than replacing it, so a
+   * report on the compact setting stays compact at +2 and a report nobody resized
+   * renders byte-identically to before. Absent (or both zero) means no deviation.
+   */
+  printFormat?: PrintFormatAdjustment | null;
   impressionStyle?: ReportImpressionStyle;
   /** Radiologist name + degree for editor preview only (PDF uses print settings). */
   signerLine?: string;
@@ -309,12 +325,33 @@ function renderFindingsTableHtml(header: string[], rows: string[][]): string {
   return `<table class="findings-table" style="border-collapse:collapse;width:100%;font-size:11px;margin:6px 0 12px;"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
+/** This surface's own typography base, carried over verbatim from the literals the
+ *  fallback has always drawn (`font-size:13pt` prose, `line-height:1.6`). It is NOT
+ *  the letter-pad's base — that one is the clinic's Style tier, 9/10/11 pt — so a
+ *  report reads at a different absolute size on the degraded path than it will on
+ *  the server page. The ± steps are deliberately expressed as a delta rather than
+ *  as an absolute for exactly that reason: the movement is identical on both doors,
+ *  the starting point is this door's own business. */
+const FALLBACK_PROSE_BASE_PT = 13;
+const FALLBACK_LINE_HEIGHT_BASE = 1.6;
+
 /** Build the same HTML the Preview pane and Word export use. */
 export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
   const hc = opts.headingCase ?? "all_caps";
   const ss = opts.sectionSpacing ?? "spaced";
-  const sp = ss === "compact" ? "2px" : "10px";
-  const sp2 = ss === "compact" ? "4px" : "12px";
+  /**
+   * Two numbers per axis, in this order and for a reason: the clinic's own
+   * preference sets the BASE (the same `spaced`/`compact` pair this surface has
+   * always used), and the ± pathway steps from it at the server's rates — 3 px a
+   * press on the line gap, 4 px on the section gap, 1 px of prose. `cssGapPx` and
+   * its siblings return the base untouched when nothing was pressed, so the
+   * report nobody resized is byte-for-byte the HTML this function built before.
+   */
+  const format = opts.printFormat;
+  const sp = `${cssGapPx(ss === "compact" ? 2 : 10, format)}px`;
+  const sp2 = `${cssSectionGapPx(ss === "compact" ? 4 : 12, format)}px`;
+  const proseCss = cssBodyFontSize(format, FALLBACK_PROSE_BASE_PT);
+  const lineHeightCss = cssLineHeight(FALLBACK_LINE_HEIGHT_BASE, format);
 
   const demography: ReportDemography = {
     patientName: opts.patientName,
@@ -446,15 +483,24 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
     ? `<div class="draft-watermark" aria-hidden="true" style="position:fixed;top:42%;left:0;right:0;text-align:center;transform:rotate(-28deg);font-size:64px;font-weight:900;color:rgba(30,64,175,0.12);letter-spacing:6px;z-index:9998;pointer-events:none;">DRAFT — NOT SIGNED</div>`
     : "";
 
-  return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:13pt;line-height:1.6;color:#111;width:100%;margin:0 auto;">
+  // What steps and what holds, and it is the server's own list rather than a new
+  // one: measured 27 Nov on the letter-pad surface across the whole ±4 range, Font
+  // lands on the BODY prose only — section headings (12 px), the study title
+  // (16 px), the measurements table (11 px), the closing line (11 px), the
+  // signature block (10 px) and the captions are flat. So here the four prose
+  // sites above take `proseCss` and the 14 pt headings, the 16 pt study title, the
+  // 11 pt closing line and the 13 pt signer line keep their size through the same
+  // press. `margin:18px 0 0` on the signer is that same ruling: the measured
+  // letter-pad signature block does not step, so neither does this one.
+  return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:${proseCss};line-height:${lineHeightCss};color:#111;width:100%;margin:0 auto;">
     ${draftWatermarkHtml}
     ${provenanceLegend}
     ${headerHtml}
     <hr style="border:none;border-top:2.2px solid #000;border-bottom:0.9px solid #000;height:3.2px;margin:8px 0;" />
     <h2 style="text-align:center;text-decoration:underline;font-size:16pt;margin:10px 0;break-after:avoid-page;page-break-after:avoid;"><strong>${escHtml(opts.studyName)}</strong></h2>
     <h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Technique", hc)}</u></h3>
-    <p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.technique, escHtml)}</p>
-    ${opts.clinicalHistory ? `<h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Clinical History", hc)}</u></h3><p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.clinicalHistory, escHtml)}</p>` : ""}
+    <p style="margin:0 0 ${sp};font-size:${proseCss};">${inlineEmphasisHtml(opts.technique, escHtml)}</p>
+    ${opts.clinicalHistory ? `<h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Clinical History", hc)}</u></h3><p style="margin:0 0 ${sp};font-size:${proseCss};">${inlineEmphasisHtml(opts.clinicalHistory, escHtml)}</p>` : ""}
     <hr style="border:none;border-top:2px solid #000;margin:8px 0;" />
     <h3 style="${hStyle(`${sp} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Findings / Observation", hc)}</u></h3>
     ${findingsHtml}
@@ -462,7 +508,7 @@ export function buildPreviewHtml(opts: BuildPreviewHtmlOpts): string {
     <h3 style="${hStyle(`${sp2} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Impression", hc)}</u></h3>
     ${impressionHtml}
     ${opts.recommendation?.trim() ? `<h3 style="${hStyle(`${sp2} 0 ${sp}`)}font-size:14pt;"><u>${fmtHeading("Recommendation", hc)}</u></h3>
-    <p style="margin:0 0 ${sp};font-size:13pt;">${inlineEmphasisHtml(opts.recommendation.trim(), escHtml)}</p>` : ""}
+    <p style="margin:0 0 ${sp};font-size:${proseCss};">${inlineEmphasisHtml(opts.recommendation.trim(), escHtml)}</p>` : ""}
     <hr style="border:none;border-top:1px solid #999;margin:${sp2} 0 4px;" />
     <p class="${RADIOLOGY_CLOSING_STATEMENT_CLASS}" style="font-size:11pt;color:#666;font-style:italic;margin:0;">${escHtml(closingFooterText)}</p>
     ${opts.signerLine ? `<p style="text-align:right;margin:18px 0 0;font-size:13pt;"><strong>${escHtml(opts.signerLine)}</strong></p>` : ""}
