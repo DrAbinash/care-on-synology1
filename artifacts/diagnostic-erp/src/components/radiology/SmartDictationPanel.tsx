@@ -130,6 +130,13 @@ export default function SmartDictationPanel({
    */
   const wordsAwaitingApply = vm.hasPending || Boolean(vm.staged.trim());
 
+  // Each arm names the recovery that is actually on screen. Telling him to
+  // "Apply" while the words are only STAGED points at a button the panel has
+  // not drawn yet — the Apply appears after Compose.
+  const handoverBlockMessage = vm.hasPending
+    ? "Apply or discard the pending dictation first — the AI drafts from the report as saved, not from words still waiting for Apply."
+    : "Compose or clear the words you are still dictating first — the AI drafts from the report as saved, and these are not in it yet.";
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full sm:max-w-[460px] p-0 flex flex-col" data-testid="smart-dictation-panel">
@@ -353,7 +360,7 @@ export default function SmartDictationPanel({
                 disabled={wordsAwaitingApply}
                 title={
                   wordsAwaitingApply
-                    ? "Apply or discard the pending dictation first — the AI drafts from the report as saved, not from words still waiting for Apply."
+                    ? handoverBlockMessage
                     : "Send the report, with these dictated sentences in it, to the AI Composer. Words only: no key images are transmitted. Nothing changes until you review and apply the draft."
                 }
                 onClick={() => void onDraftWithAi()}

@@ -9,12 +9,13 @@
  * store, and the handover button calls the real `reportComposer.enqueue`, so the
  * body captured below is the body the Composer would send.
  *
- * Three questions, three tests:
+ * Three questions, four tests:
  *   1. Does the button render after an Apply, and does the handover carry the
  *      dictated sentences as WORDS ONLY (FULL_REPORT / TEXT_ONLY / empty
  *      selection / no image consent)?
  *   2. Does a refused enqueue keep the Sheet — and the words — on screen?
- *   3. Do words still awaiting Apply disable the button?
+ *   3 & 4. Do words still awaiting Apply disable the button, and does each arm
+ *      name the recovery that actually exists for it?
  * Screenshots land in tmp/voice-handover.
  */
 import { test, expect, type Page, type BrowserContext } from "@playwright/test";
@@ -195,8 +196,31 @@ test("3 · words awaiting Apply disable the handover", async ({ page }) => {
   const button = page.getByTestId("smart-dictation-draft-ai");
   await expect(button).toBeVisible();
   await expect(button).toBeDisabled();
-  expect(await button.getAttribute("title")).toContain("Apply or discard the pending dictation first");
+  // Staged words have no Apply to press yet, so the refusal must name the
+  // controls that DO exist on the staged strip: Compose, or clear.
+  expect(await button.getAttribute("title")).toContain("Compose or clear");
   expect(rig.enqueues, "disabled must mean no request").toHaveLength(0);
   console.log(JSON.stringify({ test: "3", title: await button.getAttribute("title") }));
   await page.screenshot({ path: `${SHOTS}/3-pending-disabled.png` });
+});
+
+test("4 · the composed-preview arm names Apply, the control that exists for it", async ({ page }) => {
+  const rig = await handoverRig(page.context());
+  await openWorkspace(page);
+  await dictateAndApply(page);
+
+  // Second sentence, COMPOSED but not applied: a preview is on screen, so the
+  // refusal must point at Apply — not at the staged strip's clear.
+  await page.getByTestId("smart-dictation-input").fill("There is also mild global atrophy.");
+  await page.getByTestId("smart-dictation-send").click();
+  await page.getByTestId("smart-dictation-compose").click();
+  await expect(page.getByTestId("smart-dictation-preview")).toBeVisible();
+
+  const button = page.getByTestId("smart-dictation-draft-ai");
+  await expect(button).toBeDisabled();
+  const title = await button.getAttribute("title");
+  expect(title).toContain("Apply or discard the pending dictation first");
+  expect(rig.enqueues).toHaveLength(0);
+  console.log(JSON.stringify({ test: "4", title }));
+  await page.screenshot({ path: `${SHOTS}/4-composed-preview-arm.png` });
 });

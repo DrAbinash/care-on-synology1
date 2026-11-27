@@ -383,7 +383,17 @@ describe("voice → Composer AI handover (source contract)", () => {
     expect(block).toMatch(/no key images are transmitted/i);
     // It must not claim the AI writes the report — the tracked-change review does.
     expect(block).toMatch(/Nothing changes until you review/i);
-    // The disabled arm says what to do about it, not just "unavailable".
-    expect(block).toMatch(/Apply or discard the pending dictation first/);
+    // The disabled arm says what to do about it, not just "unavailable" — and
+    // it is a DERIVED message now, so pin both arms where they are written.
+    // Each must name a control the panel actually draws for that state: a
+    // message that tells him to "Apply" while his words are only STAGED points
+    // at a button that does not exist yet.
+    expect(block).toContain("handoverBlockMessage");
+    expect(panel).toMatch(
+      /vm\.hasPending\r?\n\s*\?\s*"Apply or discard the pending dictation first/,
+    );
+    expect(panel).toMatch(/Compose or clear the words you are still dictating first/);
+    expect(panel).toContain('data-testid="smart-dictation-staged-clear"');
+    expect(panel).toContain('data-testid="smart-dictation-compose"');
   });
 });
