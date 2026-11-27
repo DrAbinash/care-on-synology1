@@ -17,6 +17,21 @@
  * global settings or other reports". An absolute choice would have to be persisted
  * somewhere to survive a reload, and the only place it was persisted before was one
  * localStorage key shared by every report on the workstation.
+ *
+ * ONE PATHWAY. As of 27 Nov these two numbers are the only way a size is chosen for
+ * a report, from one control, on every door. What was removed to make that true:
+ * the preview toolbar's "Spaced/Compact" chip. It sat beside the Spacing stepper and
+ * meant the same thing — how much air is between the sections — while travelling on a
+ * completely separate channel: a `sectionSpacing` React state in the workspace,
+ * hydrated from report preferences on mount, passed ONLY to the client
+ * `buildPreviewHtml` fallback (the preview when the server render is unavailable, and
+ * the .docx built from that same fallback HTML). It was never put on the print URL and
+ * never persisted — the preferences PUT that runs from this screen resends the value
+ * it read. So it was a second, per-report gap axis — one binary 8 px jump (10 px →
+ * 2 px between sections) on the degraded path only — while the real Spacing stepper
+ * moves 3 px a press into every door, and the two disagreed whenever they were set
+ * apart. The clinic-level choice still lives in report preferences and is still what
+ * `Settings` means; the per-report choice is here alone.
  */
 
 export type PrintFormatAdjustment = { fontSizeSteps: number; spacingSteps: number };
@@ -43,6 +58,60 @@ export function adjustPrintFormat(
   }
   return { ...current, spacingSteps: clampStep(current.spacingSteps + delta) };
 }
+
+/**
+ * The absolute form of the same write: the picker sends the step it shows, the
+ * ± control sends a delta. Both land in the same field, under the same clamp,
+ * in the same stored shape — which is the whole point. The doors read
+ * `fontSizeSteps`/`spacingSteps` and nothing else, so a choice made in the
+ * picker reaches the preview URL, the printed page, the frozen signed artifact,
+ * the .docx and the draft PDF exactly as a stepper press does.
+ */
+export function setPrintFormatStep(
+  current: PrintFormatAdjustment,
+  field: FormatField,
+  value: number,
+): PrintFormatAdjustment {
+  if (field === "fontSize") {
+    return { ...current, fontSizeSteps: clampStep(value) };
+  }
+  return { ...current, spacingSteps: clampStep(value) };
+}
+
+/**
+ * One font step is one CSS px of prose. Measured 27 Nov in Chromium on the
+ * letter-pad body text across the whole range (`13.33px → 17.33px` at +4), and
+ * restated per door by the helpers below (1 px = 0.75 pt = 1.5 Word half-points).
+ *
+ * Exported for the picker's labels, and exported as a DELTA rather than an
+ * absolute point size on purpose: each door adds this to its own base — the print
+ * page's prose, the .docx's 12 pt and the PDF's Style tier are not the same number
+ * at zero steps, and they are the clinic's business, not this control's. A picker
+ * that printed "11 pt" would be true on one door and a lie on the other three.
+ * What IS identical on all four is how far the prose moves when it says +2.
+ */
+export const CSS_PX_PER_FONT_STEP = 1;
+
+export type PrintFormatChoice = { steps: number; label: string; description: string };
+
+function sizeChoice(steps: number): PrintFormatChoice {
+  if (steps === 0) {
+    return { steps, label: "Settings", description: "the size the clinic's Style settings give" };
+  }
+  const px = Math.abs(steps) * CSS_PX_PER_FONT_STEP;
+  return {
+    steps,
+    label: steps > 0 ? `+${steps}` : `${steps}`,
+    description: `${px} px ${steps > 0 ? "larger" : "smaller"} prose than the clinic's Style setting`,
+  };
+}
+
+/** Every size the doors will accept, smallest first. `0` is labelled "Settings"
+ *  because that is what it means — no deviation — not a size of its own. */
+export const FONT_SIZE_CHOICES: readonly PrintFormatChoice[] = Array.from(
+  { length: MAX_PRINT_FORMAT_STEPS * 2 + 1 },
+  (_, i) => sizeChoice(i - MAX_PRINT_FORMAT_STEPS),
+);
 
 export function hasPrintFormatAdjustment(a: PrintFormatAdjustment | null | undefined): boolean {
   return !!a && (a.fontSizeSteps !== 0 || a.spacingSteps !== 0);

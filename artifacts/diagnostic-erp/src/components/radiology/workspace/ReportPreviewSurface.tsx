@@ -63,11 +63,10 @@ export function ReportPreviewSurface({
     printingLikeFinal,
     reportLayout,
     saveDraft,
-    sectionSpacing,
     setHeadingCase,
     setImpressionStyle,
+    setPrintFormat,
     setPreviewLayoutOverride,
-    setSectionSpacing,
     setShowLetterpadHeader,
     showLetterpadHeader,
     stepPrintFormat,
@@ -86,8 +85,6 @@ export function ReportPreviewSurface({
       onLayoutChange={setPreviewLayoutOverride}
       headingCase={headingCase}
       onHeadingCaseChange={setHeadingCase}
-      sectionSpacing={sectionSpacing}
-      onSectionSpacingChange={setSectionSpacing}
       impressionStyle={impressionStyle}
       onImpressionStyleChange={setImpressionStyle}
       onExportWord={handleExportWord}
@@ -106,6 +103,7 @@ export function ReportPreviewSurface({
       printFormat={printFormat}
       printFormatLocked={printFormatLocked}
       onPrintFormatStep={stepPrintFormat}
+      onPrintFormatSet={setPrintFormat}
       livePrintBodyHtml={livePrintBodyHtml}
       findingsText={findingsText}
       impressionText={impressionText}
