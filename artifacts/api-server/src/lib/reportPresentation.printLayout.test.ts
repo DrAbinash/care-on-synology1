@@ -19,6 +19,7 @@ import {
   type ReportKeyImageModel,
 } from "./reportPresentation";
 import { buildLetterheadScaleCss } from "./reportLetterheadScale";
+import { buildReportSurfaceCss } from "./institutionalReportStyle";
 
 /**
  * Same lookup as tests/helpers/resolveTestArtifactDir.
@@ -178,6 +179,103 @@ const ARHAN_BODY = `<p><strong>CLINICAL HISTORY:</strong> LOC ?Convulsions</p>
 <p>2. On FLAIR, the central core is hypointense, consistent with fluid-filled content with surrounding gross hyperintensity.</p>
 <p>3. Post-gadolinium sequences demonstrate a distinct, regular peripheral ring enhancement surrounding the non-enhancing core.</p>
 <p><strong>RECOMMENDATION:</strong> FOLLOW UP SCAN IF CLINICALLY INDICATED. Clinical correlation advised.</p>`;
+
+/**
+ * A QR with real pixels and a real footprint. The verification block is a 50×50
+ * image, and a broken/empty `src` can collapse to a box that costs no height at
+ * all — which would make the page-count comparison below pass for the wrong
+ * reason. Generated, not committed, so no fixture can drift.
+ */
+async function qrStubDataUrl(): Promise<string> {
+  const modules = 21;
+  const cell = 2;
+  let cells = "";
+  for (let r = 0; r < modules; r++) {
+    for (let c = 0; c < modules; c++) {
+      const finder =
+        (r < 7 && c < 7) || (r < 7 && c >= modules - 7) || (r >= modules - 7 && c < 7);
+      const dark = finder || (r * 7 + c * 11 + ((r * c) % 5)) % 3 === 0;
+      if (dark) {
+        cells += `<rect x="${c * cell}" y="${r * cell}" width="${cell}" height="${cell}" fill="#000"/>`;
+      }
+    }
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${modules * cell}" height="${modules * cell}">
+    <rect width="${modules * cell}" height="${modules * cell}" fill="#fff"/>${cells}</svg>`;
+  const buf = await sharp(Buffer.from(svg)).png().toBuffer();
+  return `data:image/png;base64,${buf.toString("base64")}`;
+}
+
+type VerifyGeo = {
+  qr: PrintBox | null;
+  sig: PrintBox | null;
+  qrInsideFooterBand: boolean;
+  sheetHeightPx: number;
+};
+
+function measureVerifyRow(): VerifyGeo {
+  const doc = (globalThis as unknown as {
+    document: {
+      querySelector: (sel: string) => {
+        getBoundingClientRect: () => PrintBox;
+        closest: (sel: string) => unknown;
+      } | null;
+    };
+  }).document;
+  const box = (sel: string): PrintBox | null => {
+    const el = doc.querySelector(sel);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  };
+  const qrEl = doc.querySelector(".letterpad .qr-block");
+  return {
+    qr: box(".letterpad .qr-block"),
+    sig: box(".letterpad .sigs"),
+    qrInsideFooterBand: Boolean(qrEl && qrEl.closest(".letterpad-footer-block")),
+    sheetHeightPx: box(".letterpad-sheet")?.height ?? 0,
+  };
+}
+
+/**
+ * A signed three-image screening MRI on the CARE letter-pad — the shape the
+ * clinic prints when it hands a report over the counter. Synthetic identity:
+ * nothing here is a real patient, and the geometry is what is being pinned.
+ */
+const SCREENING_BODY = `<p><strong>CLINICAL HISTORY:</strong> Headache for three months. No loss of consciousness. Neurologically intact on examination.</p>
+<p><strong>TECHNIQUE:</strong> Multiplanar, multisequence MRI of the brain performed on a 1.5 T scanner. Sagittal T1, axial T2, axial FLAIR, axial DWI with ADC map, and coronal T2 sequences obtained. No contrast was administered.</p>
+<p><strong>FINDINGS:</strong> The brain parenchyma shows normal signal intensity and morphology throughout. The grey-white matter differentiation is preserved. The ventricular system, including the lateral, third and fourth ventricles, is normal in size, shape and position, with no evidence of hydrocephalus. The midline structures are central, with no shift.</p>
+<p>The cerebellar hemispheres and the brainstem are normal in signal and contour. The internal auditory canals are unremarkable bilaterally. The cavernous sinuses and the visual pathways are normal. There is no intra-axial or extra-axial focal lesion. No haemorrhage, no restricted diffusion and no abnormal enhancement.</p>
+<p>The paranasal sinuses included in the field of view are clear. The orbits are normal. The visualised skull base and the scalp are unremarkable. The dural venous sinuses are patent.</p>
+<p><strong>IMPRESSION:</strong> Normal MRI study of the brain. No evidence of a mass lesion, infarct or hydrocephalus on the sequences obtained. Clinical correlation is advised.</p>`;
+
+function screeningModel(
+  images: ReportKeyImageModel[],
+  qrDataUrl: string | null,
+): ReportDocumentModel {
+  return {
+    reportNumber: "RPT-QRPIN-0001",
+    studyTitle: "MRI BRAIN (PLAIN)",
+    typeLabel: "RADIOLOGY",
+    statusLabel: "VERIFIED",
+    clinic: { name: "CARE DIAGNOSTICS", address: "Deoghar", phone: "00000 00000", email: "care@example.test" },
+    patientRows: [
+      { label: "Patient", value: "A. SYNTHETIC" },
+      { label: "Age / Sex", value: "40y / F" },
+      { label: "Accession No.", value: "ACC-QRPIN-1" },
+      { label: "Referring Doctor", value: "Dr. Referrer" },
+    ],
+    impression: "Normal MRI study of the brain.",
+    bodyHtml: SCREENING_BODY,
+    keyImages: images,
+    stamp: { kind: "verified", label: "VERIFIED" },
+    signatures: [{ name: "Dr. A. Reporter", qualification: "MD (Radiodiagnosis)", label: "Signed:" }],
+    footerNote: "Not for medico-legal purpose",
+    generatedAtLabel: "27/11/2026, 10:00 am",
+    showQrPlaceholder: true,
+    qrDataUrl,
+  };
+}
 
 describe.skipIf(!hasChromium())("premium print layout (Chromium)", () => {
   it("keeps four framed key images on the right of page 1", async () => {
@@ -464,6 +562,91 @@ describe.skipIf(!hasChromium())("premium print layout (Chromium)", () => {
       });
       const pdf = await page.pdf({ printBackground: true, preferCSSPageSize: true });
       writeFileSync(`${ARTIFACT_DIR}/premchand_letterpad_print.pdf`, pdf);
+    } finally {
+      await browser.close();
+    }
+  }, 90_000);
+
+  // ── The signed letter-pad: a QR must not buy a page ────────────────────────
+  // `.letterpad-sheet` is pinned to 290mm — A4 less its own 4mm/3mm page margins —
+  // so the printable cell has no slack, and `.letterpad-footer-block` carries
+  // `break-inside: avoid`. Anything emitted AFTER the body inside that pinned
+  // cell buys its millimetres by dragging the whole footer band onto the next
+  // page. The verification QR used to be exactly such a block, so switching on
+  // QR verification (or signing, which is what makes it appear) turned the
+  // clinic's two-page screening report into a three-page one.
+  it("puts a signed letter-pad's QR on the signature's line, not on a page of its own", async () => {
+    const template = resolvePresentationTemplate("care-classic");
+    // The Style row is part of the surface CSS the print route passes in, so the
+    // fixture is rendered the way the clinic's does: Settings first, then the
+    // letter-pad chrome, then the report.
+    const surface = buildReportSurfaceCss(
+      { id: template.id },
+      { fontSize: "standard", spacing: "comfortable" },
+    );
+    const src = await mriLikeJpeg();
+    const qr = await qrStubDataUrl();
+    const images: ReportKeyImageModel[] = ["FLAIR Axial", "DWI b=1000", "T2 Axial"].map(
+      (caption, i) => ({
+        src,
+        caption,
+        displayOrder: i,
+        framing: { zoom: 1.4, offsetX: 0, offsetY: 0, fitMode: "cover" as const },
+      }),
+    );
+    const render = (withQr: boolean) =>
+      renderReportDocument(
+        screeningModel(images, withQr ? qr : null),
+        template,
+        { customCss: surface },
+      );
+    const withQrHtml = render(true);
+    const withoutQrHtml = render(false);
+
+    // The band is where the QR goes, and only the QR-bearing render has one.
+    expect(withQrHtml).toContain('class="letterpad-verify-row"');
+    expect(withQrHtml).toContain('class="qr-block"');
+    expect(withoutQrHtml).not.toContain('class="qr-block"');
+    expect(withoutQrHtml).not.toContain('class="letterpad-verify-row"');
+
+    const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    try {
+      const page = await browser.newPage();
+      await page.emulateMedia({ media: "print" });
+      await page.setViewportSize({ width: 794, height: 1123 });
+
+      const measure = async (name: string, markup: string) => {
+        await page.setContent(markup, { waitUntil: "networkidle" });
+        const geo = await page.evaluate(measureVerifyRow);
+        const pdf = await page.pdf({ printBackground: true, preferCSSPageSize: true });
+        mkdirSync(ARTIFACT_DIR, { recursive: true });
+        writeFileSync(`${ARTIFACT_DIR}/letterpad_signed_${name}.pdf`, pdf);
+        return { ...geo, pages: pdfPageCount(Buffer.from(pdf)) };
+      };
+      const withoutQr = await measure("without_qr", withoutQrHtml);
+      const withQr = await measure("with_qr", withQrHtml);
+
+      // Placement, measured on the rendered page rather than in the markup: the
+      // QR belongs to the footer band and to the signature's line. On the
+      // pre-fix renderer it is a block of its own above the band — 78px away
+      // from the signature line and outside the footer — which is what these
+      // two assertions catch even where the prose does not straddle a page
+      // break on a given machine.
+      expect(withQr.qrInsideFooterBand).toBe(true);
+      expect(withQr.qr).toBeTruthy();
+      expect(withQr.sig).toBeTruthy();
+      expect(withQr.qr!.height).toBeGreaterThan(20);
+      expect(Math.abs(withQr.qr!.top - withQr.sig!.top)).toBeLessThan(60);
+      expect(withoutQr.qr).toBeNull();
+
+      // Cost. On the signature's line the QR buys no sheet height; as a block
+      // after the body it measured 13.9mm taller on this same fixture, and a
+      // report that printed on one page printed on two.
+      expect(withQr.sheetHeightPx - withoutQr.sheetHeightPx).toBeLessThan(20);
+      expect(withQr.pages).toBe(withoutQr.pages);
+      // The clinic's ceiling for a hand-over report, whichever way this case
+      // lands on a different Chromium build.
+      expect(withQr.pages).toBeLessThanOrEqual(2);
     } finally {
       await browser.close();
     }

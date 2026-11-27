@@ -917,11 +917,21 @@ export function renderReportDocument(
     : [{ name: pad.radiologist, qualification: pad.credentials, label: "Signed:", whenLabel: "" }];
   // Letter-pad: signature sits in the footer block, immediately above the blue bar.
   const letterPadSigHtml = signatureSlotHtml(model, letterPadSignatures, signatureCfg);
+  // On the letter-pad the QR shares that footer band instead of following the
+  // body. The sheet is pinned to exactly the printable height (290mm = A4 less
+  // its 4mm/3mm page margins), so a block emitted after the body buys its own
+  // millimetres and drags the un-splittable footer band onto page 2: measured on
+  // the clinic's own style row, adding the QR to a signed report turned two
+  // pages into three. On the signature's line it costs what the signature
+  // already pays.
+  const letterPadSignRowHtml = qrVisible
+    ? `<div class="letterpad-verify-row">${qrHtml}${letterPadSigHtml}</div>`
+    : letterPadSigHtml;
   const letterPadFooterHtml = footerCfg.show ? `<div class="letterpad-footer-block">
-    ${letterPadSigHtml}
+    ${letterPadSignRowHtml}
     <div class="letterpad-services">${escapeHtml(pad.servicesRow1)}<br/>${escapeHtml(pad.servicesRow2)}</div>
     <div class="letterpad-disclaimer">${escapeHtml(pad.disclaimer)}</div>
-  </div>` : letterPadSigHtml;
+  </div>` : letterPadSignRowHtml;
 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1387,6 +1397,15 @@ export function renderReportDocument(
     .letterpad .sigline { display: none; }
     .letterpad .signame { letter-spacing: 0 !important; line-height: 1.15; }
     .letterpad .sigmeta { letter-spacing: 0 !important; word-spacing: normal !important; line-height: 1.15; margin: 0; }
+    /* The verification code shares the signature's line instead of floating in
+       the body cell (see letterPadSignRowHtml): the pinned sheet height leaves
+       no room for a block the body did not already pay for. */
+    .letterpad .qr-block { float: none; margin-top: 0; }
+    .letterpad-verify-row {
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+      break-inside: avoid; page-break-inside: avoid;
+    }
+    .letterpad-verify-row .sigs { flex: 0 1 auto; }
     /* Stretch sheet so tfoot (signature + blue bar + disclaimer) sits at page bottom. */
     .letterpad-sheet { width: 100%; border-collapse: collapse; }
     @media print {
@@ -1440,7 +1459,7 @@ export function renderReportDocument(
     </div>
     ${overflowBlock}
     ${letterPad ? "" : signatureSlotHtml(model, model.signatures, signatureCfg)}
-    ${qrHtml}
+    ${letterPad ? "" : qrHtml}
     ${letterPad ? `</td></tr></tbody><tfoot><tr><td>${letterPadFooterHtml}</td></tr></tfoot></table>` : classicFooterHtml}
   </div>
   ${model.autoPrint ? `<script>window.onload=()=>{setTimeout(()=>window.print(),250);}</script>` : ""}
