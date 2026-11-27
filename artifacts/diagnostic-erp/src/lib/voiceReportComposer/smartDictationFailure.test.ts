@@ -307,6 +307,17 @@ describe("dictationFailureMessage — reason-code UX", () => {
     expect(m).toMatch(/preserved/i);
   });
 
+  it("context_window_full: names the ceiling and the way round it, and never a silent truncation", () => {
+    // The composer now sends the WHOLE report, so an oversized report is refused
+    // before anything reaches Ollama. The radiologist must learn that nothing was
+    // sent (so no words vanished into a clipped prompt) and what to do next.
+    const m = dictationFailureMessage(GENERIC, "context_window_full");
+    expect(m).toMatch(/context window/i);
+    expect(m).toMatch(/nothing was sent/i);
+    expect(m).toMatch(/preserved/i);
+    expect(m).toMatch(/section/i);
+  });
+
   it("server-authored reasons (validation, fidelity) pass through untouched", () => {
     const reason = "Dictated detail dropped: 9.2 mm — dictation preserved for review";
     expect(dictationFailureMessage(reason, "dictated_detail_dropped")).toBe(reason);

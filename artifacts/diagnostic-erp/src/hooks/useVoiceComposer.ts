@@ -4,6 +4,7 @@
 import { useCallback, useRef, useState } from "react";
 import { api } from "@/lib/fetchApi";
 import { buildChangePreview } from "@/lib/voiceReportComposer/applyChangePlan";
+import { dictationFailureMessage } from "@/lib/voiceReportComposer/smartDictationSession";
 import type {
   ComposeApiResponse,
   VoiceChangePlan,
@@ -74,7 +75,10 @@ export function useVoiceComposer(opts: {
       );
 
       if (!res.ok || !res.plan) {
-        const msg = res.error ?? "Local composer unavailable — dictation preserved";
+        // Same reason-code translation Smart Dictation uses: the server's
+        // generic text says WHAT failed, diagnostics.failureReason says WHY,
+        // and the radiologist needs the WHY to know what to do next.
+        const msg = dictationFailureMessage(res.error, res.diagnostics?.failureReason);
         setError(msg);
         setPhraseFallbackAvailable(res.phraseFallbackAvailable ?? false);
         setPreview(null);

@@ -234,7 +234,9 @@ voiceReportComposerRouter.post("/test", async (req, res): Promise<void> => {
     error: result.error,
     phraseFallback: result.diagnostics?.phraseFallback ?? false,
     // PHI-safe reason code: "timeout" / "model_not_found" / "http_500" /
-    // "network" / "schema_invalid" / "endpoint_refused", or
+    // "network" / "schema_invalid" / "endpoint_refused" /
+    // "context_window_full" (the report is too long for the composer's
+    // window, so nothing was sent), or
     // "<primary>,<fallback>" when both attempts failed. Tells the operator
     // whether the model is slow, the fallback is missing, or the port refused.
     failureReason: result.diagnostics?.failureReason,

@@ -211,6 +211,8 @@ export function dictationFailureMessage(
       return "Model returned malformed output — dictation preserved. Press Retry; the automatic repair already tried once.";
     case "endpoint_refused":
       return "Composer endpoint refused the request — dictation preserved. Check the Ollama URL in Settings, then press Retry.";
+    case "context_window_full":
+      return "This report is longer than the Composer's context window, so nothing was sent — dictation preserved. Compose one section at a time (Findings, then Impression), or raise the Composer context in AI Reporting Settings.";
     default:
       if (failureReason && /^http_5/.test(failureReason)) {
         return "Ollama server error — dictation preserved. Press Retry; check the AI PC if it repeats.";

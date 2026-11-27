@@ -47,6 +47,9 @@ export function buildComposerPrompt(ctx: ComposerContextInput, catalogBlock: str
       "Current Findings:",
       ctx.findingsText ?? "",
       "",
+      "Current Impression (replace it — this is what the radiologist is editing):",
+      ctx.impressionText?.trim() || "(empty)",
+      "",
       "Return JSON:",
       '{"operation":"report_change_plan","observations":[],"impressionUpdate":"<one impression paragraph>","uncertainties":[],"clarificationRequired":null}',
     ].join("\n");
@@ -82,8 +85,14 @@ export function buildComposerPrompt(ctx: ComposerContextInput, catalogBlock: str
       ]
       : []),
     "",
-    "Relevant existing Findings (snippet):",
-    truncate(ctx.findingsText ?? "", 1200),
+    "Current Findings (complete — the radiologist wrote these; never drop one):",
+    ctx.findingsText?.trim() || "(empty)",
+    "",
+    "Current Impression (impressionUpdate REPLACES this text):",
+    ctx.impressionText?.trim() || "(empty)",
+    "",
+    "Current Technique:",
+    ctx.techniqueText?.trim() || "(empty)",
     "",
     "Prior voice context transcript:",
     ctx.priorTranscript?.trim() || "(none)",
@@ -100,9 +109,4 @@ export function buildComposerPrompt(ctx: ComposerContextInput, catalogBlock: str
     "JSON schema:",
     '{"operation":"report_change_plan","observations":[{"concept":"...","level":"L4-L5","findingsText":"...","impressionText":"...","anatomicalSection":"disc","conflictGroup":"disc","baselineReplaces":"...","operation":"add"}],"removeConflictingBaselineConcepts":["..."],"impressionCandidates":["..."],"uncertainties":[],"clarificationRequired":null}',
   ].join("\n");
-}
-
-function truncate(s: string, max: number): string {
-  if (s.length <= max) return s;
-  return s.slice(0, max) + "…";
 }
