@@ -45,6 +45,8 @@ export default function SmartDictationPanel({
   micSupported,
   micListening,
   onMicToggle,
+  /** Voice → Composer AI handover, wired by the workspace. Absent = no bridge. */
+  onDraftWithAi,
 }: {
   vm: SmartDictationVm;
   open: boolean;
@@ -56,6 +58,7 @@ export default function SmartDictationPanel({
   micSupported?: boolean;
   micListening?: boolean;
   onMicToggle?: () => void;
+  onDraftWithAi?: () => void | Promise<unknown>;
 }) {
   const [draft, setDraft] = useState("");
   // Opt-in auto-compose after a speaking pause. OFF (0) is the shipped
@@ -117,6 +120,15 @@ export default function SmartDictationPanel({
   }
 
   const preview = vm.preview;
+
+  /**
+   * Words that are on this panel but not yet in the report: a composed preview
+   * awaiting Apply, or dictation still sitting in the staging buffer. The
+   * handover must not run around either one — the Composer drafts the report AS
+   * SAVED, so a press while words are pending lets its answer land over the
+   * words he spoke next.
+   */
+  const wordsAwaitingApply = vm.hasPending || Boolean(vm.staged.trim());
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -324,7 +336,7 @@ export default function SmartDictationPanel({
           </div>
         )}
 
-        {/* ── Applied — Undo, while the apply is still the newest change ──── */}
+        {/* ── Applied — Undo the write, or hand the report to the AI Composer ─ */}
         {vm.lastApplyUndoable && (
           <div
             className="border-t border-emerald-200 bg-emerald-50/70 px-4 py-2 text-[11px] text-emerald-900 flex items-center gap-2"
@@ -332,6 +344,23 @@ export default function SmartDictationPanel({
           >
             <Check size={12} className="shrink-0" />
             <span className="flex-1">Applied to the report.</span>
+            {onDraftWithAi && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10px] gap-1"
+                data-testid="smart-dictation-draft-ai"
+                disabled={wordsAwaitingApply}
+                title={
+                  wordsAwaitingApply
+                    ? "Apply or discard the pending dictation first — the AI drafts from the report as saved, not from words still waiting for Apply."
+                    : "Send the report, with these dictated sentences in it, to the AI Composer. Words only: no key images are transmitted. Nothing changes until you review and apply the draft."
+                }
+                onClick={() => void onDraftWithAi()}
+              >
+                <Sparkles size={10} /> Draft with AI
+              </Button>
+            )}
             <Button
               size="sm"
               variant="outline"

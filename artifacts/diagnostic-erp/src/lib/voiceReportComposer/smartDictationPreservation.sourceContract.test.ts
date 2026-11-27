@@ -289,3 +289,101 @@ describe("undo-after-apply wiring (source contract)", () => {
     expect(panel).toContain('data-testid="smart-dictation-apply-notice"');
   });
 });
+
+/**
+ * The Voice → Composer AI handover.
+ *
+ * Smart Dictation and the report Composer were two engines that never met: voice
+ * folded words into a plan and wrote them, and the tracked, provider-routed
+ * drafter had its own door on the AI tab and no idea a dictation had happened.
+ * The bridge is one press on the Applied strip, and four places it can die —
+ * the callback absent, the mode inherited from the radio so pixels ride along,
+ * the Sheet left covering the draft it just queued, the button offered while
+ * dictation is still pending Apply.
+ */
+describe("voice → Composer AI handover (source contract)", () => {
+  const workspaceUi = readFileSync(
+    join(here, "hooks", "radiology-workspace", "useWorkspaceClinicalUi.tsx"),
+    "utf8",
+  );
+  const panel = readFileSync(
+    join(here, "components", "radiology", "SmartDictationPanel.tsx"),
+    "utf8",
+  );
+  const topBar = readFileSync(
+    join(here, "components", "radiology", "workspace", "WorkspaceTopBar.tsx"),
+    "utf8",
+  );
+
+  it("the handover runs the Composer's own enqueue — no second drafting path", () => {
+    const fn = workspaceUi.match(
+      /const draftDictatedReportWithAi = useCallback\(async \(\) => \{([\s\S]*?)\n  \}, \[/,
+    )?.[1] ?? "";
+    expect(fn, "the bridge must not be a parallel compose implementation").toContain(
+      "reportComposer.enqueue(",
+    );
+    expect(fn).toMatch(/enqueue\("FULL_REPORT"/);
+  });
+
+  it("pixels never ride along: TEXT_ONLY and an empty selection are pinned", () => {
+    // A press inside a voice panel is not an image-transmission decision. The
+    // images panel, the mode radio and the consent gate own that; inheriting the
+    // radio here would join a selection to a request nobody confirmed.
+    expect(workspaceUi).toMatch(
+      /enqueue\("FULL_REPORT", \{\s*aiMode: "TEXT_ONLY",\s*selectedKeyImages: \[\],/,
+    );
+  });
+
+  it("the Sheet closes on a real jobId only — a refusal keeps the words on screen", () => {
+    const fn = workspaceUi.match(
+      /const draftDictatedReportWithAi = useCallback\(async \(\) => \{[\s\S]*?\n  \}, \[/,
+    )?.[0] ?? "";
+    expect(fn).toContain("if (jobId != null) setSmartDictationOpen(false);");
+    // Not an unconditional close: enqueue returns null exactly when its own
+    // failure toast fired, and the pending preview must survive that press. The
+    // guard is the only place the Sheet is closed, so no later line can dismiss
+    // it on the refusal path.
+    expect(fn.match(/setSmartDictationOpen\(false\)/g)).toHaveLength(1);
+  });
+
+  it("the callback reaches the panel through the view-model, and the panel renders it", () => {
+    expect(workspaceUi).toMatch(/\r?\n {4}draftDictatedReportWithAi,\r?\n/);
+    // The top bar reads it off the view-model rather than re-deriving it, so the
+    // panel and the Composer can never disagree about which study is drafted.
+    expect(topBar).toMatch(/smartDictationRegion,\s*\r?\n\s*draftDictatedReportWithAi,/);
+    expect(topBar).toContain("onDraftWithAi={draftDictatedReportWithAi}");
+    expect(panel).toMatch(/onDraftWithAi\?: \(\) => void \| Promise<unknown>;/);
+  });
+
+  it("the button sits on the Applied strip, and refuses to draft around pending dictation", () => {
+    const strip = panel.match(/\{vm\.lastApplyUndoable && \(\s*\r?\n([\s\S]*?)\n        \)\}/)?.[1] ?? "";
+    expect(strip, "the handover belongs where the dictation just landed").toContain(
+      'data-testid="smart-dictation-draft-ai"',
+    );
+    // Words still awaiting Apply are NOT in the report; drafting from the saved
+    // text at that moment would let the AI answer overwrite what he spoke next.
+    // The gate is the derived flag, not `vm.hasPending`: a live run on the
+    // synthetic rig showed a staged-but-uncomposed sentence leaving the button
+    // enabled, because `hasPending` reads only the composed session.
+    expect(strip).toContain("disabled={wordsAwaitingApply}");
+    expect(strip).not.toContain("disabled={vm.hasPending}");
+    expect(panel).toMatch(
+      /const wordsAwaitingApply = vm\.hasPending \|\| Boolean\(vm\.staged\.trim\(\)\);/,
+    );
+    expect(strip.indexOf("smart-dictation-draft-ai")).toBeLessThan(
+      strip.indexOf("smart-dictation-undo-apply"),
+    );
+  });
+
+  it("its own promise is the truth: words only, and nothing applied until review", () => {
+    const at = panel.indexOf('data-testid="smart-dictation-draft-ai"');
+    expect(at, "the handover button is gone").toBeGreaterThan(-1);
+    const block = panel.slice(at, panel.indexOf("onClick=", at));
+    expect(block).toMatch(/Words only/i);
+    expect(block).toMatch(/no key images are transmitted/i);
+    // It must not claim the AI writes the report — the tracked-change review does.
+    expect(block).toMatch(/Nothing changes until you review/i);
+    // The disabled arm says what to do about it, not just "unavailable".
+    expect(block).toMatch(/Apply or discard the pending dictation first/);
+  });
+});

@@ -2074,6 +2074,37 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     persistAccepted: (tag) => saveDraft({ composer: tag, silent: true }),
   });
 
+  /**
+   * Voice → Composer AI: the handover from spoken words to the drafting engine.
+   *
+   * Smart Dictation runs on the strictly-local one-turn composer, which folds
+   * words into a plan and writes them. The Composer — the tracked, reviewable,
+   * provider-routed drafter — has its own button on the AI tab and had no idea a
+   * dictation had just happened. After an Apply the dictated sentences ARE the
+   * report, so nothing needs to be carried across by hand: `buildSnapshot()`
+   * freezes the live text, and the AI drafts from what the radiologist spoke.
+   *
+   * `aiMode: "TEXT_ONLY"` is pinned rather than inherited from the mode radio.
+   * This press happens in a voice panel; whether pixels leave the clinic is
+   * decided by the images panel, the mode choice and the consent gate, and a
+   * dictation shortcut must not quietly join a selection to a request. The local
+   * vs cloud provider is still decided server-side by `aiSecurityMode` and
+   * `cloudTextPhiAllowed` — the bridge adds no new egress path, only a new press.
+   *
+   * A successful press closes the Sheet, because the Sheet covers the composer:
+   * otherwise the draft lands behind the panel that started it and a toast is the
+   * only sign. A refusal keeps it open — the words are still on screen and the
+   * pending preview is one Apply away.
+   */
+  const draftDictatedReportWithAi = useCallback(async () => {
+    const jobId = await reportComposer.enqueue("FULL_REPORT", {
+      aiMode: "TEXT_ONLY",
+      selectedKeyImages: [],
+    });
+    if (jobId != null) setSmartDictationOpen(false);
+    return jobId;
+  }, [reportComposer, setSmartDictationOpen]);
+
   // ─── Finalize gauntlet (Phase 3) ───────────────────────────────────────────
   // canonicalDemography is assembled further down this hook body, so finalize
   // reaches it through a ref rather than a captured value: the quality rules
@@ -4889,6 +4920,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     smartDictationOpen,
     setSmartDictationOpen,
     smartDictationRegion: composerRegionForSmart,
+    draftDictatedReportWithAi,
     voiceComposer,
     voiceComposerComposeRef,
     voiceParkReasonRef,
