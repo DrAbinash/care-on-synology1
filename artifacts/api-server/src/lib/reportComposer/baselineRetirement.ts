@@ -33,9 +33,9 @@
  *   SELECTION_EDIT, TRANSLATE) were asked to rewrite what the radiologist wrote, not
  *   to delete part of it, and OBSERVATIONS answers in rows. `deterministicCompose`
  *   already returns their text untouched for the same reason.
- *   Never a hand-typed sentence. `fieldProvenanceSummary` carries the source the
- *   workspace recorded for each sentence; a sentence the radiologist typed is his,
- *   and a tile's declaration does not speak for it.
+ *   Never a sentence he wrote himself. `fieldProvenanceSummary` carries the source the
+ *   workspace recorded for each sentence; a sentence the radiologist typed or dictated
+ *   is his, and a tile's declaration does not speak for it.
  *
  * Nothing here deletes a finding: the sentences it removes are normal statements the
  * radiologist's own selected abnormality declares superseded, the removal is visible
@@ -58,12 +58,23 @@ function normalizeSentence(text: string): string {
 }
 
 /**
- * Sources whose sentences the radiologist authored by hand. Mirrors the protected
+ * Sources whose sentences the radiologist authored himself. Mirrors the protected
  * list in `applyChangePlan.ts`, minus `quick-findings`/`quick-select`: there, the
  * plan came from voice and the tile's own sentence had to be defended. Here the
  * declaration IS the tile — the baseline it names is what the tile replaced.
+ *
+ * `radiologist-voice` belongs here even though the VOICE lane refuses to treat it
+ * as protected (`diagnostic-erp/src/lib/voiceReportComposer/applyChangePlan.ts:47`):
+ * there, the deletion is another of the radiologist's own utterances correcting the
+ * first, and blocking it would make "remove the ligamentum flavum hypertrophy"
+ * impossible. Here the deletion is a machine inference from a tile. Spoken is
+ * authored — the workspace ledger already treats the two sources as one class
+ * (`diagnostic-erp/src/lib/observationSlot.ts:727`,
+ * `diagnostic-erp/src/lib/impressionProvenance.ts:10`) — so a sentence he dictated
+ * is kept on the same terms as a sentence he typed, and the contradiction is
+ * reported to him by `unresolvedBaselineContradictions` instead.
  */
-const HAND_AUTHORED_SOURCES = new Set(["manual"]);
+const HAND_AUTHORED_SOURCES = new Set(["manual", "radiologist-voice"]);
 
 /** Sentences the draft may be asked about, split the way the workspace splits them. */
 function splitLineSentences(line: string): string[] {

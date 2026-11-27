@@ -461,6 +461,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
     smartDictationOpen,
     setSmartDictationOpen,
     smartDictationRegion,
+    draftDictatedReportWithAi,
     voiceCapabilities,
     voiceComposer,
     voiceComposerComposeRef,
@@ -637,6 +638,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
               open={smartDictationOpen}
               onOpenChange={setSmartDictationOpen}
               studyRegion={smartDictationRegion}
+              onDraftWithAi={draftDictatedReportWithAi}
               examLabel={workflow.currentRow?.studyDescription ?? worklistDetailQ.data?.studyDescription ?? "MRI"}
               micSupported={voiceSession.enabled && voiceSession.uiState !== "unsupported"}
               micListening={voiceSession.capturing}
