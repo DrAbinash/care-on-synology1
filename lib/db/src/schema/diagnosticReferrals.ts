@@ -64,6 +64,12 @@ export const diagnosticReferralsTable = pgTable("diagnostic_referrals", {
   sourcePatientId: text("source_patient_id").notNull(), // HOPE uhid
   sourceEncounterId: text("source_encounter_id"), // HOPE opd_visits.visit_no / id
   sourcePrescriptionId: text("source_prescription_id"), // HOPE prescription / order id
+  // How many investigations HOPE believes it prescribed, counted by the sender.
+  // Compared against the rows actually stored in diagnostic_referral_items: a
+  // disagreement means a line was merged or dropped in transit, which is the one
+  // failure mode an ERP cannot see from its own side. Nullable — a partner on an
+  // older contract sends no count and must not be refused for it.
+  expectedItemCount: integer("expected_item_count"),
 
   // ── Immutable patient demographics snapshot (exactly as HOPE sent) ──────
   patientName: text("patient_name").notNull().default(""),

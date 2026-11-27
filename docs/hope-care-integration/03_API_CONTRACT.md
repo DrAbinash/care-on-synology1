@@ -1,4 +1,4 @@
-# HOPE ↔ CARE Diagnostic Referral — API & Event Contract v1.0
+# HOPE ↔ CARE Diagnostic Referral — API & Event Contract v1.1
 
 All endpoints are additive and versioned. Inbound (HOPE→CARE) is served by CARE
 at `/api/integration/v1`; outbound (CARE→HOPE) is delivered by CARE's outbox to a
@@ -44,7 +44,8 @@ Request:
     "patientId": "UHID000123",        // HOPE patients.uhid
     "encounterId": "OPD-2026-0456",   // HOPE opd_visits.visit_no
     "prescriptionId": "RX-789",       // HOPE diagnostic_orders.order_no / prescription id
-    "user": "dr.rajesh"               // HOPE prescriber username (created_by)
+    "user": "dr.rajesh",              // HOPE prescriber username (created_by)
+    "orderedItemCount": 3             // contract 1.1, optional — see §2a below
   },
   "patient": {
     "name": "Rajesh Kumar",
@@ -83,9 +84,47 @@ Response `201`:
   "mappingStatus": "all_mapped|partial|unmapped",
   "replayed": false,
   "items": [ { "id": 1, "sourceTestName": "Complete Blood Count", "itemStatus": "mapped", "careTestId": 55, "carePackageId": null } ],
-  "contractVersion": "1.0"
+  "expectedItemCount": 3,       // echoed back, null when the sender omitted it
+  "receivedItemCount": 3,       // rows CARE actually stored
+  "itemCountMismatch": false,
+  "contractVersion": "1.1"
 }
 ```
+
+### 2a. `source.orderedItemCount` — the completeness anchor (contract 1.1)
+
+CARE stores one `diagnostic_referral_items` row per element of `tests[]`. If the sender
+merged two prescriptions into one string — which is what HOPE's own printer did to
+`"X-RAY CERVICAL SPINE AP/LAT"` and to four radiology lines on the 27 Nov prescription —
+the array simply arrives shorter, and from CARE's side a four-item array is
+indistinguishable from an eight-line prescription that was legitimately written as four.
+Nothing downstream can reconstruct what was lost, because the lost text is gone.
+
+So the sender states what it counted. `orderedItemCount` is:
+
+- **the number of investigations HOPE put on the prescription**, counted before
+  concatenation, not the length of the array it happens to send;
+- `integer > 0`, **optional**, and `null` is accepted;
+- recorded verbatim on `diagnostic_referrals.expected_item_count`.
+
+When `orderedItemCount !== tests.length`, CARE:
+
+1. **accepts the referral anyway.** It never returns 400 or 409 for this, and it never
+   drops a row. A prescription for a real patient must not be refused because a
+   bookkeeping field disagrees — the failure mode of a strict check is a denied test.
+2. writes `referral.item_count_mismatch` to `diagnostic_referral_events` with
+   `reason: "sender_count_differs_from_received_items"`;
+3. adds `itemCountMismatch: true` to the `referral.received` payload and to the
+   acknowledgement it signs out through the outbox;
+4. surfaces a red banner on the referral in CARE's Hope inbox naming both counts, so the
+   receptionist calls Hope instead of billing four tests for an eight-test prescription.
+
+A partner on contract 1.0 sends no count. `expected_item_count` stays `null` and the
+guard reports nothing — which is the correct answer, not a passing one. The admin screen
+must not render "counts agree" for a referral that never said.
+
+Older CARE builds ignore the unknown field, so HOPE can send it today; `contractVersion`
+is advisory and is echoed back unchanged in the response body and `/health`.
 
 ### `GET /api/integration/v1/diagnostic-referrals/:referralUuid` · `diagnostic_referral:read`
 Poll status. Returns header status, `matchStatus`, `mappingStatus`, and per-item statuses.
@@ -102,7 +141,8 @@ machine forbids the transition) — HOPE must then use CARE's cancellation/amend
 HOPE acknowledges a critical result: `{ resultLinkId, acknowledgedBy, method }`.
 
 ### `GET /api/integration/v1/health` (open)
-`{ ok: true, contractVersion: "1.0" }`.
+`{ ok: true, contractVersion: "1.1" }`. Read this before sending
+`orderedItemCount`: a 1.0 build ignores the field rather than rejecting it.
 
 ---
 

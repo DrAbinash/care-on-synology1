@@ -34,6 +34,11 @@ export interface ReferralIngestInput {
   sourcePatientId: string;
   sourceEncounterId?: string | null;
   sourcePrescriptionId?: string | null;
+  /**
+   * What the sender counted. Compared against the rows CARE actually stored; a
+   * disagreement means a line was merged or lost in transit.
+   */
+  expectedItemCount?: number | null;
   patient: {
     name: string;
     firstName?: string | null;
@@ -76,6 +81,9 @@ export interface IngestResult {
   mappingStatus: string;
   carePatientId: number | null;
   careDoctorId: number | null;
+  /** The sender's count, and whether it disagrees with what CARE stored. */
+  expectedItemCount: number | null;
+  itemCountMismatch: boolean;
   items: Array<{ id: number; sourceTestName: string; itemStatus: string; careTestId: number | null; carePackageId: number | null }>;
 }
 
@@ -101,6 +109,8 @@ async function loadResult(referralId: number, replayed: boolean): Promise<Ingest
     mappingStatus: ref.mappingStatus,
     carePatientId: ref.carePatientId ?? null,
     careDoctorId: ref.careDoctorId ?? null,
+    expectedItemCount: ref.expectedItemCount ?? null,
+    itemCountMismatch: ref.expectedItemCount != null && ref.expectedItemCount !== items.length,
     items: items.map((it) => ({ id: it.id, sourceTestName: it.sourceTestName, itemStatus: it.itemStatus, careTestId: it.careTestId ?? null, carePackageId: it.carePackageId ?? null })),
   };
 }
@@ -184,6 +194,7 @@ export async function ingestReferral(input: ReferralIngestInput): Promise<Ingest
         consentMetadata: (input.consentMetadata ?? null) as never,
         notes: input.notes ?? null,
         status: "RECEIVED_BY_CARE",
+        expectedItemCount: input.expectedItemCount ?? null,
         carePatientId,
         patientLinkId: match.linkId ?? null,
         careDoctorId,
@@ -228,11 +239,23 @@ export async function ingestReferral(input: ReferralIngestInput): Promise<Ingest
       await tx.update(diagnosticReferralsTable).set({ mappingStatus }).where(eq(diagnosticReferralsTable.id, referralId));
 
       // ── Audit + outbound ack ──────────────────────────────────────────
+      const expected = input.expectedItemCount ?? null;
+      const itemCountMismatch = expected != null && expected !== input.items.length;
       await writeReferralEvent(tx, {
         referralId, eventType: "referral.received", toStatus: "RECEIVED_BY_CARE",
         actorType: "partner", actorId: input.createdBy ?? null, organisation: input.sourceOrg,
-        payload: { matchStatus, mappingStatus, itemCount: input.items.length, matchCandidates: match.candidates.slice(0, 5), conflictReason: match.conflictReason ?? null },
+        payload: { matchStatus, mappingStatus, itemCount: input.items.length, expectedItemCount: expected, matchCandidates: match.candidates.slice(0, 5), conflictReason: match.conflictReason ?? null },
       });
+      // The one transit failure CARE could not otherwise see: the sender counted
+      // eight investigations and sent four rows. Recorded, never a rejection —
+      // the prescription is real and has to be worked even when the count is off.
+      if (itemCountMismatch) {
+        await writeReferralEvent(tx, {
+          referralId, eventType: "referral.item_count_mismatch", actorType: "system",
+          organisation: input.sourceOrg, reason: "sender_count_differs_from_received_items",
+          payload: { expectedItemCount: expected, receivedItemCount: input.items.length },
+        });
+      }
       if (match.outcome === "confirmed_existing") {
         await writeReferralEvent(tx, { referralId, eventType: "patient.matched", reason: "existing_confirmed_link", actorType: "system", payload: { carePatientId } });
       } else if (match.outcome === "conflict") {
@@ -245,7 +268,7 @@ export async function ingestReferral(input: ReferralIngestInput): Promise<Ingest
         aggregateType: "diagnostic_referral",
         aggregateId: referralUuid,
         partnerId: input.partnerId ?? null,
-        payload: { referralUuid, status: "RECEIVED_BY_CARE", matchStatus, mappingStatus },
+        payload: { referralUuid, status: "RECEIVED_BY_CARE", matchStatus, mappingStatus, expectedItemCount: expected, receivedItemCount: input.items.length, itemCountMismatch },
       });
 
       return referralId;
