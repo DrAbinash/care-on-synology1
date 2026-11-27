@@ -36,6 +36,7 @@ import {
   markImpressionSectionHtml,
 } from "@workspace/report-quality";
 import {
+  CARE_LETTERPAD_PREPRINTED_HEADER_MM,
   letterPadErpPdfLockCss,
   resolveLetterheadChrome,
   usesCareLetterpad,
@@ -44,6 +45,7 @@ import {
 
 export {
   CARE_LETTERPAD,
+  CARE_LETTERPAD_PREPRINTED_HEADER_MM,
   letterPadErpPdfLockCss,
   resolveLetterheadChrome,
   usesCareLetterpad,
@@ -698,6 +700,17 @@ export interface TemplateRenderExtensions {
     style: "banded" | "underlined";
     /** Clinic Style settings / template override for logo placement in the letterhead. */
     logoPosition?: "left" | "center" | "right";
+    /**
+     * Reserve the header band and print nothing in it. The clinic owns two kinds
+     * of paper: plain A4, where the software must draw the clinic name and
+     * address itself, and pre-printed letterpads, where that block is already on
+     * the sheet and the software must not print it again. Both are the same
+     * report on the same A4 sheet, so switching paper cannot move the words:
+     * `show: false` alone used to DELETE the band and pull every line 24.3 mm up
+     * into the printing that is already on the letterpad. `blank` is the half
+     * that keeps the geometry while the ink goes away.
+     */
+    blank?: boolean;
   };
   studyTitleCfg?: { style: "bar" | "plain" };
   signatureCfg?: {
@@ -728,6 +741,24 @@ export interface RenderDocumentOptions {
   customCss?: string;
 }
 
+/** The header a template that declares none renders under. The `style` half is
+ *  not cosmetic here: `banded` also decides the study-title bar, so a caller that
+ *  adds one header field to a bare template has to reproduce this derivation or it
+ *  has changed the page. `withLetterpadHeader` does, which is why it lives beside
+ *  the renderer instead of rebuilding the literal. */
+export function defaultHeaderCfg(
+  template: Pick<RenderableTemplate, "palette">,
+): NonNullable<TemplateRenderExtensions["headerCfg"]> {
+  return {
+    show: true,
+    showLogo: true,
+    showTagline: true,
+    showContact: true,
+    style: template.palette.headerBg !== "#ffffff" ? "banded" as const : "underlined" as const,
+    blank: false,
+  };
+}
+
 export function renderReportDocument(
   model: ReportDocumentModel,
   template: RenderableTemplate,
@@ -745,9 +776,16 @@ export function renderReportDocument(
   // R1.2 template capabilities — every default reproduces R1.1 behavior.
   const letterPad = usesCareLetterpad(template);
   const pad = resolveLetterheadChrome(template);
-  const banded = template.headerCfg ? template.headerCfg.style === "banded" : pal.headerBg !== "#ffffff";
+  const banded = (template.headerCfg ?? defaultHeaderCfg(template)).style === "banded";
   const titleBar = template.studyTitleCfg ? template.studyTitleCfg.style === "bar" : banded;
-  const headerCfg = template.headerCfg ?? { show: true, showLogo: true, showTagline: true, showContact: true, style: banded ? "banded" as const : "underlined" as const };
+  const headerCfg = template.headerCfg ?? defaultHeaderCfg(template);
+  // Header OFF is a paper choice, not a layout choice. The clinic prints on a
+  // pad whose own name and address are already on the sheet, so the software
+  // must put no ink in that band — and must not move the report up into it
+  // either, which is what deleting the band used to do. The spacer is the
+  // pad's measured header height, so the words start where the paper leaves
+  // room for them and the same report is one layout on either sheet.
+  const blankHeaderBandHtml = `<div class="hdr hdr-blank" aria-hidden="true"></div>`;
   const signatureCfg = template.signatureCfg ?? { show: true, showImage: true };
   const footerCfg = template.footerCfg ?? { show: true };
   const logoPosition = letterPad ? "left" : (headerCfg.logoPosition ?? "left");
@@ -881,7 +919,7 @@ export function renderReportDocument(
   const letterPadEmail = pad.email;
   const letterPadName = pad.clinicName;
   const letterPadLogo = headerCfg.showLogo ? careLetterheadLogoDataUrl() : "";
-  const letterPadHeaderHtml = headerCfg.show ? `<div class="hdr">
+  const letterPadHeaderHtml = headerCfg.blank ? blankHeaderBandHtml : headerCfg.show ? `<div class="hdr">
       <div class="hdr-inner logo-pos-left letterpad-bill">
         ${headerCfg.showLogo
           ? `<img class="logo" src="${letterPadLogo}" alt="${escapeHtml(letterPadName)}"/>`
@@ -1300,6 +1338,10 @@ export function renderReportDocument(
     .hdr-inner.letterpad-bill { align-items: flex-start; gap: 8mm; padding-left: 0; }
     .hdr img.logo { width: auto; height: 22mm; max-width: 65mm; object-fit: contain; }
     .hdr-rule { border-top: 0.35mm solid #141414; margin: 2mm 0 0; }
+    /* Header OFF on pre-printed paper: an empty band the pad's own chrome
+       already fills. The height is the measured point where the pad's printed
+       header stops, so the patient row lands below it instead of on it. */
+    .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }
     .letterpad-addr { color: #111; font-size: 9.5px; text-align: center; padding: 2px 12px 0; }
     .letterpad-contact { color: #111; font-size: 9px; text-align: center; padding: 2px 12px 6px; }
     /* The navy plate is painted on the two boxes the rail actually holds, NOT on

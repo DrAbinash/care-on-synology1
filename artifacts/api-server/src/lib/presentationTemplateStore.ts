@@ -18,6 +18,8 @@ import {
   radiologyConfigChangesTable,
   radiologyPresentationTemplatesTable,
   radiologyReportPresentationFreezeTable,
+  radiologyReportPreferencesTable,
+  signaturesTable,
 } from "@workspace/db/schema";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
@@ -586,6 +588,52 @@ interface FreezeSnapshot {
    * missing value as "no nudge", exactly as before.
    */
   format?: ReportFormatNudge | null;
+  /**
+   * Whether the signer's Header switch was ON when the report was signed, i.e.
+   * which of the clinic's two sheets the document was proofed on: plain A4, where
+   * the software prints the CARE wordmark and address itself, or the pre-printed
+   * pad, where printing them again lands a second one under the pad's. The paper
+   * is not in the report row and not in the style row — it is a per-radiologist
+   * preference, so a reprint used to follow whoever pressed the button, and every
+   * pad-printed copy arrived with the clinic's address printed on the clinic's
+   * address. Captured from the signature block's own owner at the signing event.
+   * Absent for reports signed before this capture existed and for a block that
+   * names no account, both of which print the header as they always did.
+   */
+  letterpadHeader?: boolean | null;
+}
+
+/** The sheet the signing radiologist prints on, read from the signature block
+ *  that authorizes the report rather than from the request in front of it. Every
+ *  signing door — legacy sign, amend, structured finalize, the reporting studio —
+ *  carries a block id on the row it freezes, so all of them get the same answer,
+ *  and a reprint a week later by a different account cannot change it.
+ *
+ *  `null` is the honest answer when the question cannot be settled: no block, a
+ *  block that claims no account, or a read that failed. A null is not captured,
+ *  and the signed report prints its header the way it did before this existed. */
+export async function captureLetterpadHeaderForSigning(
+  signatureId: number | null | undefined,
+): Promise<boolean | null> {
+  if (!signatureId) return null;
+  try {
+    const [block] = await db.select({ userId: signaturesTable.userId })
+      .from(signaturesTable)
+      .where(eq(signaturesTable.id, signatureId))
+      .limit(1);
+    if (block?.userId == null) return null;
+    const [prefs] = await db.select({
+      showLetterpadHeader: radiologyReportPreferencesTable.showLetterpadHeader,
+    })
+      .from(radiologyReportPreferencesTable)
+      .where(eq(radiologyReportPreferencesTable.userId, block.userId))
+      .limit(1);
+    // No preference row is the schema default: a radiologist who has never
+    // touched the switch has always had the letterhead printed.
+    return prefs?.showLetterpadHeader ?? true;
+  } catch {
+    return null;
+  }
 }
 
 /** Record the template — and now the identity — a report was signed under.
@@ -601,6 +649,7 @@ export async function freezeReportPresentation(
   identity?: FrozenReportIdentity | null,
   signerDisplay?: FrozenSignerDisplay | null,
   format?: ReportFormatNudge | null,
+  letterpadHeader?: boolean | null,
   executor?: Pick<typeof db, "insert">,
 ): Promise<void> {
   const snapshot: FreezeSnapshot = {
@@ -611,6 +660,7 @@ export async function freezeReportPresentation(
     ...(identity ? { identity } : {}),
     ...(signerDisplay ? { signerDisplay } : {}),
     ...(format ? { format } : {}),
+    ...(typeof letterpadHeader === "boolean" ? { letterpadHeader } : {}),
   };
   await (executor ?? db).insert(radiologyReportPresentationFreezeTable).values({
     reportId,
@@ -631,6 +681,11 @@ export interface FrozenIdentity {
   /** The ± typography steps the report was proofed at, or null for a row written before
    *  they were captured — and null for a report signed without touching them. */
   format: ReportFormatNudge | null;
+  /** Which sheet the signer's Header switch said at the signing event: true = the
+   *  software prints the letterhead, false = the pad already has it printed. Null
+   *  for a row written before the capture, and for a signature block that names no
+   *  account — both of which print the header as they always did. */
+  letterpadHeader: boolean | null;
 }
 
 export async function getReportPresentationFreeze(reportId: number): Promise<FrozenIdentity | null> {
@@ -648,6 +703,7 @@ export async function getReportPresentationFreeze(reportId: number): Promise<Fro
     identity: snap?.identity ?? null,
     signerDisplay: snap?.signerDisplay ?? null,
     format: snap?.format ?? null,
+    letterpadHeader: snap?.letterpadHeader ?? null,
   };
 }
 
