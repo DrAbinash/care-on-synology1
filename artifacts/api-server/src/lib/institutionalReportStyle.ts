@@ -8,7 +8,7 @@
  * clinical wording.
  */
 
-import type { RenderableTemplate } from "./reportPresentation";
+import { defaultHeaderCfg, type RenderableTemplate } from "./reportPresentation";
 import { usesCareLetterpad } from "./careLetterheadChrome";
 import {
   buildLetterheadScaleCss,
@@ -533,6 +533,32 @@ export function effectiveFormatNudge({
 }): ReportFormatNudge | null {
   if (frozenFormat) return frozenFormat;
   return isSigned ? null : (liveFormat ?? null);
+}
+
+/**
+ * Which sheet the document prints on, applied to the template that renders it.
+ *
+ * `false` is the radiologist's Header-OFF switch: the clinic's pre-printed pad
+ * carries the CARE wordmark, the address and the phone lines across the top of
+ * the sheet already, so the software must put no ink there. It must not move the
+ * report up into that band either — which is what the switch used to do, because
+ * its only effect was to delete the header's height along with its text. `blank`
+ * keeps the measured band and drops the ink, so the same report is the same
+ * layout on either sheet.
+ *
+ * Only the letter-pad templates have a pre-printed sibling to agree with, so a
+ * clinic-branded template is returned untouched.
+ */
+export function withLetterpadHeader(
+  template: RenderableTemplate,
+  headerShown: boolean | null,
+): RenderableTemplate {
+  if (headerShown !== false) return template;
+  if (!usesCareLetterpad(template)) return template;
+  return {
+    ...template,
+    headerCfg: { ...(template.headerCfg ?? defaultHeaderCfg(template)), blank: true },
+  };
 }
 
 /**

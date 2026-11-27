@@ -28,6 +28,41 @@ export const CARE_LETTERPAD = {
   disclaimer: "Radiological diagnosis is not always conclusive & often vary with clinical course of the disease or response to treatment. This report is not for medico-legal purpose.",
 } as const;
 
+/**
+ * Where the pre-printed pad's own chrome sits, measured ON the sheet.
+ *
+ * The clinic prints on two kinds of paper. Plain A4 carries nothing, so the
+ * software draws the wordmark and the address itself — the Header ON path, and
+ * it is unchanged here. The pad carries them already, and the Header switch
+ * going OFF has always meant "do not print them again". It has never meant
+ * "move the report up into them", which is what deleting the band does: the
+ * patient line lands on the printed address.
+ *
+ * Measured 27 Nov on the owner's own scan of a pad (`CARE LETTERPAD A4.pdf`,
+ * Adobe Scan, its page mapped onto the sheet's 210 × 297 mm): the wordmark
+ * occupies 18.5 – 28.4 mm from the top edge, the address line sits at 34.2 mm
+ * and the phone / email line at 40.6 mm with ~3.9 mm of glyph, so the printed
+ * header's last ink is at 44.5 mm. At the other end the pad pre-prints the
+ * radiologist's own name at 264.3 mm, the services bar at 275.7 – 283 mm and
+ * the disclaimer at 285 – 295.6 mm.
+ *
+ * The number below is what the renderer reserves so a report printed on the pad
+ * stays inside the blank window the paper leaves it. The sheet's own `@page`
+ * margin is 4 mm, so a 44 mm band puts the first printed line — the patient row
+ * — at ~50 mm from the top edge, clear of the 44.5 mm the pad's phone line
+ * reaches. It is a constant, not a setting, because it describes a physical
+ * object the clinic owns; a reprint of the pad with a different layout changes
+ * this line and nothing else.
+ *
+ * The 264.3 mm foot band is deliberately NOT reserved here, even though the pad
+ * pre-prints a name, a services bar and a disclaimer into it. This HTML is not
+ * only the pad: the same bytes become the emailed PDF, the PACS copy and the
+ * public link, where no paper is involved and the attestation and the disclaimer
+ * have to be on the page. Reserving the foot would delete them from those
+ * surfaces to fix one.
+ */
+export const CARE_LETTERPAD_PREPRINTED_HEADER_MM = 44;
+
 /** Template-definition subset (no logoSrc / combined address — those stay renderer-only). */
 export const CARE_LETTERPAD_TEMPLATE_FIELDS = {
   kind: CARE_LETTERPAD.kind,

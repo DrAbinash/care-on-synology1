@@ -21,12 +21,14 @@ import {
   patientReportsTable,
   portalSessionsTable,
   radiologyInstitutionalStylesTable,
+  radiologyReportPreferencesTable,
   radiologyReportPresentationFreezeTable,
   signaturesTable,
   testsTable,
   usersTable,
 } from "@workspace/db/schema";
 import { resolveTemplateForRender } from "../lib/presentationTemplateStore";
+import { seedByKey } from "../lib/presentationTemplateSeeds";
 import { createTestApp, hasDatabaseUrl } from "../testSupport/apiTestApp";
 
 const dbReady = hasDatabaseUrl();
@@ -43,6 +45,7 @@ describe.skipIf(!dbReady)("signed report presentation freeze — request level",
   let signatureId = 0;
   const reportIds: number[] = [];
   let styleRowId = 0;
+  let signerUserId = 0;
   /** The style row exactly as the rig had it, so nothing is left edited. */
   let styleBefore: typeof radiologyInstitutionalStylesTable.$inferSelect | null = null;
 
@@ -111,7 +114,7 @@ describe.skipIf(!dbReady)("signed report presentation freeze — request level",
 
   beforeAll(async () => {
     app = await createTestApp();
-    await makeStaff(SIGNER_NAME, signerToken);
+    signerUserId = await makeStaff(SIGNER_NAME, signerToken);
 
     const [patient] = await db
       .insert(patientsTable)
@@ -195,6 +198,15 @@ describe.skipIf(!dbReady)("signed report presentation freeze — request level",
         .where(eq(radiologyInstitutionalStylesTable.id, styleRowId));
     } else if (styleRowId) {
       await db.delete(radiologyInstitutionalStylesTable).where(eq(radiologyInstitutionalStylesTable.id, styleRowId));
+    }
+    if (signerUserId) {
+      await db
+        .delete(radiologyReportPreferencesTable)
+        .where(eq(radiologyReportPreferencesTable.userId, signerUserId));
+    }
+    // The rig's block goes back to naming no account, as beforeAll created it.
+    if (signatureId) {
+      await db.update(signaturesTable).set({ userId: null }).where(eq(signaturesTable.id, signatureId));
     }
     for (const id of reportIds) {
       await db.delete(radiologyReportPresentationFreezeTable).where(eq(radiologyReportPresentationFreezeTable.reportId, id));
@@ -545,5 +557,139 @@ describe.skipIf(!dbReady)("signed report presentation freeze — request level",
     await signAt(junk, { fontSizeSteps: "larger please" });
     expect(await frozenFormat(junk)).toBeNull();
     expect(bodyFont(await printHtml(junk, "?preview=true"))).toBe("14px");
+  });
+
+  // ── Which sheet the signature was printed on ────────────────────────────────
+  // The clinic owns two kinds of paper: the CARE pad, whose name, address and
+  // phone are already printed on the sheet, and plain A4, which carries nothing.
+  // The Header switch says which one is in the printer, and it lived only in the
+  // radiologist's preference row, so pressing Sign threw the answer away and
+  // every reprint of the signed page drew the software's letterhead into the
+  // band the pad had already printed. The paper is part of what the signature
+  // attests, like the size above and the signer flags before it.
+
+  /**
+   * Put `value` on the signed-in radiologist's own preference row and attach the
+   * rig's signature block to that account, which is what the door requires to
+   * let them sign with it (`signature_not_yours`). Block and account are one
+   * signer here, as they are at the clinic; the capture follows that row.
+   */
+  async function signerOnPaper(value: boolean | null) {
+    await db.update(signaturesTable).set({ userId: signerUserId }).where(eq(signaturesTable.id, signatureId));
+    if (value === null) {
+      await db
+        .delete(radiologyReportPreferencesTable)
+        .where(eq(radiologyReportPreferencesTable.userId, signerUserId));
+      return;
+    }
+    await db
+      .insert(radiologyReportPreferencesTable)
+      .values({ userId: signerUserId, showLetterpadHeader: value })
+      .onConflictDoUpdate({
+        target: radiologyReportPreferencesTable.userId,
+        set: { showLetterpadHeader: value },
+      });
+  }
+
+  async function frozenPaper(id: number): Promise<boolean | null> {
+    const snap = (await freezeRow(id))!.snapshot as { letterpadHeader?: boolean | null };
+    return snap.letterpadHeader ?? null;
+  }
+
+  /** Pin the freeze onto the shipped CARE pad. Which presentation the clinic has
+   *  active is data other suites write into this shared database, and the blank
+   *  band only exists on the pad, so the paper proof names its own template
+   *  instead of inheriting one — the same rewrite the template-pinning test does
+   *  with its probe key. */
+  async function pinToCarePad(id: number) {
+    const seed = seedByKey("care-classic");
+    if (!seed) throw new Error("the care-classic seed is gone from the code");
+    await db
+      .update(radiologyReportPresentationFreezeTable)
+      .set({ templateKey: seed.templateKey, templateVersion: seed.version })
+      .where(eq(radiologyReportPresentationFreezeTable.reportId, id));
+  }
+
+  /** What the page draws, with the stylesheet cut off. Both `letterpad-bill` and
+   *  `hdr-blank` also appear as CSS selectors in the pad's own rules, so a
+   *  containment test over the whole document can pass, or fail, with no ink
+   *  behind it. */
+  function ink(html: string): string {
+    const cut = html.indexOf("</style>");
+    return cut < 0 ? html : html.slice(cut + "</style>".length);
+  }
+
+  const BLANK_BAND = '<div class="hdr hdr-blank"';
+  const CLINIC_LETTERHEAD = "letterpad-bill";
+
+  it("a report signed on the pre-printed pad keeps its blank band on every reprint", async () => {
+    await signerOnPaper(false);
+    const id = await newDraft("Signed on the pad");
+    await signAt(id, {});
+    expect(await frozenPaper(id)).toBe(false);
+
+    await pinToCarePad(id);
+    const signed = ink(await printHtml(id, "?preview=true"));
+    expect(signed).toContain(BLANK_BAND);
+    expect(signed, "the pad already carries the clinic's name and address").not.toContain(CLINIC_LETTERHEAD);
+  });
+
+  it("the signer changing their paper afterwards does not move the signed page", async () => {
+    await signerOnPaper(false);
+    const id = await newDraft("Paper switched after signing");
+    await signAt(id, {});
+    await pinToCarePad(id);
+
+    const before = ink(await printHtml(id, "?preview=true"));
+    expect(before).toContain(BLANK_BAND);
+
+    // Plain A4 goes into the printer and the same signed report is reprinted.
+    // It is still the sheet the signature was taken on, so the band stays empty
+    // and the page a reader gets is the one that was already attested.
+    await signerOnPaper(true);
+    const after = ink(await printHtml(id, "?preview=true"));
+    expect(after).toContain(BLANK_BAND);
+    expect(after).not.toContain(CLINIC_LETTERHEAD);
+  });
+
+  it("a report signed on plain A4 prints the clinic's letterhead, as it always did", async () => {
+    await signerOnPaper(true);
+    const id = await newDraft("Signed on plain A4");
+    await signAt(id, {});
+    expect(await frozenPaper(id)).toBe(true);
+
+    await pinToCarePad(id);
+    const signed = ink(await printHtml(id, "?preview=true"));
+    expect(signed).not.toContain(BLANK_BAND);
+    // The positive half, and the reason the tests above are not both satisfied
+    // by a page that simply has no header: on this paper the software does draw
+    // its wordmark, address and rule.
+    expect(signed).toContain(CLINIC_LETTERHEAD);
+    expect(signed).toContain("hdr-rule");
+  });
+
+  it("nothing to read freezes no paper and prints what it printed before", async () => {
+    // Two shapes, one answer: an account that never touched the Header switch
+    // (no preference row, so the pad default), and a report signed with no
+    // signature block at all — which is every report already signed before this
+    // capture existed. Neither gets a band invented for it.
+    await signerOnPaper(null);
+    const noRow = await newDraft("Signed with no preference row");
+    await signAt(noRow, {});
+    expect(await frozenPaper(noRow)).toBe(true);
+
+    await signerOnPaper(false);
+    const noBlock = await newDraft("Signed with no signature block");
+    await signAt(noBlock, { signatureId: null });
+    expect(await frozenPaper(noBlock)).toBeNull();
+    const snap = (await freezeRow(noBlock))!.snapshot as Record<string, unknown>;
+    expect(snap).not.toHaveProperty("letterpadHeader");
+
+    for (const id of [noRow, noBlock]) {
+      await pinToCarePad(id);
+      const signed = ink(await printHtml(id, "?preview=true"));
+      expect(signed).not.toContain(BLANK_BAND);
+      expect(signed).toContain(CLINIC_LETTERHEAD);
+    }
   });
 });

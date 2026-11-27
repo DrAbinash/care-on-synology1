@@ -17,6 +17,7 @@ import {
   freezeReportPresentation, getReportPresentationFreeze, parseExplicitTemplateParam, resolveTemplateForRender,
   resolveTemplateRecordForRender, SignedPresentationCertificateError,
   resolvePublishedTemplateForSigning, signedPresentationRefusalBody,
+  captureLetterpadHeaderForSigning,
 } from "../lib/presentationTemplateStore";
 import type { CopyType, TemplateVersionRecord } from "../lib/presentationTemplateModel";
 
@@ -135,6 +136,7 @@ import {
   DEFAULT_INSTITUTIONAL_STYLE,
   effectiveFormatNudge,
   parseReportFormatNudge,
+  withLetterpadHeader,
   type ReportFormatNudge,
 } from "../lib/institutionalReportStyle";
 import {
@@ -3901,6 +3903,7 @@ export async function freezeSignedReportPresentation(
       patientId: patientReportsTable.patientId,
       status: patientReportsTable.status,
       stylePresetUsed: patientReportsTable.stylePresetUsed,
+      signatureId: patientReportsTable.signatureId,
     })
     .from(patientReportsTable)
     .where(eq(patientReportsTable.id, reportId))
@@ -3934,8 +3937,15 @@ export async function freezeSignedReportPresentation(
   // them. Captured, not required — see the note above.
   const style = await resolveInstitutionalStyle(report);
   if (opts?.certifyOnly) return record;
+  // Which sheet the signer prints on, as their own preference row had it at this
+  // instant. Without it the signed document ignored the Header switch entirely:
+  // a radiologist working on the pre-printed pad proofed a page whose top band
+  // was deliberately empty, pressed Sign, and every reprint after that printed
+  // the clinic's wordmark and address into the band the pad already carries.
   await freezeReportPresentation(
-    reportId, record, frozenIdentity, captureSignerDisplay(style), opts?.format ?? null, executor,
+    reportId, record, frozenIdentity, captureSignerDisplay(style), opts?.format ?? null,
+    await captureLetterpadHeaderForSigning(report.signatureId),
+    executor,
   );
   return record;
 }
@@ -4347,7 +4357,16 @@ async function renderReportVersionHtml(reportId: number, autoPrint: boolean, use
   // standard active selection → care-classic. Never throws; a resolution
   // problem can never stop a report from printing.
   const baseTemplate = await resolveTemplateForRender({ explicit: templateId, reportId, copyType });
-  const template = applyInstitutionalTemplateOverrides(baseTemplate, instStyle);
+  // The paper is part of what was signed, like the size and the signer flags.
+  // The Header switch is a property of the sheet in the printer, and the
+  // radiologist set it before they proofed the page; pressing Sign used to throw
+  // it away, so a report previewed on the pad's blank window printed the clinic's
+  // own address on top of the pad's every time it was reprinted. Read from the
+  // freeze, never from whoever is holding the print button now.
+  const template = withLetterpadHeader(
+    applyInstitutionalTemplateOverrides(baseTemplate, instStyle),
+    frozenPresentation?.letterpadHeader ?? null,
+  );
 
   let customStyles = "";
   try {

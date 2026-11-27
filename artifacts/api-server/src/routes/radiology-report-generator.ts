@@ -83,6 +83,7 @@ import {
   applyInstitutionalTemplateOverrides,
   buildReportSurfaceCss,
   parseReportFormatNudge,
+  withLetterpadHeader,
 } from "../lib/institutionalReportStyle";
 import {
   resolveDraftPrintKeyImagesDetailed,
@@ -2853,10 +2854,14 @@ radiologyReportGeneratorRouter.get("/drafts/:id/print-preview", async (req: Requ
   } catch {
     instStyle = null;
   }
-  const template = applyInstitutionalTemplateOverrides(baseTemplate, instStyle);
+  let template = applyInstitutionalTemplateOverrides(baseTemplate, instStyle);
 
-  // When the radiologist has disabled the letterpad header (for printing on
-  // pre-printed letterheads), suppress the CARE logo + address chrome.
+  // The Header switch is a paper choice, not a layout choice: OFF means the sheet
+  // in this printer is the clinic's pre-printed pad, whose top band already
+  // carries the CARE wordmark and address, so the software must print nothing
+  // there — and must not move the report up into it either. `withLetterpadHeader`
+  // is the same rule the signed surfaces apply from their freeze row, so the draft
+  // is proofed on the layout it will actually print on.
   try {
     const userId = (req as unknown as { staffSession?: { subjectId?: string | number } }).staffSession?.subjectId;
     if (userId) {
@@ -2864,16 +2869,7 @@ radiologyReportGeneratorRouter.get("/drafts/:id/print-preview", async (req: Requ
         .from(radiologyReportPreferencesTable)
         .where(eq(radiologyReportPreferencesTable.userId, Number(userId)))
         .limit(1);
-      if (prefs && !prefs.showLetterpadHeader) {
-        template.headerCfg = {
-          show: false,
-          showLogo: false,
-          showTagline: template.headerCfg?.showTagline ?? false,
-          showContact: template.headerCfg?.showContact ?? false,
-          style: template.headerCfg?.style ?? "banded",
-          logoPosition: template.headerCfg?.logoPosition,
-        };
-      }
+      if (prefs) template = withLetterpadHeader(template, prefs.showLetterpadHeader);
     }
   } catch { /* non-fatal: header shows as normal */ }
 
