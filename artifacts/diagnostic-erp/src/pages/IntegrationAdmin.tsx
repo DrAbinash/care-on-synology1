@@ -8,19 +8,43 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
 
+interface ErrorHelp {
+  kind: string; meaning: string; fix: string; reachedHope: boolean;
+}
 interface OutboxEvent {
   id: number; eventType: string; eventVersion: string; correlationId: string | null;
   status: string; attempts: number; maxAttempts: number; lastError: string | null;
   nextAttemptAt: string; sentAt: string | null; createdAt: string;
+  /** Derived server-side from `lastError` — what happened and what fixes it. */
+  errorHelp: ErrorHelp | null;
 }
 interface Partner {
   id: number; code: string; name: string; isActive: boolean;
   keyPrefix: string | null; lastUsedAt: string | null; permissions: unknown;
+  callbackUrl: string | null;
 }
 interface Mapping {
   id: number; sourceName: string; sourceCode: string | null;
   mappingStatus: string; careTestId: number | null; carePackageId: number | null;
+}
+interface CatalogueTest { id: number; name: string; code: string | null; department: string | null }
+interface CataloguePackage { id: number; name: string; code: string | null; testCount: number }
+interface UnmappedItem {
+  sourceTestName: string; sourceTestCode: string | null; sourceModality: string | null;
+  itemCount: number; referralCount: number;
+  hasUrgent: boolean; firstSeen: string | null; lastSeen: string | null;
+  activeMappings: Array<{ id: number; careTestId: number | null; carePackageId: number | null; careDisplayName: string | null }>;
+  draftMappings: Array<{ id: number; careTestId: number | null; carePackageId: number | null; careDisplayName: string | null }>;
+}
+interface Attempt {
+  id: number; attemptNo: number; status: string; httpStatus: number | null;
+  error: string | null; responseBody: string | null; createdAt: string; errorHelp: ErrorHelp | null;
+}
+interface CallbackProbe {
+  attempted: boolean; partnerCode: string; host: string | null; reachable: boolean;
+  httpStatus: number | null; durationMs: number; token: string; help: ErrorHelp | null; summary: string;
 }
 interface PermMeta { id: string; label: string; hint: string }
 
@@ -48,6 +72,9 @@ export default function IntegrationAdmin() {
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [newApiKey, setNewApiKey] = useState<string | null>(null);
+  const [probeResult, setProbeResult] = useState<CallbackProbe | null>(null);
+  const [mapFor, setMapFor] = useState<UnmappedItem | null>(null);
+  const [mapQuery, setMapQuery] = useState("");
 
   const outbox = useQuery<{ events: OutboxEvent[] }>({
     queryKey: ["intg-outbox", statusFilter],
@@ -61,11 +88,24 @@ export default function IntegrationAdmin() {
     queryKey: ["intg-permissions"],
     queryFn: () => api.get("/api/integration/admin/permissions"),
   });
+  // Catalogue rows an admin has drafted but not approved. Kept alongside the unmapped
+  // queue because they are different facts: this one is "a mapping exists and is
+  // waiting for a signature", that one is "a Hope line has no mapping at all". The old
+  // panel showed ONLY this, which is why it read "Nothing pending." while real
+  // referrals sat unsolvable.
   const pendingMappings = useQuery<{ mappings: Mapping[] }>({
     queryKey: ["intg-mappings-pending"],
     queryFn: () => api.get("/api/integration/admin/mappings?status=pending_review"),
   });
-  const attempts = useQuery<{ attempts: Array<{ id: number; attemptNo: number; status: string; httpStatus: number | null; error: string | null; createdAt: string }> }>({
+  // The queue that is actually true: unmapped items sitting on real Hope referrals.
+  // `pendingMappings` above can only ever list rows somebody already wrote into the
+  // catalogue, and the ingest path writes none, so it said "Nothing pending." while
+  // referrals sat unsolvable in the inbox.
+  const unmapped = useQuery<{ items: UnmappedItem[]; truncated: boolean }>({
+    queryKey: ["intg-unmapped-items"],
+    queryFn: () => api.get("/api/integration/admin/unmapped-items"),
+  });
+  const attempts = useQuery<{ attempts: Attempt[] }>({
     queryKey: ["intg-attempts", expanded],
     queryFn: () => api.get(`/api/integration/admin/outbox/${expanded}/attempts`),
     enabled: expanded != null,
@@ -82,13 +122,60 @@ export default function IntegrationAdmin() {
     qc.invalidateQueries({ queryKey: ["intg-outbox"] });
     qc.invalidateQueries({ queryKey: ["intg-partners"] });
     qc.invalidateQueries({ queryKey: ["intg-mappings-pending"] });
+    qc.invalidateQueries({ queryKey: ["intg-unmapped-items"] });
   };
   const ok = (msg: string) => { setBanner({ kind: "ok", msg }); refresh(); };
   const err = (e: unknown) => setBanner({ kind: "err", msg: (e as Error)?.message ?? "Action failed" });
 
+  // Retry re-queues the row; the useful part is telling the operator whether anything
+  // was actually fixed. A row whose last error was a name that does not resolve will
+  // dead-letter again on its first failure, and "Event re-queued for delivery." is how
+  // that got pressed twice over 23 rows on 2026-11-27.
   const retry = useMutation({
-    mutationFn: (id: number) => api.post(`/api/integration/admin/outbox/${id}/retry`, {}),
-    onSuccess: () => ok("Event re-queued for delivery."),
+    mutationFn: (id: number) => api.post<{ previousError: string | null; errorHelp: ErrorHelp | null }>(`/api/integration/admin/outbox/${id}/retry`, {}),
+    onSuccess: (r) => {
+      const help = r?.errorHelp;
+      // Two different facts, and the sentence must not swap them: a row that got an
+      // HTTP answer means the connection works and Hope said no, while a row that
+      // never resolved means nothing left CARE. "Not a delivery problem" over the
+      // first one would be a lie about a request Hope really received.
+      ok(
+        help
+          ? help.reachedHope
+            ? `Re-queued. The connection worked — the last failure was Hope's own answer: ${help.meaning} ${help.fix}`
+            : `Re-queued, but the last failure happened before any request reached Hope: ${help.meaning} ${help.fix}`
+          : "Event re-queued for delivery.",
+      );
+    },
+    onError: err,
+  });
+  const probe = useMutation({
+    mutationFn: () => api.get<{ probe: CallbackProbe }>(
+      `/api/integration/admin/callback-probe${hopePartner ? `?partnerId=${hopePartner.id}` : ""}`,
+    ),
+    onSuccess: (r) => setProbeResult(r.probe),
+    onError: err,
+  });
+
+  // The picker reuses the inbox's own catalogue search rather than a second copy of it:
+  // one list of active CARE tests and packages, so the two screens cannot drift.
+  const catalogue = useQuery<{ tests: CatalogueTest[]; packages: CataloguePackage[] }>({
+    queryKey: ["intg-catalogue", mapQuery],
+    queryFn: () => api.get(`/api/hope-referrals/catalogue?q=${encodeURIComponent(mapQuery)}`),
+    enabled: mapFor != null,
+    staleTime: 30_000,
+  });
+  const resolveItem = useMutation({
+    mutationFn: (v: { sourceName: string; sourceCode?: string | null; sourceModality?: string | null; careTestId?: number; carePackageId?: number }) =>
+      api.post<{ items: number; referrals: number; reusedMapping: boolean }>("/api/integration/admin/unmapped-items/resolve", v),
+    onSuccess: (r) => {
+      const plural = (n: number) => (n === 1 ? "" : "s");
+      setMapFor(null);
+      setMapQuery("");
+      ok(r.items > 0
+        ? `Saved in the catalogue and applied to ${r.items} pending test line${plural(r.items)} on ${r.referrals} referral${plural(r.referrals)} — those can be accepted now.`
+        : "Saved in the catalogue. Hope referrals that arrive with this name will map themselves.");
+    },
     onError: err,
   });
   const dispatch = useMutation({
@@ -272,7 +359,10 @@ export default function IntegrationAdmin() {
           Sync errors & advanced tools
         </summary>
         <div className="border-t px-3 pb-3 space-y-3">
-          <div className="flex gap-2 pt-2">
+          <div className="flex flex-wrap gap-2 pt-2">
+            <Button variant="outline" size="sm" onClick={() => probe.mutate()} disabled={probe.isPending}>
+              <Plug className="h-4 w-4 mr-1" />{probe.isPending ? "Testing…" : "Test connection to Hope"}
+            </Button>
             <Button variant="outline" size="sm" onClick={() => reconcile.mutate()} disabled={reconcile.isPending}>
               <RotateCw className="h-4 w-4 mr-1" />Reconcile results
             </Button>
@@ -287,27 +377,85 @@ export default function IntegrationAdmin() {
               <option value="sent">Sent</option>
             </select>
           </div>
+
+          {probeResult && (
+            <div className={`rounded-md border p-3 text-sm space-y-1 ${probeResult.reachable ? "border-green-200 bg-green-50/60" : "border-amber-200 bg-amber-50"}`}>
+              <div className="flex items-center gap-2">
+                {probeResult.reachable
+                  ? <CheckCircle2 className="h-4 w-4 text-green-600 shrink-0" />
+                  : <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />}
+                <span className="font-medium">
+                  {probeResult.reachable ? `Reachable — HTTP ${probeResult.httpStatus}` : "Not reachable from CARE's server"}
+                </span>
+                <button type="button" className="ml-auto text-xs opacity-60 hover:opacity-100" onClick={() => setProbeResult(null)}>✕</button>
+              </div>
+              <p className="text-xs">{probeResult.summary}</p>
+              {probeResult.help && (
+                <p className="text-xs text-amber-900"><strong>What to do:</strong> {probeResult.help.fix}</p>
+              )}
+              <p className="text-[11px] text-muted-foreground">
+                A probe is a GET with no signature, so an answer here proves the network path —
+                never that Hope accepted a report. Only the rows below say that.
+              </p>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-slate-50 text-left text-xs text-muted-foreground">
-                <tr><th className="p-2">Event</th><th className="p-2">Referral</th><th className="p-2">Status</th><th className="p-2">Error</th><th className="p-2"></th></tr>
+                <tr><th className="p-2">Event</th><th className="p-2">Referral</th><th className="p-2">Status</th><th className="p-2">What happened</th><th className="p-2"></th></tr>
               </thead>
               <tbody>
                 {outbox.isLoading && <tr><td colSpan={5} className="p-4 text-muted-foreground">Loading…</td></tr>}
                 {outbox.data?.events.length === 0 && <tr><td colSpan={5} className="p-4 text-green-700"><CheckCircle2 className="inline h-4 w-4 mr-1" />All synced.</td></tr>}
                 {outbox.data?.events.map((e) => (
                   <Fragment key={e.id}>
-                    <tr className="border-t">
-                      <td className="p-2">{e.eventType}</td>
+                    <tr className="border-t align-top">
+                      <td className="p-2">{e.eventType}<div className="text-[11px] text-muted-foreground">{e.attempts}/{e.maxAttempts} attempts</div></td>
                       <td className="p-2 text-xs">{e.correlationId ?? "—"}</td>
                       <td className="p-2"><span className={`text-[10px] rounded px-1.5 py-0.5 ${statusBadge(e.status)}`}>{e.status}</span></td>
-                      <td className="p-2 text-xs text-red-700 truncate max-w-[180px]">{e.lastError ?? "—"}</td>
-                      <td className="p-2">
-                        {(e.status === "dead" || e.status === "failed") && (
-                          <Button size="sm" variant="outline" onClick={() => retry.mutate(e.id)}>Retry</Button>
+                      <td className="p-2 text-xs max-w-[340px]">
+                        <div className="text-red-700 break-words">{e.lastError ?? "—"}</div>
+                        {e.errorHelp && (
+                          <>
+                            <div className="text-slate-700 mt-0.5">{e.errorHelp.meaning}</div>
+                            <div className="text-[11px] text-muted-foreground mt-0.5">{e.errorHelp.fix}</div>
+                          </>
                         )}
                       </td>
+                      <td className="p-2 whitespace-nowrap">
+                        {(e.status === "dead" || e.status === "failed") && (
+                          <Button size="sm" variant="outline" onClick={() => retry.mutate(e.id)}>Retry</Button>
+                        )}{" "}
+                        {/* The advice above says "open the attempt history". If nothing
+                            sets `expanded`, that instruction leads nowhere — so the
+                            control has to exist for the sentence to be true. */}
+                        <Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === e.id ? null : e.id)}>
+                          {expanded === e.id ? "Hide" : "History"}
+                        </Button>
+                      </td>
                     </tr>
+                    {expanded === e.id && (
+                      <tr className="bg-slate-50/60">
+                        <td colSpan={5} className="p-2">
+                          {attempts.isLoading && <div className="text-xs text-muted-foreground">Loading…</div>}
+                          {attempts.data?.attempts.length === 0 && (
+                            <div className="text-xs text-muted-foreground">
+                              No attempt recorded — CARE never sent this event (a configuration gap, not a rejection by Hope).
+                            </div>
+                          )}
+                          <ul className="text-[11px] space-y-1">
+                            {(attempts.data?.attempts ?? []).slice(0, 8).map((a) => (
+                              <li key={a.id} className="flex flex-wrap gap-2">
+                                <span className="text-muted-foreground shrink-0">#{a.attemptNo} {new Date(a.createdAt).toLocaleString()}</span>
+                                <span className="shrink-0">{a.httpStatus ? `HTTP ${a.httpStatus}` : a.error ?? a.status}</span>
+                                {a.errorHelp && <span className="text-slate-600">{a.errorHelp.meaning}</span>}
+                              </li>
+                            ))}
+                          </ul>
+                        </td>
+                      </tr>
+                    )}
                   </Fragment>
                 ))}
               </tbody>
@@ -319,16 +467,107 @@ export default function IntegrationAdmin() {
       <section className="rounded-lg border border-slate-200">
         <div className="flex items-center gap-2 p-3 border-b">
           <FlaskConical className="h-4 w-4 text-orange-600" />
-          <h2 className="font-medium">Test name mappings to review</h2>
+          <h2 className="font-medium">Hope test names CARE could not price</h2>
+          <span className="text-xs text-muted-foreground ml-auto">
+            {unmapped.data ? `${unmapped.data.items.length}${unmapped.data.truncated ? "+" : ""} name${unmapped.data.items.length === 1 ? "" : "s"}` : ""}
+          </span>
         </div>
         <div className="p-2 flex flex-col gap-1">
-          {pendingMappings.data?.mappings.length === 0 && (
-            <div className="text-sm text-green-700 p-2"><CheckCircle2 className="inline h-4 w-4 mr-1" />Nothing pending.</div>
+          {(pendingMappings.data?.mappings.length ?? 0) > 0 && (
+            <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded p-2">
+              {pendingMappings.data!.mappings.length} drafted mapping{pendingMappings.data!.mappings.length === 1 ? "" : "s"} in the catalogue still awaiting approval
+              ({pendingMappings.data!.mappings.slice(0, 6).map((m) => m.sourceName).join(", ")}
+              {pendingMappings.data!.mappings.length > 6 ? ", …" : ""}).
+            </div>
           )}
-          {pendingMappings.data?.mappings.map((m) => (
-            <div key={m.id} className="flex items-center justify-between rounded-md border p-2 text-sm">
-              <div><span className="font-medium">{m.sourceName}</span></div>
-              <span className="text-xs text-muted-foreground">{m.careTestId ? `→ test ${m.careTestId}` : "needs mapping"}</span>
+          {unmapped.isLoading && <div className="text-sm text-muted-foreground p-2">Loading…</div>}
+          {unmapped.data?.items.length === 0 && (
+            <div className="text-sm text-green-700 p-2"><CheckCircle2 className="inline h-4 w-4 mr-1" />Nothing pending — every test name on an open Hope referral maps to a CARE item.</div>
+          )}
+          {unmapped.data?.truncated && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">
+              Showing the 200 most-requested names. More are still unmapped.
+            </div>
+          )}
+          {(unmapped.data?.items ?? []).map((it) => (
+            <div key={it.sourceTestName} className="rounded-md border p-2 text-sm space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{it.sourceTestName || "(blank)"}</span>
+                {it.sourceTestCode && <span className="text-xs text-muted-foreground">code {it.sourceTestCode}</span>}
+                {it.hasUrgent && <Badge className="bg-red-100 text-red-800">urgent</Badge>}
+                <span className="text-xs text-muted-foreground">
+                  {it.itemCount} line{it.itemCount === 1 ? "" : "s"} on {it.referralCount} referral{it.referralCount === 1 ? "" : "s"}
+                </span>
+                <Button
+                  size="sm" variant="outline" className="ml-auto"
+                  onClick={() => { setMapFor(it); setMapQuery(""); }}
+                  disabled={resolveItem.isPending}
+                >
+                  {it.activeMappings.length > 0 ? "Apply existing mapping" : "Map this name"}
+                </Button>
+              </div>
+              {it.activeMappings.length > 0 && (
+                <div className="text-xs text-blue-800 bg-blue-50 border border-blue-200 rounded p-2">
+                  The catalogue already knows this name ({it.activeMappings.map((m) => m.careDisplayName ?? `item ${m.careTestId ?? m.carePackageId}`).join(", ")}).
+                  These referrals arrived before it was saved, or were prescribed with different wording — applying it books them without a new decision.
+                </div>
+              )}
+              {it.draftMappings.length > 0 && it.activeMappings.length === 0 && (
+                <div className="text-xs text-muted-foreground">
+                  {it.draftMappings.length} unapproved mapping{it.draftMappings.length === 1 ? "" : "s"} exists for this name — approving one in the catalogue list will clear these.
+                </div>
+              )}
+              {mapFor?.sourceTestName === it.sourceTestName && (
+                <div className="border-t pt-2 space-y-2">
+                  <Input
+                    autoFocus
+                    placeholder="Search CARE tests or packages…"
+                    value={mapQuery}
+                    onChange={(e) => setMapQuery(e.target.value)}
+                    className="h-8 text-sm"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {mapFor.sourceTestName.includes("+")
+                      ? "This line names several investigations together — pick the CARE PACKAGE that contains them, not one test."
+                      : "Pick the CARE item this should be billed as. The same choice then applies to every open referral waiting on this name."}
+                  </p>
+                  {catalogue.isLoading && <div className="text-xs text-muted-foreground">Searching…</div>}
+                  <div className="max-h-56 overflow-y-auto space-y-1">
+                    {(catalogue.data?.tests ?? []).map((t) => (
+                      <button
+                        key={`t${t.id}`} type="button"
+                        className="w-full text-left rounded border px-2 py-1 text-xs hover:bg-slate-50 flex items-center gap-2"
+                        onClick={() => resolveItem.mutate({
+                          sourceName: it.sourceTestName, sourceCode: it.sourceTestCode, sourceModality: it.sourceModality, careTestId: t.id,
+                        })}
+                      >
+                        <span className="font-medium">{t.name}</span>
+                        <span className="text-muted-foreground">{t.code ?? "—"} · {t.department ?? "—"}</span>
+                        <span className="ml-auto text-blue-700">map to this test</span>
+                      </button>
+                    ))}
+                    {(catalogue.data?.packages ?? []).map((p) => (
+                      <button
+                        key={`p${p.id}`} type="button"
+                        className="w-full text-left rounded border px-2 py-1 text-xs hover:bg-slate-50 flex items-center gap-2"
+                        onClick={() => resolveItem.mutate({
+                          sourceName: it.sourceTestName, sourceCode: it.sourceTestCode, sourceModality: it.sourceModality, carePackageId: p.id,
+                        })}
+                      >
+                        <span className="font-medium">{p.name}</span>
+                        <Badge variant="secondary" className="text-[10px]">package · {p.testCount} tests</Badge>
+                        <span className="ml-auto text-blue-700">map to this package</span>
+                      </button>
+                    ))}
+                    {catalogue.data && catalogue.data.tests.length === 0 && catalogue.data.packages.length === 0 && (
+                      <div className="text-xs text-muted-foreground p-1">
+                        Nothing in the CARE catalogue matches “{mapQuery}”. If CARE genuinely does not offer this test, decline the line on the referral instead of inventing an item.
+                      </div>
+                    )}
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => { setMapFor(null); setMapQuery(""); }}>Cancel</Button>
+                </div>
+              )}
             </div>
           ))}
         </div>
