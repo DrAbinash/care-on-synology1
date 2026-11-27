@@ -226,6 +226,11 @@ export default function VoiceCommandBar({
                   {alt}
                 </Button>
               ))}
+              {/* A pointer, not a chip: every chip above is a command the parser
+                  accepts, so the full list has to live somewhere unclickable. */}
+              <span className="text-[10px] text-muted-foreground" data-testid="voice-help-hint">
+                or open Voice help for the full list
+              </span>
             </div>
           )}
           {voice.pending.editableText != null && !voice.pending.verdict.blocked && (
