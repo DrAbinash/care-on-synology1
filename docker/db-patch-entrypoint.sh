@@ -186,14 +186,58 @@ done
 # 600 MB table is not reversible by "restart the old image".
 CHECK_SCHEMA_RE='CREATE[[:space:]]+(TABLE|INDEX|SCHEMA|TYPE)|ALTER[[:space:]]+TABLE|DROP[[:space:]]+(TABLE|INDEX|SCHEMA|TYPE)|ADD[[:space:]]+COLUMN|DROP[[:space:]]+COLUMN|RENAME[[:space:]]+TO|TRUNCATE'
 CHECK_DESTRUCTIVE_RE='DROP[[:space:]]+TABLE|DROP[[:space:]]+COLUMN|DROP[[:space:]]+CONSTRAINT|TRUNCATE|DELETE[[:space:]]+FROM|ALTER[[:space:]]+COLUMN[^;]*TYPE|DROP[[:space:]]+NOT[[:space:]]+NULL'
+# Dollar-quoted bodies ($fn$ … $fn$) can carry a line that starts with `--` as
+# executable text, so a file containing one is classified from its raw bytes.
+DOLLAR_QUOTE_RE='(\$\$|\$[A-Za-z_][A-Za-z0-9_]*\$)'
+
+# Blank the prose of a migration file so the classification reads statements, not
+# rationale: a whole-line `--` comment is not executed, and neither is the text
+# inside /* … */. Measured on the shipped tree, 17 of 238 migration files mention
+# one of the destructive words while explaining what they do NOT do — including
+# "No DROP/TRUNCATE" in a comment above a bare ADD COLUMN. Grep cannot tell those
+# apart, so each one would demand a backup taken within FRESH_BACKUP_MAX_AGE_MINUTES
+# (60) plus --approve-destructive for a change that loses nothing, and a deploy
+# that stops for a reason the operator cannot read is a deploy that teaches him to
+# wave the gate through.
+#
+# One output line per input line, so `grep -n` evidence still names the line the
+# operator has to open the file at. The anchor is spaces-only (`^ *--`) because
+# this runs under busybox awk inside care-db-patch-v2, where a tab escape in a
+# bracket set is not portable — a tab-indented comment then stays visible, which
+# can only ever over-report, never hide.
+strip_sql_prose() {
+  awk '
+    BEGIN { blk = 0 }
+    {
+      if (blk) {
+        if (match($0, /\*\//)) { $0 = substr($0, RSTART + 2); blk = 0 }
+        else { print ""; next }
+      }
+      if ($0 ~ /^ *--/) { print ""; next }
+      out = ""; rest = $0
+      while (match(rest, /\/\*/)) {
+        out = out substr(rest, 1, RSTART - 1)
+        rest = substr(rest, RSTART + 2)
+        if (match(rest, /\*\//)) { out = out substr(rest, 1, RSTART - 1); rest = substr(rest, RSTART + 2) }
+        else { out = out rest; rest = ""; blk = 1 }
+      }
+      print out rest
+    }
+  ' "$1"
+}
 
 # Print one migration file's classification as the CHECK_* facts deploy.sh reads.
 check_classify_file() {
   if [ "$2" = "drizzle" ]; then _cf="${DRIZZLE_DIR}/$1.sql"; else _cf="${FEATURE_DIR}/$1"; fi
-  if grep -qiE "${CHECK_SCHEMA_RE}" "${_cf}"; then
+  if grep -qE "${DOLLAR_QUOTE_RE}" "${_cf}"; then
+    _scan="$(cat "${_cf}")"
+  else
+    _scan="$(strip_sql_prose "${_cf}")"
+  fi
+  if printf '%s\n' "${_scan}" | grep -qiE "${CHECK_SCHEMA_RE}"; then
     CHECK_SCHEMA_CHANGING=yes
   fi
-  _hits=$(grep -niE "${CHECK_DESTRUCTIVE_RE}" "${_cf}" | cut -c1-120)
+  _hits=$(printf '%s\n' "${_scan}" | grep -niE "${CHECK_DESTRUCTIVE_RE}" | cut -c1-120)
   if [ -n "${_hits}" ]; then
     CHECK_DESTRUCTIVE=yes
     echo "CHECK_DESTRUCTIVE_FILE $2 $1"

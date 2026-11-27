@@ -305,6 +305,31 @@ const rules = {
     return /--check\|--dry-run\) CHECK_ONLY=1 ;;/.test(t)
       && /\*\) warn "Ignoring unknown argument/.test(t);
   },
+  /** Classification reads a migration's statements, not its prose. Measured on
+   *  the shipped tree: 17 of 238 files name `TRUNCATE`/`DROP TABLE` only while
+   *  saying they do neither, and a raw grep gates each one behind a backup taken
+   *  within FRESH_BACKUP_MAX_AGE_MINUTES (60) plus `--approve-destructive` — which
+   *  is how a bare `ADD COLUMN IF NOT EXISTS` would stop a production deploy.
+   *  A dollar-quoted file keeps the raw scan: inside `$fn$ … $fn$` a line that
+   *  begins with `--` can be executable text, and a false "safe" costs data. */
+  classificationIgnoresSqlProse(t) {
+    const body = fnBody(t, "check_classify_file");
+    if (!body) return false;
+    // Both verdicts read the stripped variable, and neither greps the file.
+    if (!/printf '%s\\n' "\$\{_scan\}" \| grep -niE "\$\{CHECK_DESTRUCTIVE_RE\}"/.test(body)) return false;
+    if (!/printf '%s\\n' "\$\{_scan\}" \| grep -qiE "\$\{CHECK_SCHEMA_RE\}"/.test(body)) return false;
+    if (/grep -n?iE "\$\{CHECK_DESTRUCTIVE_RE\}" "\$\{_cf\}"/.test(body)) return false;
+    // The dollar-quote fallback must be the branch that skips the stripping.
+    if (!/if grep -qE "\$\{DOLLAR_QUOTE_RE\}" "\$\{_cf\}"; then/.test(body)) return false;
+    if (!/_scan="\$\(cat "\$\{_cf\}"\)"/.test(body)) return false;
+    if (!/strip_sql_prose "\$\{_cf\}"/.test(body)) return false;
+    // And the stripper must blank whole-line `--` comments while emitting one
+    // line per input line, so `grep -n` evidence still names the real line.
+    const strip = fnBody(t, "strip_sql_prose");
+    if (!strip) return false;
+    if (!/\$0 ~ \/\^/.test(strip)) return false;
+    return /\{ print ""; next \}/.test(strip);
+  },
 };
 
 describe("care-db-patch-v2: a failed migration cannot report success", () => {
@@ -412,6 +437,10 @@ describe("care-db-patch-v2: the hardening the deployment spec asked for", () => 
 describe("care-db-patch-v2 --check: the read-only pre-flight deploy.sh reads", () => {
   it("the flag is parsed, and an unknown argument is announced rather than obeyed", () => {
     expect(rules.checkArgParsing(code)).toBe(true);
+  });
+
+  it("destructive and schema classification read statements, not comment prose", () => {
+    expect(rules.classificationIgnoresSqlProse(code)).toBe(true);
   });
 
   it("the check branch touches nothing: no ledger write, no apply, one dispatch, and it leaves", () => {
@@ -547,6 +576,20 @@ describe("the gate can fail (positive controls)", () => {
       t.replace('; check_classify_file "${_n}" "${_k}" ;;', " ;;")
         .replace('current) _cur=$((_cur + 1)) ;;', 'current) _cur=$((_cur + 1)); check_classify_file "${_n}" "${_k}" ;;'),
       "checkConservativeWhenItCannotKnow"],
+    ["destructive classification greps the raw file again", (t) =>
+      t.replace("printf '%s\\n' \"${_scan}\" | grep -niE \"${CHECK_DESTRUCTIVE_RE}\"",
+        'grep -niE "${CHECK_DESTRUCTIVE_RE}" "${_cf}"'),
+      "classificationIgnoresSqlProse"],
+    ["schema classification greps the raw file again", (t) =>
+      t.replace("printf '%s\\n' \"${_scan}\" | grep -qiE \"${CHECK_SCHEMA_RE}\"",
+        'grep -qiE "${CHECK_SCHEMA_RE}" "${_cf}"'),
+      "classificationIgnoresSqlProse"],
+    ["a dollar-quoted body gets stripped like plain SQL", (t) =>
+      t.replace('_scan="$(cat "${_cf}")"', '_scan="$(strip_sql_prose "${_cf}")"'),
+      "classificationIgnoresSqlProse"],
+    ["the comment stripper passes whole-line comments through", (t) =>
+      t.replace('if ($0 ~ /^ *--/) { print ""; next }', 'if (false) { print ""; next }'),
+      "classificationIgnoresSqlProse"],
   ];
 
   for (const [name, mutate, rule] of mutates) {
