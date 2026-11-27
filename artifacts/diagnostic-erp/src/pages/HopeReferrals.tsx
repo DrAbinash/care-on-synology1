@@ -16,7 +16,7 @@ import { api } from "@/lib/fetchApi";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import { doctorLabel, historyEntries, diagnosisEntries } from "@/lib/referralDisplay";
+import { doctorLabel, historyEntries, diagnosisEntries, redeliverySummary } from "@/lib/referralDisplay";
 
 interface ReferralListItem {
   id: number; referralUuid: string; patientName: string; patientPhone: string | null;
@@ -44,7 +44,7 @@ interface ReferralDetail {
     expectedItemCount: number | null;
   };
   items: ReferralItem[];
-  events: Array<{ id: number; eventType: string; actorName: string | null; organisation: string | null; reason: string | null; createdAt: string }>;
+  events: Array<{ id: number; eventType: string; actorName: string | null; organisation: string | null; reason: string | null; createdAt: string; payload?: { added?: number; withdrawn?: string[]; wouldAdd?: string[] } | null }>;
   patientMatch: { outcome: string; confidence: number; method: string; candidates: MatchCandidate[]; conflictReason?: string } | null;
   carePatient: { id: number; patientId: string; name: string; phone: string } | null;
 }
@@ -167,6 +167,11 @@ export default function HopeReferrals() {
   // own — so Hope sends the count it prescribed, and a disagreement is shown.
   const expectedItems = d?.referral.expectedItemCount ?? null;
   const itemCountMismatch = expectedItems != null && d != null && expectedItems !== d.items.length;
+  // A prescription is re-sent whenever Hope re-saves the visit, and the doctor
+  // usually adds lines by then. Those lines used to be discarded silently by the
+  // receiver; they now land here, and the desk must be able to tell a sheet that
+  // grew from one it was handed whole.
+  const redelivery = redeliverySummary(d?.events);
 
   // A disabled button that says nothing is how an unmapped referral sat in the
   // inbox for days: the desk could see Accept was grey but not what would make
@@ -292,6 +297,32 @@ export default function HopeReferrals() {
                     {expectedItems > d.items.length
                       ? "Lines are missing — read the prescription against this list before accepting, and add anything absent as a separate CARE order line."
                       : "CARE holds more lines than Hope counted; check for a duplicate before billing."}
+                  </div>
+                </div>
+              )}
+
+              {(redelivery.added > 0 || redelivery.withdrawn.length > 0 || redelivery.refused.length > 0) && (
+                <div className="rounded-md border border-orange-200 bg-orange-50 p-3 text-sm text-orange-800 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                  <div className="flex flex-col gap-1">
+                    {redelivery.added > 0 && (
+                      <div>
+                        <b>Hope re-sent this prescription and added {redelivery.added} more investigation{redelivery.added === 1 ? "" : "s"}.</b>{" "}
+                        They are listed below with the rest — map them before creating the order, or the patient goes unscheduled.
+                      </div>
+                    )}
+                    {redelivery.withdrawn.length > 0 && (
+                      <div>
+                        Hope’s newer sheet no longer asks for {redelivery.withdrawn.length} of these lines. Care keeps them until
+                        you decline them here.
+                      </div>
+                    )}
+                    {redelivery.refused.length > 0 && (
+                      <div>
+                        <b>A later send from Hope carried {redelivery.refused.length} investigation{redelivery.refused.length === 1 ? "" : "s"} Care did not add,</b>{" "}
+                        because this referral is already an order. Add {redelivery.refused.length === 1 ? "it" : "them"} to the order in Care instead.
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

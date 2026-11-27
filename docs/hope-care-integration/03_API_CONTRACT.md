@@ -32,7 +32,8 @@ new path segment (`/api/integration/v2`).
 ### `POST /api/integration/v1/diagnostic-referrals`  · `diagnostic_referral:create`
 Create/receive a referral. **Idempotent** on `referralUuid` (immutable) and
 `idempotencyKey` (per delivery). A repeat returns `200` with `replayed:true`; a
-first receipt returns `201`.
+first receipt returns `201`. A repeat is not ignored: its `tests` array is
+reconciled against the stored lines — see §2b.
 
 Request:
 ```jsonc
@@ -93,12 +94,19 @@ Response `201`:
 
 ### 2a. `source.orderedItemCount` — the completeness anchor (contract 1.1)
 
-CARE stores one `diagnostic_referral_items` row per element of `tests[]`. If the sender
-merged two prescriptions into one string — which is what HOPE's own printer did to
-`"X-RAY CERVICAL SPINE AP/LAT"` and to four radiology lines on the 27 Nov prescription —
-the array simply arrives shorter, and from CARE's side a four-item array is
-indistinguishable from an eight-line prescription that was legitimately written as four.
-Nothing downstream can reconstruct what was lost, because the lost text is gone.
+CARE stores one `diagnostic_referral_items` row per element of `tests[]`, so the array
+can arrive shorter than the sheet the doctor signed. On the 27 Nov prescription one
+element carried `CBC/B SUGAR/B UREA/S CREATININE/TSH` — five named tests, because a
+tight slash is not a boundary to the printer either and the doctor wrote them on one
+line. Any boundary the printer honours that the emitter does not has the same effect:
+the pieces ship as one long un-matchable name instead of several orders. And an array
+can be short for a reason that is not a defect at all — see §2b, where the first
+delivery of that same prescription held four lines because the visit only had four
+investigations in it at that minute.
+
+Either way CARE cannot tell the two apart: a four-item array is indistinguishable from
+an eight-line prescription that was legitimately written as four, and nothing downstream
+can reconstruct what was lost, because the lost text is gone.
 
 So the sender states what it counted. `orderedItemCount` is:
 
@@ -125,6 +133,46 @@ must not render "counts agree" for a referral that never said.
 
 Older CARE builds ignore the unknown field, so HOPE can send it today; `contractVersion`
 is advisory and is echoed back unchanged in the response body and `/health`.
+
+### 2b. A repeat delivery reconciles the item list (contract 1.1)
+
+HOPE re-emits whenever the visit is saved again, and a doctor commonly adds
+investigations after the first send. Care used to short-circuit on
+`referralUuid` and return the stored referral **without looking at `tests`**, so
+the added lines were discarded while HOPE marked the outbox row `sent`. Measured
+on production 2026-11-27: Care accepted four lines at 17:41:55Z, the visit was
+re-saved at 17:45:25Z, and the eight-line re-send that arrived at 17:45:54Z
+changed nothing. Both screens said the referral was received.
+
+A repeat delivery now:
+
+1. matches each incoming line against the stored ones on **either** its
+   normalised name or its code, so a re-typed line or a line that gained a code
+   is not inserted twice;
+2. inserts the lines Care has never stored, numbered after the existing ones, and
+   runs the same catalogue mapping over them — so a late line appears in the
+   unmapped queue like any other;
+3. stores the newer `source.orderedItemCount` when the sender declares one, so
+   §2a's guard reads the current sheet rather than the first one;
+4. writes `referral.redelivery_reconciled` with `added`, `addedNames`,
+   `withdrawn`, `storedItemCount`, and returns `itemsAdded` in the response body;
+5. shows an orange notice on the referral in the Hope inbox saying how many lines
+   arrived late.
+
+What it never does:
+
+- **delete.** A line the newer sheet dropped is reported in `withdrawn` and kept;
+  it may already be billed. Staff decline it in Care.
+- **add anything once the referral is an order.** Past the `PUT … /amend` window
+  (`PRESCRIBED`, `OFFERED_TO_CARE`, `SENT_TO_CARE`, `RECEIVED_BY_CARE`,
+  `PATIENT_CONTACTED`, `PATIENT_ACCEPTED`) the lines are not inserted: Care writes
+  `referral.redelivery_refused` with `wouldAdd` and the inbox names the count, so
+  the amendment happens where the money is.
+- **emit a second receipt.** One `diagnostic_referral.received` ack per referral;
+  a re-delivery does not re-open the patient match or duplicate the audit receipt.
+
+An identical body re-sent (a poller retry, a double save) adds nothing and writes
+nothing.
 
 ### `GET /api/integration/v1/diagnostic-referrals/:referralUuid` · `diagnostic_referral:read`
 Poll status. Returns header status, `matchStatus`, `mappingStatus`, and per-item statuses.

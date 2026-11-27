@@ -144,6 +144,17 @@ function installWire() {
     summary: probeHelp?.meaning ?? "The probe failed.",
   };
 
+  type RefEvent = {
+    id: number; eventType: string; actorName: string | null; organisation: string | null;
+    reason: string | null; createdAt: string;
+    payload?: { added?: number; addedNames?: string[]; withdrawn?: string[]; wouldAdd?: string[]; storedItemCount?: number } | null;
+  };
+
+  const events: RefEvent[] = [
+    { id: 1, eventType: "referral.received", actorName: null, organisation: "HOPE", reason: null, createdAt: "2026-11-27T18:02:00.000Z" },
+    { id: 2, eventType: "referral.item_count_mismatch", actorName: "system", organisation: "CARE", reason: "sender_count_differs_from_received_items", createdAt: "2026-11-27T18:02:01.000Z" },
+  ];
+
   const detail = () => ({
     referral: {
       id: REFERRAL_ID, referralUuid: "synthetic-4101-0000-000000000000",
@@ -163,10 +174,7 @@ function installWire() {
       expectedItemCount: ORDERED,
     },
     items,
-    events: [
-      { id: 1, eventType: "referral.received", actorName: null, organisation: "HOPE", reason: null, createdAt: "2026-11-27T18:02:00.000Z" },
-      { id: 2, eventType: "referral.item_count_mismatch", actorName: "system", organisation: "CARE", reason: "sender_count_differs_from_received_items", createdAt: "2026-11-27T18:02:01.000Z" },
-    ],
+    events,
     patientMatch: { outcome: "matched", confidence: 96, method: "phone_exact", candidates: [] },
     carePatient: { id: 8801, patientId: "P-08801", name: "Synthetic Test Patient", phone: "9000000001" },
   });
@@ -177,6 +185,7 @@ function installWire() {
   return {
     session,
     items,
+    events,
     catalogueWrites,
     mapWrites,
     retryPresses,
@@ -466,6 +475,97 @@ test.describe("HOPE referral round — rendered in Chromium", () => {
     await expect(detailPane.getByText("4 unmapped")).toBeVisible();
     await expect(detailPane.getByRole("button", { name: /Accept all & create CARE order/ })).toBeDisabled();
     await attachShot(page, info, "04-detail-full", detailPane);
+
+    await attachWireLog(info, wire);
+    expect(wire.blocked, `off-origin / unmocked traffic: ${wire.blocked.join(", ")}`).toEqual([]);
+  });
+
+  test("inbox: a re-send that added investigations lands them and says so", async ({ page, context }, info) => {
+    const wire = installWire();
+    await serveWire(context, wire);
+    await page.goto("/hope-referrals");
+    await page.getByRole("heading", { name: "HOPE Referrals" }).waitFor();
+    const detailPane = page.locator("div.rounded-lg.border-slate-200").last();
+
+    await page.locator("button", { hasText: "Synthetic Test Patient" }).first().click();
+    await detailPane.getByText("UHID900004").waitFor();
+    // Before: four lines against eight prescribed. Red, and only red.
+    await expect(detailPane.locator("div", { hasText: "Hope prescribed" }).last())
+      .toContainText(`CARE received ${RECEIVED}`);
+    await expect(detailPane.locator("div.bg-orange-50")).toHaveCount(0);
+    await attachShot(page, info, "14-before-redelivery", detailPane);
+
+    // The delivery Care used to discard: the same referral re-sent after the
+    // doctor added lines, plus the reconcile event the receiver writes for them.
+    const late = [
+      { id: 7105, lineNo: 5, code: "CTHEAD", name: "CT HEAD WITHOUT CONTRAST" },
+      { id: 7106, lineNo: 6, code: "USGKUB", name: "USG KUB" },
+      { id: 7107, lineNo: 7, code: "ECHO2D", name: "2D ECHO" },
+      { id: 7108, lineNo: 8, code: "PFT", name: "PULMONARY FUNCTION TEST" },
+    ];
+    for (const l of late) {
+      wire.items.push({
+        id: l.id, lineNo: l.lineNo, sourceTestCode: l.code, sourceTestName: l.name,
+        careTestId: null, carePackageId: null, careDisplayName: null,
+        department: null, modality: null, itemStatus: "unmapped", resolvedTestIds: [], careModality: "",
+      });
+    }
+    wire.events.push({
+      id: 3, eventType: "referral.redelivery_reconciled", actorName: null, organisation: "HOPE",
+      reason: "redelivery_after_source_edit", createdAt: "2026-11-27T18:06:00.000Z",
+      payload: { added: late.length, addedNames: late.map((l) => l.name), withdrawn: [], storedItemCount: 8 },
+    });
+
+    await page.reload();
+    await page.getByRole("heading", { name: "HOPE Referrals" }).waitFor();
+    await page.locator("button", { hasText: "Synthetic Test Patient" }).first().click();
+    await detailPane.getByText("UHID900004").waitFor();
+
+    // After: every added line is workable, so the picker is offered eight times —
+    // the number the desk would have billed for if the re-send had stayed lost.
+    await expect(detailPane.getByRole("button", { name: "map this test" })).toHaveCount(8);
+    // One element per added line: the row prints the name AND its source code, so
+    // an exact-text match would never find it.
+    for (const l of late) await expect(detailPane.getByText(l.name, { exact: false })).toHaveCount(1);
+
+    // The red alarm is gone because the referral is now complete, and what is left
+    // is the sentence that tells the desk the list grew after they read the sheet.
+    await expect(detailPane.getByText("Hope prescribed 8 investigations")).toHaveCount(0);
+    const banner = detailPane.locator("div.bg-orange-50");
+    await expect(banner).toHaveCount(1);
+    await expect(banner).toContainText("Hope re-sent this prescription and added 4 more investigations.");
+    await expect(banner).toContainText("map them before creating the order");
+    await attachShot(page, info, "15-redelivery-banner", banner);
+
+    // And the fact is in the trail it came from, not only in the banner.
+    await expect(detailPane.getByText("referral.redelivery_reconciled")).toBeVisible();
+    await attachShot(page, info, "16-redelivery-trail", detailPane);
+
+    // The other two sentences of the same notice, and the reason the count is
+    // summed: the API returns the trail newest-first, so a `find` would read the
+    // OLDEST re-delivery as the current one. Appending proves order-independence.
+    wire.events.push({
+      id: 4, eventType: "referral.redelivery_reconciled", actorName: null, organisation: "HOPE",
+      reason: "redelivery_after_source_edit", createdAt: "2026-11-27T18:12:00.000Z",
+      payload: { added: 1, addedNames: ["SERUM CALCIUM"], withdrawn: ["ECG"], storedItemCount: 9 },
+    });
+    wire.events.push({
+      id: 5, eventType: "referral.redelivery_refused", actorName: null, organisation: "HOPE",
+      reason: "not_amendable_at_CARE_ORDER_CREATED", createdAt: "2026-11-27T18:20:00.000Z",
+      payload: { wouldAdd: ["BONE DENSITOMETRY"] },
+    });
+
+    await page.reload();
+    await page.getByRole("heading", { name: "HOPE Referrals" }).waitFor();
+    await page.locator("button", { hasText: "Synthetic Test Patient" }).first().click();
+    await detailPane.getByText("UHID900004").waitFor();
+    const banner2 = detailPane.locator("div.bg-orange-50");
+    await expect(banner2).toContainText("added 5 more investigations");
+    await expect(banner2).toContainText("no longer asks for 1 of these lines");
+    await expect(banner2).toContainText("carried 1 investigation Care did not add");
+    await expect(banner2).toContainText("Add it to the order in Care instead");
+    await expect(detailPane.getByText("referral.redelivery_refused")).toBeVisible();
+    await attachShot(page, info, "17-redelivery-all-three", banner2);
 
     await attachWireLog(info, wire);
     expect(wire.blocked, `off-origin / unmocked traffic: ${wire.blocked.join(", ")}`).toEqual([]);

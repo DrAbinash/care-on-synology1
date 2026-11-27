@@ -19,6 +19,7 @@ import {
   type IntegrationPartnerAuthRequest,
 } from "../../middleware/requireIntegrationPartnerAuth";
 import { ingestReferral, type ReferralIngestInput } from "../../services/integration/referralIngest";
+import { isAmendable } from "../../services/integration/referralRedelivery";
 import { writeReferralEvent } from "../../services/integration/audit";
 import { assertTransition, isReferralStatus } from "../../services/integration/referralStateMachine";
 import type { ReferralStatus } from "@workspace/db";
@@ -169,6 +170,8 @@ integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartner
       expectedItemCount: result.expectedItemCount,
       receivedItemCount: result.items.length,
       itemCountMismatch: result.itemCountMismatch,
+      // Non-zero only when this delivery extended a referral already received.
+      itemsAdded: result.itemsAdded,
       items: result.items,
       contractVersion: CONTRACT_VERSION,
     });
@@ -207,9 +210,9 @@ integrationInboundRouter.put("/diagnostic-referrals/:uuid", requireIntegrationPa
   if (!parsed.success) { res.status(400).json({ error: "Invalid update", details: parsed.error.issues }); return; }
   const [ref] = await db.select().from(diagnosticReferralsTable).where(eq(diagnosticReferralsTable.referralUuid, String(req.params.uuid))).limit(1);
   if (!ref || ref.sourceOrg.toUpperCase() !== req.integrationPartner!.sourceOrgCode.toUpperCase()) { res.status(404).json({ error: "Referral not found" }); return; }
-  // Only amendable before CARE has created an order (brief §14).
-  const amendable: ReferralStatus[] = ["PRESCRIBED", "OFFERED_TO_CARE", "SENT_TO_CARE", "RECEIVED_BY_CARE", "PATIENT_CONTACTED", "PATIENT_ACCEPTED"];
-  if (!amendable.includes(ref.status as ReferralStatus)) {
+  // Only amendable before CARE has created an order (brief §14). Same door a
+  // re-delivery reconciles through — one list, two call sites.
+  if (!isAmendable(ref.status)) {
     res.status(409).json({ error: `Referral can no longer be amended from HOPE (status ${ref.status}). Use cancellation/amendment workflow.` });
     return;
   }

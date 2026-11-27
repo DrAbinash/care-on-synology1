@@ -64,3 +64,41 @@ export function diagnosisEntries(text: string | null | undefined): string[] {
   const parts = only.split(ICD_ENTRY_START).map((s) => s.trim()).filter(Boolean);
   return parts.length > 1 ? parts : [only];
 }
+
+/**
+ * What the later sends from HOPE changed about this referral.
+ *
+ * A prescription is re-sent every time the visit is re-saved, and the doctor
+ * commonly adds lines by then. Care reconciles them onto the referral, but the
+ * desk has to be able to tell an eight-line sheet from a four-line sheet that
+ * grew — otherwise a line appearing here with no memory of it reads as a bug in
+ * Care. Summed across every re-delivery, because the audit trail arrives newest
+ * first and one send is not necessarily the last.
+ */
+export interface RedeliveryEvent {
+  eventType: string;
+  payload?: { added?: number; withdrawn?: string[]; wouldAdd?: string[] } | null;
+}
+
+export interface RedeliverySummary {
+  /** Lines that arrived after the first receipt. */
+  added: number;
+  /** Lines an earlier send had and a newer one dropped — kept, not deleted. */
+  withdrawn: string[];
+  /** Lines a send could not add because the referral was already an order. */
+  refused: string[];
+}
+
+export function redeliverySummary(events: RedeliveryEvent[] | null | undefined): RedeliverySummary {
+  const out: RedeliverySummary = { added: 0, withdrawn: [], refused: [] };
+  for (const e of events ?? []) {
+    if (e.eventType === "referral.redelivery_reconciled") {
+      const added = Number(e.payload?.added ?? 0);
+      if (Number.isFinite(added) && added > 0) out.added += added;
+      for (const w of e.payload?.withdrawn ?? []) if (!out.withdrawn.includes(w)) out.withdrawn.push(w);
+    } else if (e.eventType === "referral.redelivery_refused") {
+      for (const w of e.payload?.wouldAdd ?? []) if (!out.refused.includes(w)) out.refused.push(w);
+    }
+  }
+  return out;
+}

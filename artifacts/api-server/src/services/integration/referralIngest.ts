@@ -1,9 +1,10 @@
 // ============================================================================
 // Referral ingest — the core inbound path. Idempotent on referral_uuid /
-// idempotency_key: a re-sent prescription replays the existing referral and
-// can never create a duplicate patient, order or bill. Runs patient matching,
-// referring-doctor resolution and catalogue mapping, writes the audit trail,
-// and enqueues the diagnostic_referral.received ack to HOPE — all atomically.
+// idempotency_key: a re-sent prescription never creates a duplicate patient,
+// order or bill, and the lines it adds are reconciled onto the stored referral
+// instead of being discarded. Runs patient matching, referring-doctor
+// resolution and catalogue mapping, writes the audit trail, and enqueues the
+// diagnostic_referral.received ack to HOPE — all atomically.
 // ============================================================================
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -17,6 +18,7 @@ import { splitName, approximateDobFromAge } from "./normalize";
 import { matchPatient } from "./patientMatching";
 import { resolveReferringDoctor } from "./providerMatching";
 import { resolveTest } from "./catalogueMapping";
+import { isAmendable, planRedelivery } from "./referralRedelivery";
 import { writeReferralEvent } from "./audit";
 import { enqueueOutboxEvent } from "./outbox";
 
@@ -84,6 +86,8 @@ export interface IngestResult {
   /** The sender's count, and whether it disagrees with what CARE stored. */
   expectedItemCount: number | null;
   itemCountMismatch: boolean;
+  /** Lines this delivery added to an already-received referral (0 on first receipt). */
+  itemsAdded: number;
   items: Array<{ id: number; sourceTestName: string; itemStatus: string; careTestId: number | null; carePackageId: number | null }>;
 }
 
@@ -97,7 +101,7 @@ function isUniqueViolation(e: unknown): boolean {
   return false;
 }
 
-async function loadResult(referralId: number, replayed: boolean): Promise<IngestResult> {
+async function loadResult(referralId: number, replayed: boolean, itemsAdded = 0): Promise<IngestResult> {
   const [ref] = await db.select().from(diagnosticReferralsTable).where(eq(diagnosticReferralsTable.id, referralId)).limit(1);
   const items = await db.select().from(diagnosticReferralItemsTable).where(eq(diagnosticReferralItemsTable.referralId, referralId));
   return {
@@ -111,16 +115,107 @@ async function loadResult(referralId: number, replayed: boolean): Promise<Ingest
     careDoctorId: ref.careDoctorId ?? null,
     expectedItemCount: ref.expectedItemCount ?? null,
     itemCountMismatch: ref.expectedItemCount != null && ref.expectedItemCount !== items.length,
+    itemsAdded,
     items: items.map((it) => ({ id: it.id, sourceTestName: it.sourceTestName, itemStatus: it.itemStatus, careTestId: it.careTestId ?? null, carePackageId: it.carePackageId ?? null })),
   };
+}
+
+/**
+ * A delivery for a referral CARE already has. The header is a replay, but the
+ * item list may not be: HOPE re-emits whenever the visit is saved again, and the
+ * doctor commonly adds investigations after the first send. Those lines used to
+ * be dropped here while the referral kept reading "Received by Care", so the
+ * sheet had more tests on it than the ERP did and nothing said so.
+ */
+async function reconcileRedelivery(referralId: number, input: ReferralIngestInput): Promise<IngestResult> {
+  const [ref] = await db.select().from(diagnosticReferralsTable).where(eq(diagnosticReferralsTable.id, referralId)).limit(1);
+  if (!ref) return loadResult(referralId, true);
+  const stored = await db.select().from(diagnosticReferralItemsTable).where(eq(diagnosticReferralItemsTable.referralId, referralId));
+
+  const plan = planRedelivery(
+    stored.map((s) => ({ name: s.sourceTestName, code: s.sourceTestCode })),
+    input.items.map((t) => ({ name: t.testName, code: t.testCode, modality: t.modality, category: t.category })),
+  );
+  const declared = input.expectedItemCount ?? null;
+  const countChanged = declared != null && declared !== (ref.expectedItemCount ?? declared);
+  if (!plan.additions.length && !countChanged && !plan.withdrawn.length) return loadResult(referralId, true);
+
+  // Past the intake window an extra line is a billing event, not a receipt, so
+  // it is recorded for staff rather than written into a booked order.
+  if (!isAmendable(ref.status)) {
+    await writeReferralEvent(db, {
+      referralId, eventType: "referral.redelivery_refused", actorType: "partner", organisation: input.sourceOrg,
+      reason: `not_amendable_at_${ref.status}`,
+      payload: { wouldAdd: plan.additions.map((a) => a.name), withdrawn: plan.withdrawn, expectedItemCount: declared },
+    });
+    return loadResult(referralId, true);
+  }
+
+  const nextLineNo = stored.reduce((m, s) => Math.max(m, s.lineNo ?? 0), 0);
+  await db.transaction(async (tx) => {
+    for (let i = 0; i < plan.additions.length; i++) {
+      const it = plan.additions[i];
+      const map = await resolveTest(tx, {
+        sourceSystem: input.sourceOrg,
+        sourceCode: it.code ?? null,
+        sourceName: it.name,
+        sourceModality: it.modality ?? null,
+      });
+      const primary = map.targets[0];
+      await tx.insert(diagnosticReferralItemsTable).values({
+        referralId,
+        lineNo: nextLineNo + i + 1,
+        sourceTestCode: it.code ?? null,
+        sourceTestName: it.name,
+        sourceModality: it.modality ?? null,
+        sourceCategory: it.category ?? null,
+        mappingId: primary?.mappingId ?? null,
+        careTestId: primary?.careTestId ?? null,
+        carePackageId: primary?.carePackageId ?? null,
+        careDisplayName: primary?.careDisplayName ?? null,
+        department: primary?.department ?? null,
+        modality: primary?.modality ?? it.modality ?? null,
+        itemStatus: map.status === "mapped" ? "mapped" : "unmapped",
+      });
+    }
+
+    const all = await tx.select({ itemStatus: diagnosticReferralItemsTable.itemStatus })
+      .from(diagnosticReferralItemsTable).where(eq(diagnosticReferralItemsTable.referralId, referralId));
+    const mappedCount = all.filter((r) => r.itemStatus === "mapped").length;
+    const mappingStatus = all.length === 0 ? "unmapped"
+      : mappedCount === all.length ? "all_mapped"
+      : mappedCount === 0 ? "unmapped" : "partial";
+
+    if (declared != null) {
+      await tx.update(diagnosticReferralsTable).set({ expectedItemCount: declared, mappingStatus }).where(eq(diagnosticReferralsTable.id, referralId));
+    } else {
+      await tx.update(diagnosticReferralsTable).set({ mappingStatus }).where(eq(diagnosticReferralsTable.id, referralId));
+    }
+
+    await writeReferralEvent(tx, {
+      referralId, eventType: "referral.redelivery_reconciled", actorType: "partner", organisation: input.sourceOrg,
+      reason: "redelivery_after_source_edit",
+      payload: {
+        added: plan.additions.length,
+        addedNames: plan.additions.map((a) => a.name),
+        withdrawn: plan.withdrawn,
+        ignored: plan.ignored,
+        expectedItemCount: declared ?? null,
+        storedItemCount: all.length,
+        mappingStatus,
+      },
+    });
+  });
+
+  return loadResult(referralId, true, plan.additions.length);
 }
 
 export async function ingestReferral(input: ReferralIngestInput): Promise<IngestResult> {
   const referralUuid = (input.referralUuid && input.referralUuid.trim()) || randomUUID();
 
-  // Fast idempotency path (outside txn): replay if we've already seen it.
+  // Fast idempotency path (outside txn): replay the header, reconcile the lines.
   const [existing] = await db.select({ id: diagnosticReferralsTable.id }).from(diagnosticReferralsTable).where(eq(diagnosticReferralsTable.referralUuid, referralUuid)).limit(1);
-  if (existing) return loadResult(existing.id, true);
+  if (existing) return reconcileRedelivery(existing.id, input);
 
   try {
     const referralId = await db.transaction(async (tx) => {

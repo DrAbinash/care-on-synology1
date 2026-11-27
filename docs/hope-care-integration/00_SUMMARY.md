@@ -234,3 +234,25 @@ summary: what CARE emits today (11 types, 7 files), what the merged HOPE build c
 retry/dead-letter mechanics with their `file:line`, the required deployment order — and the
 three facts no repository can supply, with the probe that settles each. Read it before
 assuming the integration works because a table says so.
+
+## 14. A re-delivery reconciles the item list instead of being thrown away
+
+HOPE emits again every time the visit is saved, so the delivery carrying the doctor's
+later additions is never the first one. Care used to short-circuit on `referralUuid` and
+answer from stored rows **without reading `tests`**. Measured on production 2026-11-27:
+four lines accepted at 17:41:55Z, the visit re-saved at 17:45:25Z, and the eight-line
+re-send at 17:45:54Z — which contained the brain MRI printed on the signed sheet — changed
+nothing. Both screens reported a completed receipt, because both were describing the first
+delivery.
+
+The decision lives in `services/integration/referralRedelivery.ts` (pure, imports nothing,
+so it runs under `pnpm test` without a database) and `referralIngest.ts` applies it. Lines
+match on normalised name **or** code, so a re-typed line or one that gained a code is not
+inserted twice; additions run the catalogue mapper and join the unmapped queue like any
+other line; a line the newer sheet dropped is reported in `withdrawn` and **kept**, because
+it may already be billed; past the amend window the additions are refused with
+`referral.redelivery_refused` and the inbox names the count instead of staying silent; and
+a referral still gets exactly one `diagnostic_referral.received`. Contract text is
+`03_API_CONTRACT.md` §2b. Proof: 10 pure tests, 10 request-level tests over real HTTP and
+Postgres, and a sixth browser journey that pushes the late lines into a live inbox and
+screenshots the notice.
