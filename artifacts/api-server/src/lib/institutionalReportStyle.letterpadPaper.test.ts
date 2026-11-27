@@ -49,7 +49,12 @@ const COLLAPSED: RenderableTemplate = {
  *  below are compared with the scan. */
 const PAGE_TOP_MARGIN_MM = 4;
 
-/** The pad's own printed header, as measured on the owner's scan. */
+/** The pad's own printed header, as measured on the owner's scan — the wordmark
+ *  baselines at 28.4 mm, the address line at 34.2 and the phone / e-mail line at
+ *  40.6 with 3.9 mm of glyph. 44.5 is that last line's baseline plus its full
+ *  glyph box, deliberately above anything the scan's text layer named: an OCR
+ *  layer only lists what the scan recognised, so a missed line would show up as
+ *  a report starting on top of it. */
 const PAD_LAST_INK_MM = 44.5;
 
 function model(): ReportDocumentModel {
@@ -135,10 +140,16 @@ describe("the Header switch is a paper choice, not a layout choice", () => {
   });
 });
 
-/** The pad's own foot, measured on the owner's scan the same way as the header:
- *  her name at 264.3 mm from the top edge, the degree at 268.9, the navy services
- *  bar at 275.7 – 283.1 and the disclaimer at 285 – 295.6. */
-const PAD_FOOT_FIRST_INK_MM = 264.3;
+/** The pad's own foot, measured on the owner's scan the same way as the header —
+ *  FIRST INK, not baseline. The printed name baselines at 264.3 mm with 5.2 mm of
+ *  glyph, so its capitals start at 260.5; behind that the degree at 269.0, the
+ *  navy services bar at 275.7 and 281.2 – 283.3 and the disclaimer running to
+ *  292.0. (The scan's page is US Letter, 279.4 mm tall, so its positions are
+ *  multiplied by 297 / 279.4 to land on A4.) */
+const PAD_FOOT_FIRST_INK_MM = 260.5;
+
+/** Air the mark's own bottom edge keeps above that first ink. */
+const PAD_FOOT_AIR_MM = 1.5;
 
 /** The renderer's own bottom page margin, from `@page margin: 4mm 6mm 3mm 6mm`. */
 const PAGE_BOTTOM_MARGIN_MM = 3;
@@ -212,9 +223,17 @@ describe("the pad's foot band is the sign alone", () => {
       `.letterpad-foot-gap { height: ${CARE_LETTERPAD_PREPRINTED_FOOT_MM}mm; }`,
     );
     // The reserve covers the paper's own foot, measured from the bottom edge of
-    // the printable area rather than the top.
+    // the printable area to the pad's FIRST ink rather than to the name's
+    // baseline — the mark's box ends on this line, so a baseline here would put
+    // the bottom of the mark inside the printed capitals.
     const printableBottomMm = 297 - PAGE_BOTTOM_MARGIN_MM;
-    expect(CARE_LETTERPAD_PREPRINTED_FOOT_MM).toBeGreaterThanOrEqual(printableBottomMm - PAD_FOOT_FIRST_INK_MM);
+    expect(CARE_LETTERPAD_PREPRINTED_FOOT_MM)
+      .toBeGreaterThanOrEqual(printableBottomMm - PAD_FOOT_FIRST_INK_MM);
+    // …and is not larger than that plus the air, because every extra millimetre
+    // is body the last page loses. The ink this gap replaces measured the same
+    // 33.5 mm, so what the band really costs the layout is the air.
+    expect(CARE_LETTERPAD_PREPRINTED_FOOT_MM)
+      .toBe(printableBottomMm - PAD_FOOT_FIRST_INK_MM + PAD_FOOT_AIR_MM);
   });
 
   it("leaves the whole foot standing on plain A4, same signature and all", () => {
@@ -238,7 +257,7 @@ describe("the pad's foot band is the sign alone", () => {
 
   it("substitutes no name on pad paper when the report carries no mark", () => {
     // The pad's printed name is the identity here, so the band stays empty —
-    // and with nothing to lift, the reserve goes too: an empty 32 mm band is
+    // and with nothing to lift, the reserve goes too: an empty 35 mm band is
     // body the last page would lose for nothing.
     const band = bareMarkup(withLetterpadHeader(TEMPLATE, false));
     expect(band).not.toContain(CARE_LETTERPAD.radiologist);
@@ -359,7 +378,8 @@ describe.skipIf(!hasChromium())("where the report lands on the pad (Chromium)", 
     const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
     try {
       const pad = await markBottomMm(browser, signedHtml(withLetterpadHeader(TEMPLATE, false)));
-      // The paper's own ink starts at 264.3 mm; the mark stops above it.
+      // The paper's own ink starts at 260.5 mm — the printed name's capitals,
+      // not its baseline — and the mark's box has to stop above it.
       expect(pad).toBeLessThan(PAD_FOOT_FIRST_INK_MM);
       // …and not because the mark moved off the sheet: it still rides at the
       // bottom of the body, where the clinic reads a signature.

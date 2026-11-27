@@ -59,23 +59,29 @@ export function resolveCareLetterpadChrome(letterhead?: CareLetterpadChrome | nu
 }
 
 /**
- * Where the pre-printed pad's own foot ink starts, in millimetres from the
+ * Where the pre-printed pad's own foot ink STARTS, in millimetres from the
  * sheet's top edge — measured 27 Nov on the owner's scan of a real sheet
- * (`CARE LETTERPAD A4.pdf`): her name at 264.3, the degree at 268.9, the navy
- * services bar at 275.7 – 283.1 and the disclaimer at 285 – 295.6.
+ * (`CARE LETTERPAD A4.pdf`, Adobe Scan). The scan's page is US Letter
+ * (MediaBox 544.5 × 792 pt = 279.4 mm tall), so its positions are multiplied by
+ * 297 / 279.4 = 1.0630 to land on A4; skipping that step reads ~6 % low.
+ *
+ * The number is the FIRST ink, not the baseline: the printed name baselines at
+ * 264.3 mm with 5.2 mm of glyph, so its capitals begin at 260.5 mm. Behind it,
+ * for reference, the degree baselines at 269.0, the navy services bar at 275.7
+ * and 281.2 – 283.3 and the disclaimer runs to 292.0.
  *
  * Physical, not CSS: the draft-PDF door draws in page millimetres with its own
  * 4 mm / 14 mm margins, while the print page reserves the same space as
  * `CARE_LETTERPAD_PREPRINTED_FOOT_MM` inside a 3 mm page margin
  * (api-server/src/lib/careLetterheadChrome.ts). One sheet, one measurement, two
- * coordinate systems.
+ * coordinate systems — both put the mark's bottom edge at 259.0 mm.
  *
  * Below this line the paper is already written, so on pre-printed paper the
  * signature band ends above it — with the mark as the only thing the software
  * adds, because the pad prints the name, the degree, the bar and the disclaimer
  * itself.
  */
-export const CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM = 264.3;
+export const CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM = 260.5;
 
 export function parseMeasurementPt(value?: string | null): number | undefined {
   if (!value) return undefined;

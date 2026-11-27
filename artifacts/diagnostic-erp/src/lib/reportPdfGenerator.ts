@@ -1633,12 +1633,15 @@ export function generateReportPDF(
     // Pre-printed pad paper: that strip, the disclaimer, the radiologist's name
     // and her degree are already on the sheet, so the strip this band used to sit
     // above is not drawn at all, and anchoring to it would drop the mark onto the
-    // printed services bar. The pad's own foot ink starts 32.7 mm from the bottom
-    // edge of the sheet (297 − 264.3, measured on the owner's scan), so the band
-    // stops by that much above the page bottom and keeps 2.3 mm of air.
+    // printed services bar. The pad's own foot ink starts 36.5 mm above the page
+    // bottom (297 − 260.5, the printed name's CAPITALS on the owner's scan, not
+    // its 264.3 mm baseline — the mark's box is drawn with its bottom edge on
+    // this line, so a baseline here would land it inside the letters), and the
+    // band stops 1.5 mm above that: 259.0 mm from the top edge, which is where
+    // the print page's `CARE_LETTERPAD_PREPRINTED_FOOT_MM` reserve puts it too.
     const padPaper = opts?.physicalLetterpad === true;
     const bandBottom = padPaper
-      ? pageH - (297 - CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM) - 2.3
+      ? pageH - (297 - CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM) - 1.5
       : footerTop - GAP_ABOVE_BAR_MM;
 
     if (!sig) {

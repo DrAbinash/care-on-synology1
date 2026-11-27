@@ -2,10 +2,12 @@
  * The fifth door — the workspace's client-side "Download PDF", drawn by
  * `reportPdfGenerator.ts` — on the clinic's pre-printed CARE letter pad.
  *
- * The pad prints its own foot: the radiologist's name at 264.3 mm from the top
- * edge of the sheet, her degree at 268.9, the navy services bar at 275.7 – 283.1
- * and the disclaimer at 285 – 295.6 (measured on the owner's scan,
- * `CARE LETTERPAD A4.pdf`). This door drew all of that again — a typed name and
+ * The pad prints its own foot: the radiologist's name baselines at 264.3 mm from
+ * the top edge of the sheet and its capitals start at 260.5, the degree at 269.0,
+ * the navy services bar at 275.7 and 281.2 – 283.3, the disclaimer to 292.0
+ * (measured on the owner's scan, `CARE LETTERPAD A4.pdf`, whose page is US
+ * Letter — 279.4 mm — and is therefore multiplied by 297 / 279.4 to land on A4).
+ * This door drew all of that again — a typed name and
  * designation, its own navy strip and its own disclaimer — over the printed
  * copy, slightly out of register. "FOOTER BAND ON PAD SHOULD ONLY HAVE SIGN
  * BECAUSE ITS ALREADY PRE PRINTED WITH DR. SUGANDHA PRIYADARSHINI WITH DEGREE"
@@ -189,10 +191,12 @@ describe("the pad foot on the client PDF door", () => {
     // only proves presence; `marks` is what names which picture went in.
     expect(imageCount).toBeGreaterThan(0);
     // The mark is drawn 36 × 14 mm, so its bottom edge is the band's last row
-    // of ink. It has to clear 264.3 mm, where the paper's own name begins.
+    // of ink. It has to clear 260.5 mm, where the paper's own name BEGINS — not
+    // its 264.3 mm baseline, which sits inside the printed capitals.
     expect(marks[0]!.bottom).toBeLessThanOrEqual(CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM);
-    // …and not because it was pushed off the sheet or up into the body.
-    expect(marks[0]!.bottom).toBeGreaterThan(240);
+    // …and not because it was stranded a line higher than the paper needs, nor
+    // pushed off the sheet: it rides just above the printed ink.
+    expect(marks[0]!.bottom).toBeGreaterThanOrEqual(CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM - 3);
   });
 
   it("would have landed on the printed bar without the paper anchor", () => {

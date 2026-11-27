@@ -1014,7 +1014,7 @@ export function renderReportDocument(
   // replaced by the same height of empty space — otherwise the mark simply
   // slides down onto the printed services bar. The gap is emitted only when the
   // band draws something of ours (a mark, or the QR that shares its line): a
-  // report with neither has an empty band, and 32 mm of empty band is body the
+  // report with neither has an empty band, and 35 mm of empty band is body the
   // last page loses for nothing.
   const padBandHasInk = qrVisible
     || model.signerUnsigned === true
@@ -1023,8 +1023,9 @@ export function renderReportDocument(
   const padFootGapHtml = padPaper && padBandHasInk
     ? `<div class="letterpad-foot-gap" aria-hidden="true"></div>`
     : "";
-  // Pre-printed paper: the sheet prints the navy services bar at 275.7 – 283.1 mm
-  // and the disclaimer at 285 – 295.6 mm, so neither is drawn over them. Plain A4
+  // Pre-printed paper: the sheet prints the navy services bar at 275.7 and
+  // 281.2 – 283.3 mm and the disclaimer from 285.0 to 292.0 mm, so neither is
+  // drawn over them. Plain A4
   // — and a template whose author simply switched the footer off — print exactly
   // the bytes they printed before.
   const letterPadFooterHtml = !footerCfg.show
@@ -1412,11 +1413,12 @@ export function renderReportDocument(
        header stops, so the patient row lands below it instead of on it. */
     .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }
     ${headerCfg.blank === true ? `
-    /* The pad prints its own foot from 264.3 mm down — this radiologist's name,
-       her degree, the services bar and the disclaimer — and this is what keeps
-       the mark out of it. Removing the duplicated ink is not enough on its own:
-       the band is bottom-anchored, so an emptied band slides the mark DOWN onto
-       the printed services bar. See CARE_LETTERPAD_PREPRINTED_FOOT_MM. */
+    /* The pad prints its own foot from its 260.5 mm first ink down (the printed
+       name's capitals; that line baselines at 264.3 mm) — this radiologist's
+       name, her degree, the services bar and the disclaimer — and this is what
+       keeps the mark out of it. Removing the duplicated ink is not enough on its
+       own: the band is bottom-anchored, so an emptied band slides the mark DOWN
+       onto the printed services bar. See CARE_LETTERPAD_PREPRINTED_FOOT_MM. */
     .letterpad-foot-gap { height: ${CARE_LETTERPAD_PREPRINTED_FOOT_MM}mm; }` : ""}
     .letterpad-addr { color: #111; font-size: 9.5px; text-align: center; padding: 2px 12px 0; }
     .letterpad-contact { color: #111; font-size: 9px; text-align: center; padding: 2px 12px 6px; }
