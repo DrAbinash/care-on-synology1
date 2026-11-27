@@ -713,6 +713,12 @@ const handleExportPdf = useCallback(async () => {
       // Read at export time, like the reporting context above: this is the
       // transition history of the study being printed, not reactive UI state.
       regionTransitions: useWorkspace.getState().regionTransitions,
+      // The size this report was stepped to — the same click-time read the Word
+      // door above makes. This door draws the PDF itself in jsPDF rather than
+      // fetching the sized print page, so without this the page the radiologist
+      // approved to fit one sheet exported at the clinic's Style tier and grew
+      // past it.
+      format: printFormatRef.current,
     });
   } catch (err) {
     toast({

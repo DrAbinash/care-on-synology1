@@ -158,6 +158,32 @@ describe("the browser PDF door refuses to authorize content it did not sign", ()
     expect(model.signerOfRecord).toBeNull();
     expect(model.unsigned).toBe(false);
   });
+
+  it("E8 the size the radiologist stepped to is handed to the renderer, not dropped", async () => {
+    // The preview toolbar's ± Font/Spacing steps are per-report state, and this
+    // door draws its own page rather than fetching the sized print HTML. Read at
+    // the seam, because a source grep would stay green while the door still drew
+    // the document at the clinic's Style tier — the defect #1474 closed for Word.
+    generateReportPDF.mockClear();
+    await exportRadiologyReportToPdf({
+      ...BASE,
+      signerOfRecord: null,
+      unsigned: true,
+      format: { fontSizeSteps: 2, spacingSteps: -1 },
+    });
+    const [, , , opts] = generateReportPDF.mock.calls[0]! as unknown[];
+    expect((opts as Record<string, unknown>).format).toEqual({ fontSizeSteps: 2, spacingSteps: -1 });
+  });
+
+  it("E9 a caller that passes no format tells the renderer so, explicitly", async () => {
+    // Null, not undefined: the seven legacy pages that call this door have no
+    // steppers at all, and the renderer's own default is what they have always
+    // got. Passing the absence keeps "no steps" one value rather than two.
+    generateReportPDF.mockClear();
+    await exportRadiologyReportToPdf({ ...BASE, signerOfRecord: null, unsigned: true });
+    const [, , , opts] = generateReportPDF.mock.calls[0]! as unknown[];
+    expect((opts as Record<string, unknown>).format).toBeNull();
+  });
 });
 
 describe("the workspace Download PDF takes a signed report from the record", () => {
