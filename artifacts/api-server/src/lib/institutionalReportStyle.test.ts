@@ -319,6 +319,53 @@ describe("institutionalReportStyle", () => {
     });
   });
 
+  describe("Style font tier reaches the letter-pad prose", () => {
+    // Settings → Report Style → Font is a three-way control the clinic can see,
+    // and the CARE letter-pad is the surface the clinic prints on. Its chrome
+    // fragment ends with `.letterpad .body { font-size: 10pt !important }`, which
+    // outranks the Style-derived `body, .body` rule, so before this mapping every
+    // tier printed the same pixels: measured 27 Nov, small / standard / large gave
+    // byte-identical print geometry on the same body.
+    const surface = (
+      fontSize: string | undefined,
+      format: { fontSizeSteps: number; spacingSteps: number } | null = null,
+    ) =>
+      buildReportSurfaceCss(
+        { id: "care-classic", letterhead: { kind: "care-letterpad" } },
+        { fontSize },
+        undefined,
+        format,
+      );
+
+    it("small and large state their point size against the letter-pad pin", () => {
+      expect(surface("small")).toContain("body .letterpad .body { font-size: 9pt !important; }");
+      expect(surface("large")).toContain("body .letterpad .body { font-size: 11pt !important; }");
+    });
+
+    it("the tier the chrome already pins adds no bytes", () => {
+      expect(surface("standard")).not.toContain("body .letterpad .body { font-size: 10pt");
+      // A clinic with no Style row is on that same default tier.
+      expect(surface(undefined)).not.toContain("body .letterpad .body { font-size:");
+    });
+
+    it("a ± step counts from the clinic's tier, not from the constant", () => {
+      expect(surface("large", { fontSizeSteps: 2, spacingSteps: 0 }))
+        .toContain("body .letterpad .body { font-size: calc(11pt + 2px) !important; }");
+      expect(surface("small", { fontSizeSteps: -1, spacingSteps: 0 }))
+        .toContain("body .letterpad .body { font-size: calc(9pt - 1px) !important; }");
+    });
+
+    it("a clinic-branded template takes its size from the Style row, not this rule", () => {
+      const css = buildReportSurfaceCss(
+        { id: "hope", letterhead: { kind: "clinic" } },
+        { fontSize: "large" },
+        undefined,
+        null,
+      );
+      expect(css).not.toContain("body .letterpad .body { font-size:");
+    });
+  });
+
   describe("parseReportFormatNudge", () => {
     it("reads the query pair and clamps it", () => {
       expect(parseReportFormatNudge({ fontSizeSteps: "2", spacingSteps: "-1" })).toEqual({ fontSizeSteps: 2, spacingSteps: -1 });

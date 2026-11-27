@@ -237,6 +237,14 @@ function measureVerifyRow(): VerifyGeo {
   };
 }
 
+function measureBodyFontSize(): string {
+  const win = globalThis as unknown as {
+    document: { querySelector: (sel: string) => unknown };
+    getComputedStyle: (el: unknown) => { fontSize: string };
+  };
+  return win.getComputedStyle(win.document.querySelector(".letterpad .body")).fontSize;
+}
+
 /**
  * A signed three-image screening MRI on the CARE letter-pad — the shape the
  * clinic prints when it hands a report over the counter. Synthetic identity:
@@ -647,6 +655,54 @@ describe.skipIf(!hasChromium())("premium print layout (Chromium)", () => {
       // The clinic's ceiling for a hand-over report, whichever way this case
       // lands on a different Chromium build.
       expect(withQr.pages).toBeLessThanOrEqual(2);
+    } finally {
+      await browser.close();
+    }
+  }, 90_000);
+
+  // ── Style → Font size, measured on the surface the clinic prints ───────────
+  // The letter-pad chrome ends with `.letterpad .body { font-size: 10pt
+  // !important }` and is appended AFTER the Style CSS, so at equal specificity
+  // the pin won and all three tiers laid out identically: measured 27 Nov in
+  // Chromium, small / standard / large all stayed at 13.3333px. The mapping now
+  // states each tier against `body .letterpad .body`, which the pin cannot
+  // outrank. Asserting the computed size, not the emitted string, is what
+  // catches a stylesheet-order regression a CSS-text test would sail through.
+  it("renders each Style font tier at its own size in the letter-pad body", async () => {
+    const template = resolvePresentationTemplate("care-classic");
+    const src = await mriLikeJpeg();
+    const images: ReportKeyImageModel[] = [{
+      src,
+      caption: "FLAIR Axial",
+      displayOrder: 0,
+      framing: { zoom: 1.4, offsetX: 0, offsetY: 0, fitMode: "cover" as const },
+    }];
+
+    const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    try {
+      const page = await browser.newPage();
+      await page.emulateMedia({ media: "print" });
+      await page.setViewportSize({ width: 794, height: 1123 });
+
+      const observed: Record<string, number> = {};
+      for (const tier of ["small", "standard", "large"] as const) {
+        const css = buildReportSurfaceCss(
+          { id: template.id },
+          { fontSize: tier, spacing: "standard" },
+        );
+        await page.setContent(
+          renderReportDocument(screeningModel(images, null), template, { customCss: css }),
+          { waitUntil: "networkidle" },
+        );
+        observed[tier] = Number.parseFloat(await page.evaluate(measureBodyFontSize));
+      }
+
+      // pt → px at the 96dpi Chromium print device scale.
+      expect(observed.small).toBeCloseTo(12, 1);
+      expect(observed.standard).toBeCloseTo(13.33, 1);
+      expect(observed.large).toBeCloseTo(14.67, 1);
+      // The defect this pins was three identical numbers.
+      expect(new Set(Object.values(observed)).size).toBe(3);
     } finally {
       await browser.close();
     }

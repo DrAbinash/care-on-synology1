@@ -506,19 +506,51 @@ export function hasFormatNudge(nudge: ReportFormatNudge | null | undefined): boo
 }
 
 /**
- * The CARE letter-pad chrome pins the report body at 10pt with its own
- * `!important` rule (`.letterpad .body { font-size: 10pt !important }`,
- * careLetterheadChrome.ts), which outranks the `body, .body` override below on
- * specificity. A step expressed only against the Style row therefore does
- * nothing on the clinic's own letterhead — which is the template the clinic
- * prints — so the step is also stated against that pin.
- *
- * Only ever emitted when a step was actually taken: with no step the letter-pad
- * body keeps its pinned 10pt exactly as it does today.
+ * The sizes the Style font tier means on the letter-pad prose. `standard` is the
+ * size the chrome has always pinned (10pt), so a clinic on the default tier
+ * prints exactly what it printed before; the tiers either side of it move the
+ * prose by a point. Measured 27 Nov on the clinic's own style row, all three
+ * tiers produced byte-identical print geometry while the pin held — the control
+ * did nothing on the surface the clinic actually prints.
  */
-const LETTERPAD_BODY_PT = 10;
+const LETTERPAD_FONT_PT: Record<FontSizePreset, number> = { small: 9, standard: 10, large: 11 };
 
-export function buildLetterpadFormatCss(format: ReportFormatNudge | null | undefined): string {
+export function letterpadBodyFontSizePt(
+  style: InstitutionalReportStyle | null | undefined,
+): number {
+  return LETTERPAD_FONT_PT[coerceFontSize(style?.fontSize)];
+}
+
+/**
+ * Style → Font size stated where the letter-pad can actually see it. The chrome
+ * fragment is appended after this one, so at `.letterpad .body` specificity its
+ * pin wins; the same `body` ancestor the ± step uses is what makes the tier
+ * reach the page.
+ *
+ * Nothing is emitted for the tier the chrome already pins, so a clinic on the
+ * default setting gets the same bytes as before this control worked.
+ */
+export function buildLetterpadFontCss(
+  style: InstitutionalReportStyle | null | undefined,
+): string {
+  const pt = letterpadBodyFontSizePt(style);
+  if (pt === LETTERPAD_FONT_PT.standard) return "";
+  return `
+      /* Style → Font size, against the letter-pad's own body pin */
+      body .letterpad .body { font-size: ${pt}pt !important; }
+    `;
+}
+
+/**
+ * The per-report ± step, stated against the letter-pad's body size rather than
+ * the `body, .body` override the chrome outranks. Only emitted when a step was
+ * actually taken, and after `buildLetterpadFontCss`, so a step composes with the
+ * clinic's tier instead of replacing it.
+ */
+export function buildLetterpadFormatCss(
+  format: ReportFormatNudge | null | undefined,
+  basePt: number = LETTERPAD_FONT_PT.standard,
+): string {
   const steps = clampSteps(format?.fontSizeSteps);
   if (!steps) return "";
   // `body .letterpad .body` rather than `.letterpad .body`: the chrome CSS is
@@ -528,8 +560,8 @@ export function buildLetterpadFormatCss(format: ReportFormatNudge | null | undef
   // The sign is written out (`- 2px`, not `+-2px`) so no parser has to guess.
   const sign = steps > 0 ? "+" : "-";
   return `
-      /* Print Preview typography step, measured from the letter-pad's pinned body size */
-      body .letterpad .body { font-size: calc(${LETTERPAD_BODY_PT}pt ${sign} ${Math.abs(steps)}px) !important; }
+      /* Print Preview typography step, measured from the letter-pad's body size */
+      body .letterpad .body { font-size: calc(${basePt}pt ${sign} ${Math.abs(steps)}px) !important; }
     `;
 }
 
@@ -700,7 +732,12 @@ export function buildReportSurfaceCss(
     css += buildLetterheadScaleCss(scale ?? {});
   }
   css += buildInstitutionalStyleCss(instStyle, { skipLetterheadChrome: skipChrome, format });
-  if (skipChrome) css += buildLetterpadFormatCss(format);
+  if (skipChrome) {
+    // Tier first, step second: both land on `body .letterpad .body`, so the
+    // later rule wins and the ± step is measured from the tier below it.
+    css += buildLetterpadFontCss(instStyle);
+    css += buildLetterpadFormatCss(format, letterpadBodyFontSizePt(instStyle));
+  }
   return css;
 }
 
