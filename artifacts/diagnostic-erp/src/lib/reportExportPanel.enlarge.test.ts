@@ -41,8 +41,20 @@ describe("ReportExportPanel — enlarge preview before finalize", () => {
     expect(src).toContain("data-testid={testId}");
     expect(src).toContain('testId="report-print-format-font"');
     expect(src).toContain('testId="report-print-format-spacing"');
-    expect(src).toContain("onPrintFormatStep?.(\"fontSize\"");
-    expect(src).toContain("onPrintFormatStep?.(\"spacing\"");
+    // ONE PATHWAY, ONE CONTROL PER AXIS. The size is chosen from a list that
+    // writes the step absolutely; the gaps stay ± . Both write the same
+    // `PrintFormatAdjustment` the four doors read, which is the only reason the
+    // owner is asked to choose a size once rather than per output.
+    expect(src).toMatch(/FormatSizePicker[\s\S]{0,160}label="Font"/);
+    expect(src).toMatch(/FormatStepper[\s\S]{0,160}label="Spacing"/);
+    expect(src).toContain('onPrintFormatSet?.("fontSize"');
+    expect(src).toContain('onPrintFormatStep?.("spacing"');
+    // The Spaced/Compact chip was a second per-report gap axis on a channel of its
+    // own: a `sectionSpacing` state only the client fallback preview obeyed, never
+    // sent to a door, never persisted. It is gone from this panel, and a re-add
+    // fails here.
+    expect(src).not.toContain("onSectionSpacingChange");
+    expect(src).not.toContain("sectionSpacing");
     // The control is only real if the step travels on the URL the iframe is
     // fetched from — this component's whole defect was a button that changed a
     // label and nothing else.

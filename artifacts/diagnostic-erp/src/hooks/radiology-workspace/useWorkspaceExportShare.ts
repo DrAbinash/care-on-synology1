@@ -48,6 +48,7 @@ import {
   adjustmentForReport,
   formatReportKey,
   printFormatQuery,
+  setPrintFormatStep,
   type FormatField,
   type PrintFormatAdjustment,
 } from "@/lib/reportPrintFormat";
@@ -986,6 +987,17 @@ const stepPrintFormat = useCallback((field: FormatField, delta: number) => {
   });
 }, [printFormatKey, printFormatStore]);
 
+/** The size picker's write: the same field, set to the step it shows rather than
+ *  nudged by one. One pathway means one stored shape, so every door — and the size
+ *  frozen at sign time — reads either control's choice identically. */
+const setPrintFormat = useCallback((field: FormatField, value: number) => {
+  if (!printFormatKey) return;
+  setPrintFormatStore({
+    key: printFormatKey,
+    adjustment: setPrintFormatStep(adjustmentForReport(printFormatKey, printFormatStore), field, value),
+  });
+}, [printFormatKey, printFormatStore]);
+
 // ─── Report share (WhatsApp) — dialog with phone + verify-then-send ─────────
 const handleShare = useCallback(() => {
   const reportId = linkedReportIdRef.current;
@@ -1177,5 +1189,6 @@ verifyActionRef.current = () => {
     printFormat,
     printFormatLocked,
     stepPrintFormat,
+    setPrintFormat,
   };
 }

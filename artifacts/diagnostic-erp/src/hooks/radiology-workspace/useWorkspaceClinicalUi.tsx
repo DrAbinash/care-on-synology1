@@ -3723,6 +3723,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     printFormat,
     printFormatLocked,
     stepPrintFormat,
+    setPrintFormat,
   } = useWorkspaceExportShare({
     studyId,
     draftId,
@@ -4701,6 +4702,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     printFormat,
     printFormatLocked,
     stepPrintFormat,
+    setPrintFormat,
     setPrintCriticalNudge,
     confirmedPrintLikeFinal,
     primaryFindingsSection,

@@ -19,7 +19,10 @@ vi.mock("@tanstack/react-query", async (original) => ({
 }));
 vi.mock("@/lib/fetchApi", () => ({ api: { get: mocks.get } }));
 vi.mock("@/lib/radiologyReportPrintLiveMerge", () => ({ finalizePrintPreviewHtml: mocks.finalize }));
-import ReportExportPanel, { type ReportExportPanelProps } from "./ReportExportPanel";
+import ReportExportPanel, {
+  FormatSizePicker,
+  type ReportExportPanelProps,
+} from "./ReportExportPanel";
 
 const image = (id: number): FrozenKeyImage => ({
   id, draftId: 77, caption: `Frame ${id}`, captionManual: true,
@@ -31,7 +34,6 @@ const noop = () => {};
 const props = (): ReportExportPanelProps => ({
   draftId: 77, previewHtml: "<p>Loading</p>", reportLayout: "care-premium",
   onLayoutChange: noop, headingCase: "all_caps", onHeadingCaseChange: noop,
-  sectionSpacing: "spaced", onSectionSpacingChange: noop,
   impressionStyle: "numbered", onImpressionStyleChange: noop,
   onExportWord: noop, onExportPdf: noop, frozenKeyImages: [image(1), image(2)],
 });
@@ -156,5 +158,58 @@ describe("the Word paper switch in the export strip", () => {
     const toggle = byTestId(ReportExportPanel(props()), "toggle-word-paper")!;
     toggle.props!.onClick!();
     expect(store.get("care-report-word-paper")).toBe("blank");
+  });
+});
+
+describe("the one size pathway — the size picker in the preview toolbar", () => {
+  type Node = { type?: unknown; props?: Record<string, any> };
+  function selectOf(tree: unknown): Node | undefined {
+    if (Array.isArray(tree)) {
+      for (const child of tree) {
+        const found = selectOf(child);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    if (!tree || typeof tree !== "object") return undefined;
+    const el = tree as Node;
+    if (el.type === "select") return el;
+    return selectOf(el.props?.children);
+  }
+  const optionsOf = (select: Node) =>
+    (Array.isArray(select.props!.children) ? select.props!.children : []).map((o: Node) => ({
+      value: o.props!.value as string,
+      label: o.props!.children as string,
+      title: o.props!.title as string,
+    }));
+
+  it("carries this report's step into the picker and writes it back through the pathway", () => {
+    // The row these controls live in is the Layout drawer, which opens closed, so
+    // the seam is proven with the drawer forced open in
+    // `reportExportPanel.sizePathway.test.ts`. What is asserted HERE is the control
+    // itself: it renders, it shows the step it was given, it offers the whole
+    // range, and a choice leaves as a number.
+    const chosen: number[] = [];
+    const tree = FormatSizePicker({
+      label: "Font", hint: "h", steps: -2, locked: false,
+      onChoose: (value) => chosen.push(value), testId: "report-print-format-font",
+    });
+    const select = selectOf(tree)!;
+    expect(select, "the size control renders no select").toBeTruthy();
+    expect(select.props!.value).toBe("-2");
+    expect(select.props!.disabled).toBe(false);
+    expect(optionsOf(select).map((o) => o.value)).toEqual(["-4", "-3", "-2", "-1", "0", "1", "2", "3", "4"]);
+    expect(optionsOf(select).find((o) => o.value === "0")!.label).toBe("Settings");
+    select.props!.onChange({ target: { value: "3" } });
+    expect(chosen).toEqual([3]);
+  });
+
+  it("is closed on a signed report: the size that was signed is the size that prints", () => {
+    const onChoose = vi.fn();
+    const select = selectOf(FormatSizePicker({
+      label: "Font", hint: "h", steps: 1, locked: true, onChoose, testId: "report-print-format-font",
+    }))!;
+    expect(select.props!.disabled).toBe(true);
+    expect(select.props!.value).toBe("1");
   });
 });

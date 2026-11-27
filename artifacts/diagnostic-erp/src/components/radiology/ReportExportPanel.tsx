@@ -23,10 +23,10 @@ import ReportLayoutQuickSelect, {
 } from "@/components/radiology/ReportLayoutQuickSelect";
 import type {
   ReportHeadingCase,
-  ReportSectionSpacing,
   ReportImpressionStyle,
 } from "@/lib/radiologyReportPreviewHtml";
 import {
+  FONT_SIZE_CHOICES,
   MAX_PRINT_FORMAT_STEPS,
   NO_PRINT_FORMAT_ADJUSTMENT,
   printFormatQuery,
@@ -140,8 +140,6 @@ export type ReportExportPanelProps = {
   onLayoutChange: (key: ReportLayoutKey) => void;
   headingCase: ReportHeadingCase;
   onHeadingCaseChange: (v: ReportHeadingCase) => void;
-  sectionSpacing: ReportSectionSpacing;
-  onSectionSpacingChange: (v: ReportSectionSpacing) => void;
   impressionStyle: ReportImpressionStyle;
   onImpressionStyleChange: (v: ReportImpressionStyle) => void;
   onExportWord: () => void | Promise<void>;
@@ -174,6 +172,10 @@ export type ReportExportPanelProps = {
   /** True once a signature is on record — the report prints as it was signed. */
   printFormatLocked?: boolean;
   onPrintFormatStep?: (field: FormatField, delta: number) => void;
+  /** The same field written absolutely, for the size picker. Both writers land in the
+   *  one `PrintFormatAdjustment` every door reads, which is what makes this a pathway
+   *  rather than a second control. */
+  onPrintFormatSet?: (field: FormatField, value: number) => void;
   /** Live editor body merged into server print HTML (unsaved typing still prints). */
   livePrintBodyHtml?: string;
   findingsText?: string;
@@ -277,6 +279,63 @@ function FormatStepper({
   );
 }
 
+/**
+ * The size of THIS report's prose, chosen from one list instead of pressed for.
+ *
+ * WHY A PICKER AND NOT THE STEPPER. The owner's ask was a font that is "choosable
+ * from UI" to make reports fit one page and never more than two. The ± stepper
+ * already reached every door, but reaching the extremes from Settings takes eight
+ * presses, and the range is only nine wide. One list shows all nine at once.
+ *
+ * WHY THE OPTIONS ARE STEPS AND NOT POINTS. Every door adds the choice to its OWN
+ * base — the print page's prose, the .docx's 12 pt and the draft PDF's Style tier
+ * are different sizes at zero, by the clinic's own settings — so an option labelled
+ * "11 pt" would be true on one sheet and false on two. What is identical on all
+ * four is the move: one step is one CSS px of prose, stated in each option's title.
+ *
+ * It writes the same `fontSizeSteps` the ± wrote, through `onPrintFormatSet`, so
+ * nothing downstream changed: the preview URL, the print page, the size frozen at
+ * sign time, the Word sheet and the draft PDF all read the one field.
+ */
+export function FormatSizePicker({
+  label,
+  hint,
+  steps,
+  locked,
+  onChoose,
+  testId,
+}: {
+  label: string;
+  hint: string;
+  steps: number;
+  locked: boolean;
+  onChoose: (value: number) => void;
+  testId: string;
+}) {
+  const caption = locked
+    ? "This report is signed, so it prints exactly as it was signed."
+    : hint;
+  return (
+    <span className="inline-flex items-center gap-1" data-testid={testId} title={caption}>
+      <span className="text-[10px] text-muted-foreground">{label}</span>
+      <select
+        className="h-6 rounded border bg-background px-1 text-[10px] tabular-nums"
+        data-testid={`${testId}-select`}
+        disabled={locked}
+        value={String(steps)}
+        onChange={(e) => onChoose(Number(e.target.value))}
+        aria-label={`${label} for this report, in steps from the clinic's Style setting`}
+      >
+        {FONT_SIZE_CHOICES.map((choice) => (
+          <option key={choice.steps} value={String(choice.steps)} title={choice.description}>
+            {choice.label}
+          </option>
+        ))}
+      </select>
+    </span>
+  );
+}
+
 export default function ReportExportPanel({
   draftId,
   linkedReportId,
@@ -288,8 +347,6 @@ export default function ReportExportPanel({
   onLayoutChange,
   headingCase,
   onHeadingCaseChange,
-  sectionSpacing,
-  onSectionSpacingChange,
   impressionStyle,
   onImpressionStyleChange,
   onExportWord,
@@ -311,6 +368,7 @@ export default function ReportExportPanel({
   printFormat = NO_PRINT_FORMAT_ADJUSTMENT,
   printFormatLocked = false,
   onPrintFormatStep,
+  onPrintFormatSet,
   livePrintBodyHtml = "",
   findingsText = "",
   impressionText = "",
@@ -737,14 +795,10 @@ export default function ReportExportPanel({
               >
                 {headingCase === "all_caps" ? "ALL CAPS" : "Title Case"}
               </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 text-[10px]"
-                onClick={() => onSectionSpacingChange(sectionSpacing === "spaced" ? "compact" : "spaced")}
-              >
-                {sectionSpacing}
-              </Button>
+              {/* No Spaced/Compact chip here: it was a second per-report gap axis
+                  that only the degraded client preview obeyed. The clinic's choice
+                  lives in report preferences and is what Spacing `Settings` means;
+                  the per-report control is the stepper below. */}
               <Button
                 size="sm"
                 variant="ghost"
@@ -761,12 +815,12 @@ export default function ReportExportPanel({
               >
                 {impressionStyle}
               </Button>
-              <FormatStepper
+              <FormatSizePicker
                 label="Font"
-                hint="Size for this report only, stepped up or down from the clinic's Style setting."
+                hint="Size for this report only, chosen from the nine steps the print doors accept. One step is one pixel of prose, up or down from the clinic's Style setting. It applies to the preview, the printed page, Word, PDF and the signed copy."
                 steps={printFormat.fontSizeSteps}
                 locked={printFormatLocked}
-                onStep={(delta) => onPrintFormatStep?.("fontSize", delta)}
+                onChoose={(value) => onPrintFormatSet?.("fontSize", value)}
                 testId="report-print-format-font"
               />
               <FormatStepper
