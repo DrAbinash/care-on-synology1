@@ -175,6 +175,92 @@ const RULES: Rule[] = [
 /** Verb-less "finding <term>" could mean select / add / search — never guess. */
 const AMBIGUOUS_FINDING = /^findings? (?<term>.+)$/;
 
+// ── "Did you mean" candidates ────────────────────────────────────────────────
+
+/** Only these readings may be offered as a chip. The rule is that a chip must
+ *  carry nothing the radiologist did not say: `dictate` / `quick-select` /
+ *  `quick-modifier` / `combination` all need a text or term we would have to
+ *  invent, and an invented clinical sentence is worse than no suggestion (their
+ *  shapes stay in the help popover, and the verb-less-finding branch — which
+ *  re-uses the speaker's own words — has its own alternatives).
+ *  `finalize` is excluded even though it is a workflow command: a mis-heard
+ *  phrase must not put a signing action one click away. Session control
+ *  (`cancel`/`confirm`/`handsfree`) and the honestly-unsupported viewer ops do
+ *  nothing useful when clicked, so they are excluded too. */
+function suggestable(intent: VoiceIntent): boolean {
+  if (intent.type === "viewer") return true;
+  return intent.type === "workflow" && intent.command !== "finalize";
+}
+
+/** Run a phrase through the real grammar (same first-match order as the parser)
+ *  and keep it only if it is a complete, valid, suggestable command. */
+function speakableReading(phrase: string): VoiceIntent | null {
+  const normalized = normalizeTranscript(phrase);
+  if (!normalized || normalized.includes("<")) return null;
+  for (const rule of RULES) {
+    const m = normalized.match(rule.pattern);
+    if (!m) continue;
+    const intent = rule.build(m);
+    if (intent.type === "quick-modifier") {
+      if (intent.property === "side" && !SIDES.has(intent.value)) return null;
+      if (intent.property === "severity" && !SEVERITIES.has(intent.value)) return null;
+    }
+    return suggestable(intent) ? intent : null;
+  }
+  return null;
+}
+
+/** Split a help-popover example into the phrases it stands for:
+ *  "open study / open viewer" → two commands, "park study (reason…)" → one. */
+function examplePhrases(example: string): string[] {
+  return example
+    .replace(/\s*\([^)]*\)\s*$/, "")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+let speakableCache: string[] | null = null;
+
+/** The speakable command list, derived from RULES so it cannot claim a command
+ *  the parser has since stopped accepting. */
+export function speakableCommands(): string[] {
+  if (speakableCache) return speakableCache;
+  const out: string[] = [];
+  for (const rule of RULES) {
+    for (const phrase of examplePhrases(rule.example)) {
+      if (!out.includes(phrase) && speakableReading(phrase)) out.push(phrase);
+    }
+  }
+  speakableCache = out;
+  return out;
+}
+
+/** Words worth matching: a shared "in" or "the" says nothing about intent. */
+const SUGGEST_MIN_WORD = 4;
+
+function wordsOf(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= SUGGEST_MIN_WORD);
+}
+
+/** The nearest commands the grammar really accepts, for an unmatched utterance.
+ *  Ranked by shared words only — a near-miss with no word in common falls back
+ *  to the commonest commands rather than to a guess at what was meant. */
+export function suggestCommands(heard: string, limit = 3): string[] {
+  const pool = speakableCommands();
+  if (pool.length === 0) return [];
+  const heardWords = new Set(wordsOf(heard));
+  const ranked = pool
+    .map((phrase, i) => ({
+      phrase,
+      i,
+      shared: wordsOf(phrase).filter((w) => heardWords.has(w)).length,
+    }))
+    .sort((a, b) => b.shared - a.shared || a.i - b.i);
+  const best = ranked.filter((r) => r.shared > 0).slice(0, limit).map((r) => r.phrase);
+  return best.length > 0 ? best : pool.slice(0, limit);
+}
+
 // ── Parser ───────────────────────────────────────────────────────────────────
 
 export interface ParseOptions {
@@ -254,7 +340,7 @@ export function parseVoiceTranscript(raw: string, opts: ParseOptions = {}): Pars
 
   return {
     ...base, intent: null, confidenceBand: "UNRECOGNIZED",
-    alternatives: ['Say "save", "next study", "add finding <text>" — see the voice help for the full list'],
+    alternatives: suggestCommands(normalized),
     parseErrors: [`No matching command for "${normalized}"`],
   };
 }
