@@ -86,12 +86,21 @@ export function signBody(secret: string, body: string, timestamp: string): strin
   return createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
 }
 
-interface DeliveryConfig {
+export interface DeliveryConfig {
   url: string | null;
   secret: string | null;
 }
 
-async function deliveryConfigFor(partnerId: number | null): Promise<{ code: string; cfg: DeliveryConfig }> {
+/**
+ * Where CARE will actually POST this partner's events, and with which secret.
+ *
+ * Exported for `callbackProbe.ts`, which has to test the SAME address the dispatcher
+ * uses. A probe of some other URL — or of the DB column alone, while an environment
+ * override wins here — would green-light a route that is still dead. The secret is
+ * returned because the dispatcher signs with it; the probe never sends it and never
+ * surfaces it.
+ */
+export async function deliveryConfigFor(partnerId: number | null): Promise<{ code: string; cfg: DeliveryConfig }> {
   let code = "HOPE";
   let dbUrl: string | null = null;
   if (partnerId != null) {
