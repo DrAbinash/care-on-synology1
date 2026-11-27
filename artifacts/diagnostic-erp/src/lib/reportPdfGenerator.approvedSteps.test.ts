@@ -363,23 +363,16 @@ describe("the page's 4 px section rate has no target in this door", () => {
 });
 
 describe("the wiring from the toolbar to the renderer", () => {
-  const exportDoor = readFileSync(new URL("./radiologyReportPdfExport.ts", import.meta.url), "utf8");
   const hook = readFileSync(
     new URL("../hooks/radiology-workspace/useWorkspaceExportShare.ts", import.meta.url),
     "utf8",
   );
   const generator = readFileSync(new URL("./reportPdfGenerator.ts", import.meta.url), "utf8");
 
-  it("the export door hands its format to the generator", () => {
-    // The options object, not the file: `format` only reaches the page as the
-    // generator's 4th argument, and the data object before it has its own keys.
-    const site = exportDoor.lastIndexOf("\n  generateReportPDF(");
-    expect(site, "the generator call site").toBeGreaterThan(-1);
-    const call = exportDoor.slice(site);
-    expect(call.slice(call.indexOf("input.clinic,")), "options object")
-      .toContain("format: input.format ?? null");
-    expect(exportDoor).toContain("format?: PrintFormatAdjustment | null;");
-  });
+  // The export DOOR is not asserted here: it has a seam, and E8/E9 of
+  // `radiologyReportPdfExport.signedArtifact.test.ts` call the real door with a
+  // format and read what reaches the renderer. What is left below is the React
+  // hook, which has no seam — the same rule that file states for itself.
 
   it("the workspace PDF door reads the steps at click time, like the Word door", () => {
     // Counted, not grepped: this hook has two document doors, and a guard that
