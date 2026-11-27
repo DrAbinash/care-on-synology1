@@ -16,6 +16,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/fetchApi";
 import { useVoiceSession, type VoiceExecutionResult } from "@/hooks/useVoiceSession";
+import { requestDictationPolish } from "@/lib/voiceDictationPolish";
 import {
   parseVoiceSettings, parseVoiceUserPrefs, mergeVoiceSettings,
   fetchTranscribeCapabilities, type TranscribeCapabilities, type VoiceSettings,
@@ -87,6 +88,14 @@ export function useVoiceReporting(opts: UseVoiceReportingOptions) {
     const v = String(row.value).trim().toLowerCase();
     return v === "true" || v === "1" || v === "yes";
   }, [pacsSettingsRows]);
+
+  // The AI dictation cleanup is the clinic's decision, not the code's: the
+  // endpoint refuses every call until this row says "true", and the ERP does not
+  // even start the request while it is off.
+  const aiDictationPolishEnabled = useMemo(
+    () => String(pacsSettingsRows?.find((r) => r.key === "voice_ai_polish_enabled")?.value ?? "").trim() === "true",
+    [pacsSettingsRows],
+  );
 
   const { data: voiceUserPrefsRaw } = useQuery<unknown>({
     queryKey: ["voice-user-preferences"],
@@ -382,10 +391,16 @@ export function useVoiceReporting(opts: UseVoiceReportingOptions) {
     commandDispatcherRef, embeddedViewerRef, openLegacyTabRef, rightPanelRef,
   ]);
 
+  const cleanupDictation = useCallback(
+    (raw: string) => requestDictationPolish(raw, (body) => api.post("/api/ai/transcribe/polish", body)),
+    [],
+  );
+
   const voiceSession = useVoiceSession({
     studyId: studyId ?? undefined,
     settings: voiceSettings,
     capabilities: voiceCapabilities,
+    cleanupDictation: aiDictationPolishEnabled ? cleanupDictation : undefined,
     getContext: () => ({
       studyId: studyId ?? null,
       dirty: useWorkspace.getState().isDirty,

@@ -11,8 +11,10 @@ import {
   Mic, MicOff, Radio, HelpCircle, X, Check, Undo2, AlertTriangle, Loader2, Infinity as InfinityIcon, Moon,
 } from "lucide-react";
 import type { VoiceSession } from "@/hooks/useVoiceSession";
+import type { VoicePolishOutcome } from "@/lib/voiceDictationPolish";
 import type { VoiceSafetyClass } from "@/lib/voiceSafetyPolicy";
 import { engineBadge } from "@/lib/voiceTranscription";
+import { describePolishOutcome } from "@/lib/voicePolishFeedback";
 import VoiceComposerPreviewPanel from "@/components/radiology/VoiceComposerPreview";
 
 const SAFETY_CHIP: Record<VoiceSafetyClass, { label: string; cls: string }> = {
@@ -21,6 +23,20 @@ const SAFETY_CHIP: Record<VoiceSafetyClass, { label: string; cls: string }> = {
   CONFIRM_REQUIRED: { label: "confirm required", cls: "bg-amber-50 text-amber-800 border-amber-300" },
   HIGH_RISK: { label: "HIGH RISK", cls: "bg-red-50 text-red-800 border-red-300" },
 };
+
+const POLISH_TONE: Record<"info" | "warn", string> = {
+  info: "text-[10px] leading-snug text-muted-foreground",
+  warn: "text-[10px] leading-snug text-amber-800 font-semibold",
+};
+
+function PolishNote({ polish }: { polish: VoicePolishOutcome }) {
+  const note = describePolishOutcome(polish);
+  return (
+    <div className={POLISH_TONE[note.tone]} data-testid="voice-polish-note">
+      {note.text}
+    </div>
+  );
+}
 
 export default function VoiceCommandBar({
   voice,
@@ -203,9 +219,31 @@ export default function VoiceCommandBar({
         </div>
       )}
 
-      {/* Interpreted-command preview: confirm/cancel gate (Phase 6/7) */}
+      {/* Interpreted-command preview: confirm/cancel gate (Phase 6/7).
+          EMBEDDED, THIS PANEL MUST CARRY ITS OWN WIDTH. Measured live on the
+          synthetic rig (tmp/_46_geom.txt): with no cap its max-content reached
+          1435.95px, because the "Heard:" row is one flex line holding the full
+          utterance twice — once as the quoted transcript (474.88px) and once
+          inside the intent ("Append to findings: …", 744.5px). The panel sits in
+          the top bar's `clinical-actions-cluster`, which is `shrink-0` by design,
+          so nothing upstream could shrink it back: the cluster reached 2088.75px
+          inside a 1544px header whose ancestor clips at `overflow-x: hidden`.
+          What fell off the right edge was the intent and the safety chip — text
+          ending at x=2026.89 and x=2052.19 while the viewport ends at 1600 — so
+          the one line saying what Confirm does, and the chip saying how risky it
+          is, were unreadable. Deleting #45's raw STT line changed the width only
+          from 1435.95 to 1385.95, so this is pre-existing, not new to that PR.
+          A definite cap lets the flex row wrap instead of stretching: at 1600 the
+          panel is 672px wide and the intent/chip land at x≈1310, and at the
+          clinic laptop's own 1366 (where the header clips at 1342) 628px.
+          `min(42rem,46vw)` is the same shape the repo already uses for
+          viewport-bounded overlays. Non-embedded is left alone: there the bar is
+          under `min-w-0 flex-1 overflow-hidden`, which is already bounded. */}
       {voice.pending && (
-        <div className="flex flex-col gap-1.5 px-3 py-2 border-t bg-background" data-testid="voice-preview">
+        <div
+          className={`flex flex-col gap-1.5 px-3 py-2 border-t bg-background ${embedded ? "max-w-[min(42rem,46vw)]" : ""}`}
+          data-testid="voice-preview"
+        >
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-muted-foreground">Heard:</span>
             <span className="italic">“{voice.pending.parse.rawTranscript}”</span>
@@ -215,7 +253,10 @@ export default function VoiceCommandBar({
                 <span className="font-semibold" data-testid="voice-pending-intent">
                   {voice.describeIntent(voice.pending.parse.intent)}
                 </span>
-                <span className={`text-[9px] font-semibold rounded-full px-1.5 py-0.5 border ${SAFETY_CHIP[voice.pending.verdict.safetyClass].cls}`}>
+                <span
+                  className={`text-[9px] font-semibold rounded-full px-1.5 py-0.5 border ${SAFETY_CHIP[voice.pending.verdict.safetyClass].cls}`}
+                  data-testid="voice-safety-chip"
+                >
                   {SAFETY_CHIP[voice.pending.verdict.safetyClass].label}
                 </span>
               </>
@@ -261,6 +302,11 @@ export default function VoiceCommandBar({
               Raw STT: “{voice.pending.rawTranscript}”
             </div>
           ) : null}
+          {/* The AI cleanup pass is opt-in and may have rewritten what is about to
+              be inserted, so the preview names the engine and says whether the
+              words left the clinic. A refusal is stated too — silence there read
+              as "the AI agreed with the transcript". */}
+          {voice.pending.polish ? <PolishNote polish={voice.pending.polish} /> : null}
           {/* Its own line, read before the buttons. Measured live at 1600x900:
               inline after them this 428px sentence widened the panel to 863px and
               ended at x=1647.69 — off-screen, so the one line saying what a click
