@@ -290,8 +290,29 @@ describe("Word export letterpad + body fonts (clinic sample contract)", () => {
     // ~11pt looked tiny next to the clinic CT Brain .doc sample). The third
     // argument is the impression's bold override, so the pin is on the size, not
     // on the call being argument-exact.
-    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*24\b[,)]/);
-    expect(wordSrc).toMatch(/runsFor\(item,\s*24\b[,)]/);
+    //
+    // Since the ± steps the size is `wordBodySizeHp(format)`, which returns the
+    // same 24 at no steps, so what this guard actually protects is unchanged: a
+    // call that drops the size argument altogether and inherits Word's default.
+    // `pinned ?` is the signature/closing-statement branch, which holds the base
+    // size while the prose around it steps, so it is listed as a shape rather
+    // than folded into a loose `[^,)]` wildcard — that would go green on any
+    // second argument, including one that is not a size. The bytes themselves are
+    // pinned by `radiologyReportWordExport.approvedSize.test.ts`, which reads
+    // `<w:sz>` out of a produced .docx.
+    expect(wordSrc).toMatch(/runsFor\(block\.segments,\s*(?:pinned \? WORD_BODY_SIZE_HP : bodyHp|24|WORD_BODY_SIZE_HP|bodyHp)\b[,)]/);
+    // List items are built twice — once for a numbered impression, once for a
+    // bullet — and a single `toMatch` is satisfied by either, which is how a
+    // mutation that stripped the size from ONE of them stayed green. So the rule
+    // is per call site: every `runsFor(item,` must be followed by an explicit
+    // size, and the count is read off the file rather than hardcoded, so adding a
+    // third branch cannot silently re-open the hole.
+    const itemCalls = (wordSrc.match(/runsFor\(item,/g) ?? []).length;
+    expect(itemCalls).toBeGreaterThan(0);
+    const itemSized = (
+      wordSrc.match(/runsFor\(item,\s*(?:24|WORD_BODY_SIZE_HP|bodyHp)\b[,)]/g) ?? []
+    ).length;
+    expect(itemSized).toBe(itemCalls);
     expect(wordSrc).toMatch(/convertMillimetersToTwip\(42\)/);
     // Word is the pad's copy, so its header space stays empty whatever the
     // Header ON/OFF switch says. The switch still drives the PDF and screen

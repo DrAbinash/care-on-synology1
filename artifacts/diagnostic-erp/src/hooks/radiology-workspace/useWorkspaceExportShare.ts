@@ -568,6 +568,12 @@ const handleExportWord = useCallback(async () => {
       // doors, which are printed on plain paper and must carry the letterhead
       // themselves. Tying Word to it is what produced the doubled logo.
       physicalLetterpad: readWordPaper() === "pad",
+      // The size this report was stepped to, read at the same click. The `html`
+      // below already carries it — it is fetched with these very steps on the query
+      // string — but a .docx is assembled from parsed blocks, so the page's stylesheet
+      // never reaches the file. Without this the sheet was the clinic default however
+      // the radiologist had sized the page he approved.
+      format: printFormatRef.current,
       keyImages,
     });
   } catch (err) {
@@ -835,9 +841,12 @@ const runPrintLikeFinal = useCallback(async () => {
     const templateQs = reportLayoutTemplateQuery(reportLayout);
     const styleQs = `impressionStyle=${encodeURIComponent(impressionStyle)}`;
     // The per-report typography the radiologist stepped the preview to must
-    // reach the paper too — the Word export and the preview panel already
-    // carry it; without it here the print came out at the clinic default and
-    // did not match the preview it was approved from.
+    // reach the paper too; without it here the print came out at the clinic
+    // default and did not match the preview it was approved from. This comment
+    // used to claim the Word export "already carried it" — it did not: measured
+    // 27 Nov, a .docx built at no steps and one built at Font +4 / Spacing +4 had
+    // byte-identical `document.xml`, because the blocks the sheet is assembled from
+    // carry no stylesheet. `handleExportWord` now passes the same pair to the .docx.
     const formatQs = printFormatQuery(printFormatRef.current);
     const url = `/api/radiology/report-generator/drafts/${id}/print-preview?autoPrint=true&likeFinal=true&${templateQs}&${styleQs}&${formatQs}${serverRenderPreferenceQs()}`;
     let html = await api.get<string>(url);

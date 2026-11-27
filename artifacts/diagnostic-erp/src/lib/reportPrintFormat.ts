@@ -83,3 +83,85 @@ export function formatReportKey(input: {
   if (input.studyId) return `study-${input.studyId}`;
   return null;
 }
+
+/**
+ * The same steps, stated in Word's units, for the .docx door.
+ *
+ * WHY THIS EXISTS. The Word export fetches the print HTML with these steps on the
+ * query string, so the page it is built FROM is already the approved size — and then
+ * discards that, because the .docx is assembled from parsed blocks with their own
+ * literals. Measured 27 Nov on produced bytes: a sheet built at no steps and a sheet
+ * built at Font +4 / Spacing +4 came out with byte-identical `document.xml`, and the
+ * body text measured 12 pt in real Word either way. So the radiologist who pressed
+ * the steppers to fit a report on one page exported a Word file at the clinic
+ * default — the document he prints from is not the document he approved.
+ *
+ * The arithmetic is the server's, read off the print page rather than guessed.
+ * Measured 27 Nov in Chromium on the letter-pad surface, at the clinic's default
+ * Style row, for every construct the .docx parser can receive — 0 steps vs +4:
+ * - Font: one step is one CSS px, and it lands on the BODY prose only
+ *   (`13.33px → 17.33px`). The section headings (12px), the study title (16px),
+ *   the measurements table (11px), the closing line (11px), the signature block
+ *   (10px), the captions (6.5px) and the footer chrome hold their size through the
+ *   whole range, so they hold it here too. 1 px = 0.75 pt = 1.5 half-points, so
+ *   +4 is exactly the +3 pt the page shows.
+ * - Spacing, line rate: one step is 3 px on the gaps inside the body column
+ *   (`8px → 20px`), which Word's 120-twips-for-8px base restates as 45 twips.
+ *   Reaches the prose paragraphs, list items and `.section-heading` below gap.
+ * - Spacing, section rate: one step is 4 px, and on this surface exactly ONE
+ *   element takes it as a top gap — the KEY IMAGES heading (`12px → 28px`), which
+ *   sits outside the body column, where `.body div { margin-top: 0 }` cannot
+ *   outrank it the way it outranks every `.section-heading` inside. 60 twips.
+ *   Both rates on that one heading are what makes the totals meet: the page adds
+ *   +12px from the paragraph above and +16px of its own, 28px = 420 twips, and
+ *   Word with `gap(120)` above plus `sectionGap(0)` here adds exactly 420.
+ * - What does NOT move, measured: the study title's own gap (`margin-bottom: 0` at
+ *   both ends), the banner callouts the template renders above the content area
+ *   (`.critical` 12px, `.reporting-scope-note` 8px — both flat, because they are
+ *   outside `.body`; only a copy inside the body column would step), the
+ *   measurements table cells, the closing statement, the signature lines, the
+ *   captions and the footer.
+ *
+ * Nothing is emitted when both steps are zero, which is what keeps a report nobody
+ * resized byte-identical to the file the same code produced before this existed.
+ * The line-height ratio the page shifts (1.45 → 1.65) is deliberately NOT carried:
+ * Word's own single spacing is not the page's 1.45, so setting it would jump the
+ * sheet at the first press instead of stepping it — that gap is an absolute-parity
+ * question, not a ± one.
+ */
+
+/** The .docx body prose size the clinic has always got at no steps: 24 hp = 12 pt. */
+export const WORD_BODY_SIZE_HP = 24;
+
+const HP_PER_FONT_STEP = 1.5;
+const TWIPS_PER_SPACING_STEP = 45;
+const TWIPS_PER_SECTION_SPACING_STEP = 60;
+
+/** @returns the body prose size in half-points; the base untouched at no steps. */
+export function wordBodySizeHp(
+  a: PrintFormatAdjustment | null | undefined,
+  baseHp: number = WORD_BODY_SIZE_HP,
+): number {
+  if (!hasPrintFormatAdjustment(a)) return baseHp;
+  return Math.max(1, Math.round(baseHp + (a as PrintFormatAdjustment).fontSizeSteps * HP_PER_FONT_STEP));
+}
+
+/** @returns a paragraph/heading gap in twips, stepped the way the page steps it. */
+export function wordGapTwips(
+  baseTwips: number,
+  a: PrintFormatAdjustment | null | undefined,
+): number {
+  if (!hasPrintFormatAdjustment(a)) return baseTwips;
+  return Math.max(0, baseTwips + (a as PrintFormatAdjustment).spacingSteps * TWIPS_PER_SPACING_STEP);
+}
+
+/** The section rate — 4 px a step, not 3. Floored at zero because the one place it
+ *  is used starts there: the page can take a negative top gap, while a Word
+ *  paragraph pulled above the one before it would collide. */
+export function wordSectionGapTwips(
+  baseTwips: number,
+  a: PrintFormatAdjustment | null | undefined,
+): number {
+  if (!hasPrintFormatAdjustment(a)) return baseTwips;
+  return Math.max(0, baseTwips + (a as PrintFormatAdjustment).spacingSteps * TWIPS_PER_SECTION_SPACING_STEP);
+}
