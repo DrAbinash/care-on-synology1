@@ -16,6 +16,7 @@ import {
 } from "./observationLedger";
 import { useWorkspace } from "./zai-workspace/store";
 import { DEFAULT_REPORT_FORMATS } from "./zai-workspace/report-formats-library";
+import { MRI_BRAIN_STANDARD_NORMAL_NAME } from "./zai-workspace/baselines/mriBrainStandardNormal";
 import { DEFAULT_QUICK_SELECT_TILES } from "./zai-workspace/quick-select-library";
 import {
   quickFindingPatch,
@@ -162,6 +163,11 @@ function overlayQf(opts: {
 /** The row ids the ledger currently holds, in order. */
 function rowIds(): string[] {
   return useWorkspace.getState().appliedPathologyPatches.map((p) => p.id);
+}
+
+/** The Findings body as the page lays it out: one non-blank line per statement. */
+function findingsLines(): string[] {
+  return useWorkspace.getState().findingsText.split("\n").map((l) => l.trim()).filter(Boolean);
 }
 
 describe("observationSlot identity", () => {
@@ -795,6 +801,22 @@ describe("a database box clicked from the reporting desk", () => {
     findings: "Midline shift is noted.",
     impression: "Midline shift as described.",
   };
+  /**
+   * That row with its clinical identity restored: the wording still the clinic's,
+   * and the four ownership values the shipped revision declares for this exact
+   * box (…_quick_select_factory_boxes_r011_0b39ad32ff77.sql:104) copied out of
+   * the `factory_definition` snapshot that adoption already left on the row.
+   */
+  const BACKFILLED_MIDLINE = {
+    id: 98,
+    region: "Brain",
+    label: "Midline shift",
+    findings: "Midline shift is noted.",
+    impression: "Midline shift as described.",
+    concept: "midline",
+    conflictGroup: "midline shift",
+    baselineReplaces: "No midline shift is seen.",
+  };
 
   function observation(id: string) {
     return useWorkspace.getState().appliedPathologyPatches.find((p) => p.id === id)?.observation;
@@ -818,6 +840,56 @@ describe("a database box clicked from the reporting desk", () => {
     const obs = observation("qf-97");
     expect(obs?.conceptSource, "no concept is invented from the sentence").not.toBe("explicit");
     expect(useWorkspace.getState().findingsText).toContain("Midline shift is noted.");
+    expect(useWorkspace.getState().impressionText).toContain("Midline shift as described.");
+  });
+
+  /**
+   * The auto-loaded Findings the owner's complaint is about, taken from the
+   * shipped baseline rather than retyped: `MRI_BRAIN_STANDARD_NORMAL_FINDINGS`
+   * is one sentence per line, and its midline line is the exact sentence the
+   * shipped Midline shift box names as its baseline.
+   */
+  function standardNormalLines(): string[] {
+    const format = DEFAULT_REPORT_FORMATS.find((f) => f.name === MRI_BRAIN_STANDARD_NORMAL_NAME)!;
+    useWorkspace.getState().applyFormatById(format.id);
+    return findingsLines();
+  }
+
+  it("leaves the contradiction printed beside the normal it falsifies", () => {
+    // The defect, pinned. With no concept and no declared baseline, the click
+    // falls to text insertion and the report says both "No midline shift is
+    // seen." and "Midline shift is noted." The only difference between this test
+    // and the next is the four columns the back-fill restores, so the next
+    // cannot be passing because of the fixture.
+    const before = standardNormalLines();
+    expect(before).toContain("No midline shift is seen.");
+    overlayQf(ADOPTED_MIDLINE);
+    const after = findingsLines();
+    expect(after, "a normal the box cannot reach stays on the page").toContain("No midline shift is seen.");
+    expect(after[after.length - 1]).toContain("Midline shift is noted.");
+    expect(after).toHaveLength(before.length + 1);
+  });
+
+  it("replaces the normal where it sits once the box has its shipped contract back", () => {
+    const before = standardNormalLines();
+    const at = before.indexOf("No midline shift is seen.");
+    expect(at).toBeGreaterThan(-1);
+
+    overlayQf(BACKFILLED_MIDLINE);
+
+    const after = findingsLines();
+    expect(after, "the falsified normal must not survive the click").not.toContain("No midline shift is seen.");
+    expect(after).toContain("Midline shift is noted.");
+    // In place, not at the bottom of the section: the replacement takes the
+    // dead line's position, so the paragraph still reads in anatomical order.
+    expect(after).toHaveLength(before.length);
+    expect(after[at]).toContain("Midline shift is noted.");
+    expect(after[at - 1]).toBe(before[at - 1]);
+    expect(after[at + 1]).toBe(before[at + 1]);
+    for (const line of before) {
+      if (line === "No midline shift is seen.") continue;
+      expect(after, `the box says nothing about: ${line}`).toContain(line);
+    }
     expect(useWorkspace.getState().impressionText).toContain("Midline shift as described.");
   });
 
