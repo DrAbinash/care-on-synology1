@@ -458,4 +458,92 @@ describe.skipIf(!dbReady)("signed report presentation freeze — request level",
       .where(eq(patientReportsTable.id, id));
     expect(bodyFont(await printHtml(id, "?preview=true&fontSizeSteps=-3"))).toBe("11px");
   });
+
+  // ── The size the radiologist signed at ──────────────────────────────────────
+  // The owner's own two PDFs: the same report, one page unsigned and two signed.
+  // The ± steppers are how a radiologist makes a report fit, and their state lived
+  // only in the browser, so pressing Sign threw the answer away and the signed
+  // document re-derived its page from the unfrozen default. Freezing the approved
+  // steps with the rest of the signing event is what closes it, and these tests
+  // execute the door because the freeze is written by the route, not by a helper.
+
+  /** Sign over HTTP with the body the Composer's Sign press sends. */
+  async function signAt(id: number, body: Record<string, unknown>) {
+    const res = await request(app)
+      .post(`/api/patient-reports/${id}/sign`)
+      .set("Authorization", `Bearer ${signerToken}`)
+      .send({ signatureId, ...body });
+    expect(res.status, `sign failed: ${res.text}`).toBe(200);
+    return res;
+  }
+
+  async function frozenFormat(id: number) {
+    const snap = (await freezeRow(id))!.snapshot as { format?: { fontSizeSteps?: number; spacingSteps?: number } | null };
+    return snap.format ?? null;
+  }
+
+  it("a report signed at a stepped size prints signed at that size", async () => {
+    await setStyleType("standard", "standard");
+    const id = await newDraft("Approved size at signing");
+
+    // The proofread: the draft is served at whatever the stepper asked for.
+    expect(bodyFont(await printHtml(id, "?preview=true&fontSizeSteps=-2"))).toBe("12px");
+
+    await signAt(id, { fontSizeSteps: -2 });
+    expect(await frozenFormat(id)).toEqual({ fontSizeSteps: -2, spacingSteps: 0 });
+
+    // And after the signature lands, with nothing on the URL to say so.
+    expect(bodyFont(await printHtml(id, "?preview=true"))).toBe("12px");
+
+    // On the CARE letter-pad the step has to survive the chrome's own pinned
+    // `!important` size, which is where the owner's second page actually came
+    // from. Conditional because which template is active is clinic data.
+    const signed = await printHtml(id, "?preview=true");
+    if (signed.includes('class="report-wrapper letterpad"')) {
+      expect(signed).toContain("body .letterpad .body { font-size: calc(10pt - 2px) !important; }");
+    }
+  });
+
+  it("a signed report prints its frozen size against any later nudge", async () => {
+    await setStyleType("standard", "standard");
+    const id = await newDraft("Frozen beats the query");
+    await signAt(id, { fontSizeSteps: -2, spacingSteps: 1 });
+    expect(bodyFont(await printHtml(id, "?preview=true"))).toBe("12px");
+
+    // Refusing the URL is still the point: two PDFs of one signed document is the
+    // defect the existing refusal tests guard, and freezing a size must not open
+    // that door on the way through.
+    for (const q of ["&fontSizeSteps=4", "&fontSizeSteps=3&spacingSteps=-4", "&fontSizeSteps=999"]) {
+      expect(bodyFont(await printHtml(id, `?preview=true${q}`)), `nudge ${q} must not reach a signed report`)
+        .toBe("12px");
+    }
+  });
+
+  it("a report signed without the steps prints exactly as it did before", async () => {
+    await setStyleType("standard", "standard");
+    const id = await newDraft("Signed with no approved size");
+    await signAt(id, {});
+
+    // Nothing frozen, so nothing invented: the signed document keeps the default
+    // size and keeps refusing the query. Every report already signed before this
+    // capture existed prints byte-for-byte what it printed before it.
+    expect(await frozenFormat(id)).toBeNull();
+    expect(bodyFont(await printHtml(id, "?preview=true"))).toBe("14px");
+    expect(bodyFont(await printHtml(id, "?preview=true&fontSizeSteps=-3"))).toBe("14px");
+  });
+
+  it("the door clamps what it freezes, so a body cannot name an arbitrary size", async () => {
+    await setStyleType("standard", "standard");
+    const over = await newDraft("Clamped steps");
+    await signAt(over, { fontSizeSteps: 999 });
+    expect(await frozenFormat(over)).toEqual({ fontSizeSteps: 4, spacingSteps: 0 });
+    expect(bodyFont(await printHtml(over, "?preview=true"))).toBe("18px");
+
+    // Junk is not a size, so it freezes nothing rather than freezing a NaN the
+    // reprint would then have to guess at.
+    const junk = await newDraft("Unparseable steps");
+    await signAt(junk, { fontSizeSteps: "larger please" });
+    expect(await frozenFormat(junk)).toBeNull();
+    expect(bodyFont(await printHtml(junk, "?preview=true"))).toBe("14px");
+  });
 });

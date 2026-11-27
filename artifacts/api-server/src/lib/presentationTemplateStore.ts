@@ -30,6 +30,7 @@ import {
 } from "./presentationTemplateModel";
 // Type-only: this store holds the snapshot, `reportStudyIdentity` owns its shape.
 import type { FrozenReportIdentity, FrozenSignerDisplay } from "./reportStudyIdentity";
+import type { ReportFormatNudge } from "./institutionalReportStyle";
 import { PRESENTATION_TEMPLATE_SEEDS, seedByKey } from "./presentationTemplateSeeds";
 import { TEMPLATE_EXPORT_SCHEMA_VERSION } from "./presentationTemplateModel";
 
@@ -574,6 +575,17 @@ interface FreezeSnapshot {
    * style row afterwards used to rewrite it.
    */
   signerDisplay?: FrozenSignerDisplay | null;
+  /**
+   * The ± Font/Spacing steps the report was proofed at when it was signed.
+   * Same jsonb column, same one-row-per-report lifecycle, same no-migration
+   * reasoning as `identity` and `signerDisplay` above — and the same failure it
+   * fixes: those captures froze what a signed report says, while its size was
+   * still re-derived from whatever the print request happened to carry, so a
+   * one-page draft printed as a two-page signed document. Absent for every report
+   * signed before this capture existed, which is why the render path treats a
+   * missing value as "no nudge", exactly as before.
+   */
+  format?: ReportFormatNudge | null;
 }
 
 /** Record the template — and now the identity — a report was signed under.
@@ -588,6 +600,7 @@ export async function freezeReportPresentation(
   record: TemplateVersionRecord,
   identity?: FrozenReportIdentity | null,
   signerDisplay?: FrozenSignerDisplay | null,
+  format?: ReportFormatNudge | null,
   executor?: Pick<typeof db, "insert">,
 ): Promise<void> {
   const snapshot: FreezeSnapshot = {
@@ -597,6 +610,7 @@ export async function freezeReportPresentation(
     definition: record.definition,
     ...(identity ? { identity } : {}),
     ...(signerDisplay ? { signerDisplay } : {}),
+    ...(format ? { format } : {}),
   };
   await (executor ?? db).insert(radiologyReportPresentationFreezeTable).values({
     reportId,
@@ -614,6 +628,9 @@ export interface FrozenIdentity {
   identity: FrozenReportIdentity | null;
   /** The signed signer display flags, or null for a row written before they were captured. */
   signerDisplay: FrozenSignerDisplay | null;
+  /** The ± typography steps the report was proofed at, or null for a row written before
+   *  they were captured — and null for a report signed without touching them. */
+  format: ReportFormatNudge | null;
 }
 
 export async function getReportPresentationFreeze(reportId: number): Promise<FrozenIdentity | null> {
@@ -630,6 +647,7 @@ export async function getReportPresentationFreeze(reportId: number): Promise<Fro
       : null,
     identity: snap?.identity ?? null,
     signerDisplay: snap?.signerDisplay ?? null,
+    format: snap?.format ?? null,
   };
 }
 

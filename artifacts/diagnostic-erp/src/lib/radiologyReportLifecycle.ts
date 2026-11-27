@@ -1,5 +1,6 @@
 import { api, HttpError, NetworkError } from "./fetchApi";
 import { contentOverrideFields, parseContentRefusal, type ContentRefusal } from "./contentOverride";
+import { hasPrintFormatAdjustment, type PrintFormatAdjustment } from "./reportPrintFormat";
 import { resolveSignerChoice, type RecordedSigner, type SignerRow } from "./reportSignerEligibility";
 import { readStaffSession } from "./staffSession";
 
@@ -143,6 +144,17 @@ export interface FinalizeReportContent {
    *  collects an explicit signer id. When set, auto-sign uses it instead of
    *  declining as ambiguous. */
   signatureId?: number | null;
+  /** The ± Font/Spacing steps the print preview was showing when the radiologist
+   *  pressed Finalize.
+   *
+   *  The steppers are how a radiologist makes a report FIT, and until now their
+   *  value reached only the preview URL — the signing event threw them away, so
+   *  the one page he proofed became two the moment he attested it (measured on the
+   *  clinic's own PDFs, 27 Nov: the signature band costs +24.2 mm on a sheet pinned
+   *  at 290 mm). The server freezes these steps with the signature and prints every
+   *  later copy of the signed document at them.
+   */
+  printFormat?: PrintFormatAdjustment | null;
   /**
    * Ruling 3's documented override, collected ONLY after the door refused this
    * report's content (see `contentOverride.ts`). A first attempt never carries
@@ -458,9 +470,17 @@ async function autoSignReport(
   reportId: number,
   preferredSignatureId?: number | null,
   override?: { contentOverride: true; contentOverrideReason: string } | null,
+  printFormat?: PrintFormatAdjustment | null,
 ): Promise<{ signed: boolean; signError: string | null }> {
   try {
     const signatures = await api.get<SignatureRow[]>("/api/signatures");
+    // The size he proofread the document at, carried into the same signing event
+    // as the identity that authorizes it. Nothing when both steps are zero, which
+    // is exactly what a report nobody resized used to post — and the server treats
+    // an absent pair as "no size was approved".
+    const approvedSize = printFormat && hasPrintFormatAdjustment(printFormat)
+      ? { fontSizeSteps: printFormat.fontSizeSteps, spacingSteps: printFormat.spacingSteps }
+      : null;
     // Only this account's own blocks can be chosen automatically. A colleague's block
     // would be refused by the server anyway; declining here keeps the attempt from
     // being made at all, and keeps the outcome honest ("no signer of mine on file")
@@ -476,6 +496,7 @@ async function autoSignReport(
       await api.post(`/api/patient-reports/${reportId}/sign`, {
         signatureId: choice.signatureId,
         ...(override ?? {}),
+        ...(approvedSize ?? {}),
       });
       return { signed: true, signError: null };
     }
@@ -1076,6 +1097,7 @@ export async function finalizeRadiologyReport(
       content.contentOverride && content.contentOverrideReason
         ? contentOverrideFields(content.contentOverrideReason)
         : null,
+      content.printFormat,
     );
     signed = outcome.signed;
     signError = outcome.signError;

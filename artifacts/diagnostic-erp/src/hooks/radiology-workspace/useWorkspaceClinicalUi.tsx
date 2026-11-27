@@ -380,6 +380,7 @@ import { quickFindingClickRoute, quickFindingCrossSectionClash, quickFindingPatc
 import type { QuickSelectParameterValues } from "@/lib/zai-workspace/quickSelectParameterContract";
 import { collectCompositionFinalizeGate, extractCareObservationLedger, patchFindingsContributionBlocked } from "@/lib/observationLedger";
 import type { TemplateStudyCompatibilityInput } from "@/lib/templateStudyCompatibility";
+import { NO_PRINT_FORMAT_ADJUSTMENT, type PrintFormatAdjustment } from "@/lib/reportPrintFormat";
 import {
   provenanceMapToSegments,
   provenanceVisualKind,
@@ -2102,6 +2103,16 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     [],
   );
 
+  // The ± Font/Spacing steps belong to `useWorkspaceExportShare`, which runs after
+  // this hook, so the signing door reaches them through a ref written during
+  // render — the same shape as the two readers above, because what has to be
+  // frozen with the signature is the size on screen when Finalize is pressed.
+  const printFormatForSignRef = useRef<PrintFormatAdjustment>(NO_PRINT_FORMAT_ADJUSTMENT);
+  const getPrintFormat = useCallback(
+    () => printFormatForSignRef.current,
+    [],
+  );
+
   const {
     finalizeReport,
     unlinkedClose,
@@ -2146,6 +2157,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     setReadingSession,
     getDemography: getCanonicalDemography,
     getTemplateCompatibility,
+    getPrintFormat,
     // Same four values useWorkspaceExportShare feeds buildLivePrintBodyHtml, so
     // the signed body and the pre-sign print preview cannot drift apart.
     presentation: { headingCase, impressionStyle, useStructured, findingsMap },
@@ -3750,6 +3762,10 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     linkedReportIdRef,
     setWhatsappShareOpen,
   });
+
+  // The signing size the finalize gate reads at press time — carried across here
+  // because that gate is constructed before the hook that owns these steps.
+  printFormatForSignRef.current = printFormat;
 
   // Few-clicks — Ctrl+P dispatches to the same print-like-final the top-bar
   // Print button runs (handlePrintLikeFinal owns its own guards: the
