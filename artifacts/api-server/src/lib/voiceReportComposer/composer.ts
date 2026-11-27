@@ -873,9 +873,10 @@ export async function composeVoiceChangePlan(
 
   // The prompt now carries the WHOLE report the radiologist is editing, so the
   // question the old 1,200-character Findings cut pretended to solve has to be
-  // answered for real: does it fit? Same planner the background Composer uses
-  // (#1442) — when it does not, nothing is sent and the ceiling is named,
-  // instead of a silently truncated report coming back as a success.
+  // answered for real: does it fit? `reportComposer/composerContextBudget` is
+  // the single place CARE answers that — same planner, same ceiling. When it
+  // does not fit, nothing is sent and the ceiling is named, instead of a
+  // silently truncated report coming back as a success.
   const contextPlan = planComposerTextContext({
     systemPrompt: "",
     userPrompt: prompt,
