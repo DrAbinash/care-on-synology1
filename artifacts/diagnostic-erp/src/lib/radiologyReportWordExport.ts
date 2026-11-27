@@ -32,6 +32,7 @@
  * recognise is ignored rather than guessed at.
  */
 import { isImpressionSectionHeading } from "@workspace/report-quality";
+import { wordBodySizeHp, wordGapTwips, wordSectionGapTwips, WORD_BODY_SIZE_HP } from "./reportPrintFormat";
 
 export interface InlineSegment {
   text: string;
@@ -131,7 +132,7 @@ export type ReportBlock =
    *  slot as one tight right-aligned column under the signer's mark, so the Word
    *  copy puts it in the same column instead of scattering the name to the left
    *  margin. */
-  | { type: "paragraph"; segments: InlineSegment[]; signatureLine?: boolean }
+  | { type: "paragraph"; segments: InlineSegment[]; signatureLine?: boolean; closingStatement?: boolean }
   | { type: "list"; ordered: boolean; items: InlineSegment[][] }
   | { type: "callout"; tone: WordCalloutTone; segments: InlineSegment[] }
   | { type: "table"; rows: WordTableRow[] }
@@ -365,7 +366,10 @@ export function parseReportHtmlToBlocks(html: string): ReportBlock[] {
     }
     if (m.groups?.closing !== undefined) {
       const text = decodeEntities(stripTags(m.groups.closing)).trim();
-      if (text) blocks.push({ type: "paragraph", segments: [{ text, italic: true }] });
+      // Marked as the closing statement, not as prose: the page keeps that line
+      // at its own pinned size and gap through the whole ± range, so the sheet
+      // has to know which of its paragraphs are body rhythm and which are not.
+      if (text) blocks.push({ type: "paragraph", segments: [{ text, italic: true }], closingStatement: true });
       continue;
     }
     if (m.groups?.callout !== undefined) {
@@ -499,6 +503,14 @@ export type WordLetterheadOpts = {
    * pad's own. Owner ruling 2026-11-22.
    */
   physicalLetterpad?: boolean;
+  /**
+   * The size the radiologist stepped the preview to and approved this report at —
+   * the same pair the print/PDF URLs carry, and carried HERE because the .docx is
+   * assembled from parsed blocks, so the stylesheet that already sized the page this
+   * file was built from is not what sizes the file. Absent or both-zero leaves every
+   * size and gap exactly as it was. See `wordBodySizeHp` for the arithmetic.
+   */
+  format?: import("./reportPrintFormat").PrintFormatAdjustment | null;
   /**
    * The report's key images — the SAME merged picture set the PDF door draws
    * (frozen pixels keep their slots, uncovered refs fetched live; a signed
@@ -665,9 +677,20 @@ export async function exportRadiologyReportToWord(
   const blocks = keyImageSpecs.length > 0 ? dropKeyImagesTextBlocks(parsedBlocks) : parsedBlocks;
   const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = [];
 
+  // The size and gaps the radiologist approved this report at. Both return the
+  // base unchanged when no step was taken, so the sheet a nobody-resized report
+  // gets is the same file as before. Which constructs step and which hold is the
+  // Chromium inventory recorded in `reportPrintFormat`: the body prose and list
+  // items take both, `.section-heading` takes the gap only, and the study title,
+  // the banner callouts, the measurements table, the closing line and the
+  // signature slot hold both — because the page holds them too.
+  const bodyHp = wordBodySizeHp(letterhead?.format);
+  const gap = (baseTwips: number) => wordGapTwips(baseTwips, letterhead?.format);
+  const sectionGap = (baseTwips: number) => wordSectionGapTwips(baseTwips, letterhead?.format);
+
   const runsFor = (
     segments: InlineSegment[],
-    size = 24,
+    size = bodyHp,
     emphasis?: { bold?: boolean; color?: string },
   ) =>
     segments.map((s) =>
@@ -704,6 +727,10 @@ export async function exportRadiologyReportToWord(
       inImpressionSection = false;
     }
     if (block.type === "heading1") {
+      // The study title's own gap stays put: measured on the page,
+      // `.study-title-bar` has `margin-bottom: 0` at every step setting, so the
+      // space under it is padding, not rhythm. Only `.section-heading` (heading2
+      // below) takes the step.
       children.push(new Paragraph({
         alignment: AlignmentType.CENTER,
         spacing: { before: 200, after: 120 },
@@ -711,7 +738,7 @@ export async function exportRadiologyReportToWord(
       }));
     } else if (block.type === "heading2") {
       children.push(new Paragraph({
-        spacing: { before: 200, after: 80 },
+        spacing: { before: 200, after: gap(80) },
         children: [new TextRun({ text: block.text, bold: true, size: 26, underline: {} })],
       }));
     } else if (block.type === "divider") {
@@ -749,25 +776,35 @@ export async function exportRadiologyReportToWord(
     } else if (block.type === "paragraph") {
       // The slot's lines stand under the mark in the same right-hand column the
       // letter-pad uses, and tight against each other (`.sigmeta { margin: 0 }`).
+      // The closing statement is pinned too, and for a different reason: on the
+      // page `.closing-statement` measures 11px / 12px at EVERY step setting,
+      // because it sits outside `.body` — so the steppers must leave it alone
+      // here as well, or the sheet's last line grows while the paper's does not.
+      const pinned = block.signatureLine || block.closingStatement;
       children.push(new Paragraph({
         alignment: block.signatureLine ? AlignmentType.RIGHT : undefined,
-        spacing: { after: block.signatureLine ? 20 : 120 },
-        children: runsFor(block.segments, 24, inImpressionSection ? { bold: true } : undefined),
+        spacing: { after: block.signatureLine ? 20 : pinned ? 120 : gap(120) },
+        children: runsFor(block.segments, pinned ? WORD_BODY_SIZE_HP : bodyHp, inImpressionSection ? { bold: true } : undefined),
       }));
     } else if (block.type === "list") {
       block.items.forEach((item, i) => {
         const runs = block.ordered
-          ? [new TextRun({ text: `${i + 1}. `, size: 24, bold: inImpressionSection || undefined }), ...runsFor(item, 24, inImpressionSection ? { bold: true } : undefined)]
-          : runsFor(item, 24, inImpressionSection ? { bold: true } : undefined);
+          ? [new TextRun({ text: `${i + 1}. `, size: bodyHp, bold: inImpressionSection || undefined }), ...runsFor(item, bodyHp, inImpressionSection ? { bold: true } : undefined)]
+          : runsFor(item, bodyHp, inImpressionSection ? { bold: true } : undefined);
         children.push(new Paragraph({
           bullet: block.ordered ? undefined : { level: 0 },
-          spacing: { after: 60 },
+          spacing: { after: gap(60) },
           children: runs,
         }));
       });
     } else if (block.type === "callout") {
       // A boxed paragraph, in the same ink the print page uses. Nothing here
       // rewords the banner: the server's sentence is the warning.
+      // Neither step reaches it, measured: the banners the parser meets are the
+      // template's, rendered ABOVE the content area, where `.critical` holds 13px
+      // / 12px and `.reporting-scope-note` 10.5px / 8px flat across the whole
+      // range. The same classes inside the body column would step, and do not
+      // occur here — the server puts its warnings outside, not in the prose.
       const ink = CALLOUT_INK[block.tone];
       const edge = { style: BorderStyle.SINGLE, size: 8, color: ink.color, space: 3 };
       children.push(new Paragraph({
@@ -810,7 +847,7 @@ export async function exportRadiologyReportToWord(
     const grid = keyImageGrid(keyImageSpecs.length);
     children.push(new Paragraph({
       pageBreakBefore: true,
-      spacing: { before: 0, after: 80 },
+      spacing: { before: sectionGap(0), after: gap(80) },
       children: [new TextRun({ text: "KEY IMAGES", bold: true, size: 26, underline: {} })],
     }));
     const none = { style: BorderStyle.NONE, size: 0, color: "FFFFFF" };
