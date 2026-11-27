@@ -340,13 +340,13 @@ describe("the precedence claim is the code, not a paraphrase", () => {
   test("outbound signing secret: env is read with no database candidate at all", () => {
     // The brief predicted "env first, so a UI rotation does not stick". For the
     // signing secret the truth is stronger — there is no DB value to lose to.
-    expect(lineAt(OUTBOX, 105).trim())
+    expect(lineAt(OUTBOX, 114).trim())
       .toBe("const secret = process.env[`INTEGRATION_${code}_SIGNING_SECRET`] ?? null;");
-    expect(lineAt(OUTBOX, 105)).not.toMatch(/\bdb\b/);
+    expect(lineAt(OUTBOX, 114)).not.toMatch(/\bdb\b/);
   });
 
   test("callback URL: the quoted precedence expression is verbatim", () => {
-    expect(lineAt(OUTBOX, 106).trim()).toBe("return { code, cfg: { url: envUrl ?? dbUrl, secret } };");
+    expect(lineAt(OUTBOX, 115).trim()).toBe("return { code, cfg: { url: envUrl ?? dbUrl, secret } };");
     // The runbook quotes `url: envUrl ?? dbUrl`; the quote must be the source text.
     expect(DOC).toContain("url: envUrl ?? dbUrl");
   });
@@ -384,7 +384,7 @@ describe("the precedence claim is the code, not a paraphrase", () => {
   });
 
   test("the admin rotate endpoint touches only the database", () => {
-    const handler = linesOf(ADMIN).slice(91, 98).join("\n");
+    const handler = linesOf(ADMIN).slice(95, 102).join("\n");
     expect(handler).toContain("rotate-key");
     expect(handler).toContain("keyHash: hashApiKey(rawKey)");
     expect(handler).not.toMatch(/process\.env|HOPE_PARTNER_KEY|writeFileSync/);
@@ -412,16 +412,16 @@ describe("dual-accept, as the code actually stands", () => {
 
   test("the retry budget the runbook quotes is the one in the schema and the backoff", () => {
     expect(lineAt("lib/db/src/schema/integrationOutbox.ts", 34)).toMatch(/maxAttempts.*default\(8\)/);
-    expect(windowOf(OUTBOX, 109, 3)).toContain("30_000 * Math.pow(2");
-    expect(windowOf(OUTBOX, 109, 3)).toContain("60 * 60 * 1000");
+    expect(windowOf(OUTBOX, 118, 3)).toContain("30_000 * Math.pow(2");
+    expect(windowOf(OUTBOX, 118, 3)).toContain("60 * 60 * 1000");
     expect(DOC).toMatch(/max_attempts = 8/);
   });
 
   test("a missing secret fails closed rather than sending unsigned events", () => {
     // Without this the rotation sequence would be unsafe: half-configured would
     // mean a peer accepting unauthenticated callbacks.
-    expect(lineAt(OUTBOX, 354)).toContain("if (!cfg.url || !cfg.secret)");
-    expect(windowOf(OUTBOX, 371, 4)).toContain("delivery_not_configured");
+    expect(lineAt(OUTBOX, 363)).toContain("if (!cfg.url || !cfg.secret)");
+    expect(windowOf(OUTBOX, 380, 4)).toContain("delivery_not_configured");
     expect(DOC).toContain("delivery_not_configured");
   });
 });
@@ -549,7 +549,7 @@ describe("the posture the inventory claims is the posture the tree has", () => {
   test("the read-only proof routes the runbook names are read-only in code", () => {
     // A "harmless verification call" that writes a referral would be the worst
     // outcome of following this document, so the route is checked, not assumed.
-    expect(lineAt("artifacts/api-server/src/routes/integration/inbound.ts", 258))
+    expect(lineAt("artifacts/api-server/src/routes/integration/inbound.ts", 276))
       .toContain('integrationInboundRouter.get("/catalogue", requireIntegrationPartnerAuth("diagnostic_referral:read")');
     expect(src("artifacts/api-server/src/routes/integration/inbound.ts").split("integrationInboundRouter.get(\"/catalogue\"")[1].slice(0, 1200))
       .not.toMatch(/\.insert\(|\.update\(|\.delete\(/);

@@ -19,6 +19,7 @@ import {
   type IntegrationPartnerAuthRequest,
 } from "../../middleware/requireIntegrationPartnerAuth";
 import { ingestReferral, type ReferralIngestInput } from "../../services/integration/referralIngest";
+import { isAmendable } from "../../services/integration/referralRedelivery";
 import { writeReferralEvent } from "../../services/integration/audit";
 import { assertTransition, isReferralStatus } from "../../services/integration/referralStateMachine";
 import type { ReferralStatus } from "@workspace/db";
@@ -26,7 +27,10 @@ import { sendWhatsAppNow, type WaMessagePurpose } from "../../services/whatsapp/
 
 export const integrationInboundRouter = Router();
 
-const CONTRACT_VERSION = "1.0";
+// 1.1 added the optional `source.orderedItemCount` completeness anchor. Nothing
+// in 1.0 changed, and a 1.0 sender is still accepted (the field is nullable), so
+// this is a version stamp for the contract document, not a gate.
+const CONTRACT_VERSION = "1.1";
 
 // ── Health (open) ────────────────────────────────────────────────────────────
 integrationInboundRouter.get("/health", (_req, res) => {
@@ -52,6 +56,12 @@ const CreateReferralSchema = z.object({
     encounterType: z.enum(["opd", "ipd"]).optional().nullable(),
     prescriptionId: z.string().trim().optional().nullable(),
     user: z.string().trim().optional().nullable(),
+    /**
+     * How many investigations the sender counted. Optional: CARE must still
+     * accept an older partner's payload, and a missing count is a gap in the
+     * contract, not a reason to refuse a prescription.
+     */
+    orderedItemCount: z.number().int().positive().optional().nullable(),
   }),
   patient: z.object({
     name: z.string().trim().min(1),
@@ -112,6 +122,7 @@ integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartner
     sourcePatientId: b.source.patientId,
     sourceEncounterId: b.source.encounterId ?? null,
     sourcePrescriptionId: b.source.prescriptionId ?? null,
+    expectedItemCount: b.source.orderedItemCount ?? null,
     createdBy: b.source.user ?? null,
     patient: {
       name: b.patient.name,
@@ -154,6 +165,13 @@ integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartner
       matchStatus: result.matchStatus,
       mappingStatus: result.mappingStatus,
       replayed: result.replayed,
+      // HOPE can log its own loss: CARE counted fewer rows than the sender said
+      // it prescribed, which is the splitter defect surfacing at the far end.
+      expectedItemCount: result.expectedItemCount,
+      receivedItemCount: result.items.length,
+      itemCountMismatch: result.itemCountMismatch,
+      // Non-zero only when this delivery extended a referral already received.
+      itemsAdded: result.itemsAdded,
       items: result.items,
       contractVersion: CONTRACT_VERSION,
     });
@@ -192,9 +210,9 @@ integrationInboundRouter.put("/diagnostic-referrals/:uuid", requireIntegrationPa
   if (!parsed.success) { res.status(400).json({ error: "Invalid update", details: parsed.error.issues }); return; }
   const [ref] = await db.select().from(diagnosticReferralsTable).where(eq(diagnosticReferralsTable.referralUuid, String(req.params.uuid))).limit(1);
   if (!ref || ref.sourceOrg.toUpperCase() !== req.integrationPartner!.sourceOrgCode.toUpperCase()) { res.status(404).json({ error: "Referral not found" }); return; }
-  // Only amendable before CARE has created an order (brief §14).
-  const amendable: ReferralStatus[] = ["PRESCRIBED", "OFFERED_TO_CARE", "SENT_TO_CARE", "RECEIVED_BY_CARE", "PATIENT_CONTACTED", "PATIENT_ACCEPTED"];
-  if (!amendable.includes(ref.status as ReferralStatus)) {
+  // Only amendable before CARE has created an order (brief §14). Same door a
+  // re-delivery reconciles through — one list, two call sites.
+  if (!isAmendable(ref.status)) {
     res.status(409).json({ error: `Referral can no longer be amended from HOPE (status ${ref.status}). Use cancellation/amendment workflow.` });
     return;
   }

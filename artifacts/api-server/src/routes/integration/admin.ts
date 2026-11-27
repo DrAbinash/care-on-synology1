@@ -19,7 +19,11 @@ import {
 import type { StaffAuthRequest } from "../../middleware/requireStaffAuth";
 import { generateIntegrationKey, hashApiKey, ALLOWED_INTEGRATION_PERMISSIONS } from "../../middleware/requireIntegrationPartnerAuth";
 import { normalizeTestName } from "../../services/integration/normalize";
+import { describeTarget, ensureManualMapping } from "../../services/integration/catalogueMapping";
+import { applyMappingToUnmappedItems, listUnmappedItemNames } from "../../services/integration/referralRemap";
 import { retryOutboxEvent, dispatchPendingOutbox } from "../../services/integration/outbox";
+import { probeCallbackRoute } from "../../services/integration/callbackProbe";
+import { classifyCallbackError } from "../../lib/callbackFailure";
 import { reconcileResults } from "../../services/integration/resultsEmitter";
 import { reconcileStatuses } from "../../services/integration/statusReconciler";
 import { escalateCriticalResults } from "../../services/integration/criticalEscalation";
@@ -182,6 +186,114 @@ integrationAdminRouter.put("/mappings/:id", async (req, res) => {
   res.json({ mapping: updated });
 });
 
+// ── The review queue that reflects reality ─────────────────────────────────
+// This panel used to read "Nothing pending." from `GET /mappings?status=pending
+// _review`. Inbound ingest never writes a `pending_review` row — it stores the
+// unresolved line as `diagnostic_referral_items.item_status='unmapped'` — so the
+// query could only ever return rows an admin had typed by hand, and the panel
+// stayed all-clear while referral after referral sat unsolvable in the inbox.
+// Count the lines that are actually stuck instead.
+integrationAdminRouter.get("/unmapped-items", async (_req, res) => {
+  const { items: stuck, truncated } = await listUnmappedItemNames(db);
+  const norms = [...new Set(stuck.map((s) => normalizeTestName(s.sourceTestName)))];
+  const related = norms.length
+    ? await db
+        .select({
+          id: serviceCatalogueMappingsTable.id,
+          sourceSystem: serviceCatalogueMappingsTable.sourceSystem,
+          sourceNameNormalized: serviceCatalogueMappingsTable.sourceNameNormalized,
+          mappingStatus: serviceCatalogueMappingsTable.mappingStatus,
+          isActive: serviceCatalogueMappingsTable.isActive,
+          careTestId: serviceCatalogueMappingsTable.careTestId,
+          carePackageId: serviceCatalogueMappingsTable.carePackageId,
+          careDisplayName: serviceCatalogueMappingsTable.careDisplayName,
+        })
+        .from(serviceCatalogueMappingsTable)
+        .where(inArray(serviceCatalogueMappingsTable.sourceNameNormalized, norms))
+    : [];
+
+  const byNorm = new Map<string, typeof related>();
+  for (const m of related) {
+    const bucket = byNorm.get(m.sourceNameNormalized) ?? [];
+    bucket.push(m);
+    byNorm.set(m.sourceNameNormalized, bucket);
+  }
+
+  res.json({
+    items: stuck.map((s) => {
+      const rel = byNorm.get(normalizeTestName(s.sourceTestName)) ?? [];
+      const active = rel.filter((m) => m.mappingStatus === "active" && m.isActive);
+      return {
+        ...s,
+        // An ACTIVE mapping next to a still-unmapped line means the catalogue
+        // already knows the answer and only this referral has to be re-run —
+        // one "Apply" press, not a fresh judgement call.
+        activeMappings: active,
+        // A non-ACTIVE mapping next to a still-unmapped line: somebody started this
+        // mapping and never approved it, so the answer may already exist as a draft.
+        draftMappings: rel.filter((m) => !(m.mappingStatus === "active" && m.isActive)),
+      };
+    }),
+    truncated,
+  });
+});
+
+const ResolveUnmappedSchema = z.object({
+  sourceSystem: z.string().trim().optional(),
+  sourceName: z.string().trim().min(1),
+  sourceCode: z.string().trim().optional().nullable(),
+  sourceModality: z.string().trim().optional().nullable(),
+  careTestId: z.number().int().positive().optional(),
+  carePackageId: z.number().int().positive().optional(),
+  applyToOpenReferrals: z.boolean().optional(),
+});
+integrationAdminRouter.post("/unmapped-items/resolve", async (req: StaffAuthRequest, res) => {
+  const parsed = ResolveUnmappedSchema.safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ error: "Invalid body", details: parsed.error.issues }); return; }
+  if (!parsed.data.careTestId && !parsed.data.carePackageId) {
+    res.status(400).json({ error: "careTestId or carePackageId required" }); return;
+  }
+  const target = await describeTarget(db, { careTestId: parsed.data.careTestId, carePackageId: parsed.data.carePackageId });
+  if (!target) {
+    res.status(400).json({ error: parsed.data.careTestId ? "CARE test not found" : "CARE package not found" });
+    return;
+  }
+  const sourceSystem = (parsed.data.sourceSystem ?? "HOPE").toUpperCase();
+
+  const result = await db.transaction(async (tx) => {
+    const ensured = await ensureManualMapping(tx, {
+      sourceSystem,
+      sourceName: parsed.data.sourceName,
+      sourceCode: parsed.data.sourceCode ?? null,
+      sourceModality: parsed.data.sourceModality ?? null,
+      careTestId: parsed.data.careTestId ?? null,
+      carePackageId: parsed.data.carePackageId ?? null,
+      careDisplayName: target.careDisplayName,
+      department: target.department,
+      modality: target.modality,
+      createdBy: staffName(req),
+    });
+    const backfill = parsed.data.applyToOpenReferrals === false
+      ? { items: 0, referrals: 0 }
+      : await applyMappingToUnmappedItems(tx, {
+          sourceSystem,
+          sourceName: parsed.data.sourceName,
+          target: {
+            mappingId: ensured.mappingId,
+            careTestId: parsed.data.careTestId ?? null,
+            carePackageId: parsed.data.carePackageId ?? null,
+            careDisplayName: target.careDisplayName,
+            department: target.department,
+            modality: target.modality,
+          },
+          actor: staffName(req),
+        });
+    return { mappingId: ensured.mappingId, reusedMapping: ensured.reused, ...backfill };
+  });
+
+  res.json(result);
+});
+
 // ── Failed integrations (outbox) ─────────────────────────────────────────────
 // Stuck first, oldest first. `ORDER BY created_at DESC` made this list a news
 // feed: with more than 200 matching rows, the event that DEAD-LETTERED weeks ago
@@ -201,18 +313,50 @@ integrationAdminRouter.get("/outbox", async (req, res) => {
   const rows = await db.select().from(integrationOutboxTable).where(conds.length ? and(...conds) : undefined)
     .orderBy(stuckFirst, asc(integrationOutboxTable.createdAt), asc(integrationOutboxTable.id))
     .limit(200);
-  res.json({ events: rows });
+  // `errorHelp` turns the stored token into what happened and what fixes it, in the
+  // same words the Test-connection probe uses. The raw `lastError` stays on the row:
+  // it is the evidence, and a paraphrase must not be the only thing left.
+  res.json({ events: rows.map((e) => ({ ...e, errorHelp: classifyCallbackError(e.lastError) })) });
 });
 
 integrationAdminRouter.get("/outbox/:id/attempts", async (req, res) => {
   const id = Number(req.params.id);
   const rows = await db.select().from(integrationDeliveryAttemptsTable).where(eq(integrationDeliveryAttemptsTable.outboxId, id)).orderBy(desc(integrationDeliveryAttemptsTable.createdAt));
-  res.json({ attempts: rows });
+  res.json({ attempts: rows.map((a) => ({ ...a, errorHelp: classifyCallbackError(a.error) })) });
 });
 
+/**
+ * Retry, and say what the row was failing on. An operator who just pressed Retry on a
+ * DNS failure needs to be told that nothing was fixed, not shown "Event re-queued
+ * for delivery." — which is true and useless, and is how 23 rows got re-queued twice.
+ */
 integrationAdminRouter.post("/outbox/:id/retry", async (req, res) => {
-  await retryOutboxEvent(Number(req.params.id));
-  res.json({ ok: true });
+  const id = Number(req.params.id);
+  const [before] = await db
+    .select({ status: integrationOutboxTable.status, lastError: integrationOutboxTable.lastError, attempts: integrationOutboxTable.attempts, maxAttempts: integrationOutboxTable.maxAttempts, partnerId: integrationOutboxTable.partnerId })
+    .from(integrationOutboxTable)
+    .where(eq(integrationOutboxTable.id, id))
+    .limit(1);
+  if (!before) { res.status(404).json({ error: "Event not found" }); return; }
+  await retryOutboxEvent(id);
+  res.json({ ok: true, previousStatus: before.status, previousError: before.lastError, errorHelp: classifyCallbackError(before.lastError) });
+});
+
+// ── Test connection (the callback route CARE itself delivers through) ─────────
+// Read-only, admin-only, and it takes no URL: the only address it can probe is the one
+// already configured for the partner, so this is not a general-purpose fetch.
+integrationAdminRouter.get("/callback-probe", async (req, res) => {
+  const partnerIdRaw = req.query.partnerId;
+  const partnerId = partnerIdRaw == null || partnerIdRaw === "" ? null : Number(partnerIdRaw);
+  if (partnerId != null && !Number.isFinite(partnerId)) { res.status(400).json({ error: "partnerId must be a number" }); return; }
+  try {
+    const probe = await probeCallbackRoute(partnerId);
+    res.json({ probe });
+  } catch (e) {
+    // Never forward a transport message here: it can carry the URL including any
+    // userinfo, and the secret is never part of a probe.
+    res.status(502).json({ probe: { attempted: false, reachable: false, summary: "The probe could not run. Check the callback URL and signing secret on the partner." } });
+  }
 });
 
 // Manual dispatch / reconcile triggers (also driven by cron).

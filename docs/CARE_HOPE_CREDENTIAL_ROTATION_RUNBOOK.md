@@ -50,8 +50,8 @@ and both sides must hold the identical value.
 | # | Credential (CARE env name) | HOPE-side alias | Purpose | Direction | Read at | Stored in | Posture observable from this checkout | Visible to tests / CI? |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `HOPE_PARTNER_KEY` | `CARE_PARTNER_KEY` | Bearer credential HOPE presents to CARE; authenticated by SHA-256 hash lookup | **incoming** to CARE | `artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:104` (verify), `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:61` (env→DB stamp) | **both** — env is the source, DB `integration_partners.key_hash` is the per-request authority | templates assign an empty value (length 0): `.env.example:268`, `deploy/synology/care.env:135`. Live value **not measured here** — no `.env` exists in this checkout. | No live value. Tests use synthetic fixtures only (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.db.test.ts:81`, `scripts/integration-credential-posture.test.mjs:22`). CI sees the *digest of the previously published value*, `5dce9552501c`, at `scripts/check-env-secrets.mjs:61` |
-| 2 | `INTEGRATION_HOPE_SIGNING_SECRET` | `CARE_CALLBACK_SECRET` | HMAC-SHA256 key signing CARE→HOPE outbox callbacks | **outgoing** from CARE | `artifacts/api-server/src/services/integration/outbox.ts:105` (sole read) | **env only** — no DB column exists for it, by design (`lib/db/src/schema/integrationPartners.ts:13`) | empty in templates (length 0): `.env.example:261`, `deploy/synology/care.env:133`. Live value **not measured here**. | No live value. CI sees digest `2c2c65bbe5fd` at `scripts/check-env-secrets.mjs:66` |
-| 3 | `INTEGRATION_HOPE_CALLBACK_URL` | — (not a secret) | Where CARE POSTs signed events; **env overrides the DB row** | outgoing | `artifacts/api-server/src/services/integration/outbox.ts:104` | both, env wins (`artifacts/api-server/src/services/integration/outbox.ts:106`); DB column `callback_url` | the LAN endpoint at `.env.example:259`, `deploy/synology/care.env:132`; forwarded at `docker-compose.yml:340` | n/a (URL, not a credential) |
+| 2 | `INTEGRATION_HOPE_SIGNING_SECRET` | `CARE_CALLBACK_SECRET` | HMAC-SHA256 key signing CARE→HOPE outbox callbacks | **outgoing** from CARE | `artifacts/api-server/src/services/integration/outbox.ts:114` (sole read) | **env only** — no DB column exists for it, by design (`lib/db/src/schema/integrationPartners.ts:13`) | empty in templates (length 0): `.env.example:261`, `deploy/synology/care.env:133`. Live value **not measured here**. | No live value. CI sees digest `2c2c65bbe5fd` at `scripts/check-env-secrets.mjs:66` |
+| 3 | `INTEGRATION_HOPE_CALLBACK_URL` | — (not a secret) | Where CARE POSTs signed events; **env overrides the DB row** | outgoing | `artifacts/api-server/src/services/integration/outbox.ts:113` | both, env wins (`artifacts/api-server/src/services/integration/outbox.ts:115`); DB column `callback_url` | the LAN endpoint at `.env.example:259`, `deploy/synology/care.env:132`; forwarded at `docker-compose.yml:340` | n/a (URL, not a credential) |
 | 4 | `HOPE_CARE_INTEGRATION_FORCE` | — (not a secret) | Arms the bootstrap on hosts whose keys are empty | both (gate) | `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:77`, `docker/api-entrypoint.sh:13` | env, `docker-compose.yml:342` | empty at `.env.example:266`, **`=1`** at `deploy/synology/care.env:134` | n/a |
 
 **Posture note.** A live length and live digest prefix are deliberately absent rather than
@@ -96,15 +96,15 @@ and that every cited path exists.
 - `.env.example:268` :: `HOPE_PARTNER_KEY` :: template
 - `deploy/synology/care.env:135` :: `HOPE_PARTNER_KEY` :: template
 - `deploy/synology/hope.env:61` :: `CARE_PARTNER_KEY` :: template — HOPE's alias, also empty
-- `artifacts/diagnostic-erp/src/pages/IntegrationAdmin.tsx:207` :: `keyPrefix` :: display — shows the 14-char prefix to admins
+- `artifacts/diagnostic-erp/src/pages/IntegrationAdmin.tsx:294` :: `keyPrefix` :: display — shows the 14-char prefix to admins
 
 ### c2. `INTEGRATION_HOPE_SIGNING_SECRET` — read to SIGN outgoing
 
-- `artifacts/api-server/src/services/integration/outbox.ts:105` :: `INTEGRATION_${code}_SIGNING_SECRET` :: sign-outgoing — the only place the signing key is obtained; **env-only, no DB fallback**
+- `artifacts/api-server/src/services/integration/outbox.ts:114` :: `INTEGRATION_${code}_SIGNING_SECRET` :: sign-outgoing — the only place the signing key is obtained; **env-only, no DB fallback**
 - `artifacts/api-server/src/services/integration/outbox.ts:86` :: `createHmac` :: sign-outgoing — HMAC-SHA256 over `<timestamp>.<body>`
-- `artifacts/api-server/src/services/integration/outbox.ts:398` :: `x-care-signature` :: sign-outgoing — wire format `sha256=<hex>`
-- `artifacts/api-server/src/services/integration/outbox.ts:397` :: `x-care-timestamp` :: sign-outgoing — unix seconds; the receiver's staleness rule makes host clock skew part of this edge
-- `artifacts/api-server/src/services/integration/outbox.ts:354` :: `cfg.secret` :: gate — no secret ⇒ row stays `pending` with `delivery_not_configured`; nothing sent, nothing dead-lettered
+- `artifacts/api-server/src/services/integration/outbox.ts:407` :: `x-care-signature` :: sign-outgoing — wire format `sha256=<hex>`
+- `artifacts/api-server/src/services/integration/outbox.ts:406` :: `x-care-timestamp` :: sign-outgoing — unix seconds; the receiver's staleness rule makes host clock skew part of this edge
+- `artifacts/api-server/src/services/integration/outbox.ts:363` :: `cfg.secret` :: gate — no secret ⇒ row stays `pending` with `delivery_not_configured`; nothing sent, nothing dead-lettered
 - `artifacts/api-server/src/services/electronicFilm/diagnostics.ts:120` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: display — reports set/unset only, never a value
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:81` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: gate — arming decision
 - `docker/api-entrypoint.sh:14` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: gate — arming decision
@@ -118,22 +118,22 @@ and that every cited path exists.
 
 ### c3. Adjacent configuration a rotation must keep consistent
 
-- `artifacts/api-server/src/services/integration/outbox.ts:106` :: `url: envUrl ?? dbUrl` :: gate — callback URL is env-first, DB-second, evaluated per delivery
-- `artifacts/api-server/src/services/integration/outbox.ts:100` :: `code = p.code` :: derive — the DB `code` column chooses **which env var name** is read; renaming the partner silently renames the variable
+- `artifacts/api-server/src/services/integration/outbox.ts:115` :: `url: envUrl ?? dbUrl` :: gate — callback URL is env-first, DB-second, evaluated per delivery
+- `artifacts/api-server/src/services/integration/outbox.ts:109` :: `code = p.code` :: derive — the DB `code` column chooses **which env var name** is read; renaming the partner silently renames the variable
 - `lib/db/src/schema/integrationPartners.ts:28` :: `keyHash` :: column — one `text` value, no list
 - `lib/db/src/schema/integrationPartners.ts:31` :: `keyPrefix` :: column — 14 characters of the live key; never `select` this table
 - `lib/db/src/schema/integrationPartners.ts:33` :: `callbackUrl` :: column
 - `lib/db/src/schema/integrationPartners.ts:40` :: `permissions` :: column — re-stamped to the full allowlist at boot (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:148` :: `permissions`)
 - `lib/db/src/schema/integrationOutbox.ts:34` :: `maxAttempts` :: retry — default **8**
-- `artifacts/api-server/src/services/integration/outbox.ts:109` :: `backoffMs` :: retry — `30s · 2ⁿ`, capped at 1 h
-- `artifacts/api-server/src/services/integration/outbox.ts:240` :: `timeoutMs` :: retry — 15 s per HTTP attempt
+- `artifacts/api-server/src/services/integration/outbox.ts:118` :: `backoffMs` :: retry — `30s · 2ⁿ`, capped at 1 h
+- `artifacts/api-server/src/services/integration/outbox.ts:249` :: `timeoutMs` :: retry — 15 s per HTTP attempt
 - `artifacts/api-server/src/services/integration/scheduler.ts:82` :: `tickOutbox` :: retry — dispatch every minute, only with `ENABLE_SCHEDULERS`
 - `artifacts/api-server/src/routes/index.ts:375` :: `integration/v1` :: mount — partner-facing routes
 - `artifacts/api-server/src/routes/index.ts:423` :: `integration/admin` :: mount — `requireStaffAuth` + `requireAdminRole`
-- `artifacts/api-server/src/routes/integration/inbound.ts:258` :: `diagnostic_referral:read` :: route — the read-only proof route
-- `artifacts/api-server/src/routes/integration/admin.ts:92` :: `rotate-key` :: route — **the trap; see (c)4**
-- `artifacts/api-server/src/routes/integration/admin.ts:95` :: `keyHash` :: stamp-db — writes a generated key to the DB, and to the DB only
-- `artifacts/api-server/src/routes/integration/admin.ts:107` :: `set.callbackUrl` :: stamp-db — admin write to a column env overrides
+- `artifacts/api-server/src/routes/integration/inbound.ts:276` :: `diagnostic_referral:read` :: route — the read-only proof route
+- `artifacts/api-server/src/routes/integration/admin.ts:96` :: `rotate-key` :: route — **the trap; see (c)4**
+- `artifacts/api-server/src/routes/integration/admin.ts:99` :: `keyHash` :: stamp-db — writes a generated key to the DB, and to the DB only
+- `artifacts/api-server/src/routes/integration/admin.ts:111` :: `set.callbackUrl` :: stamp-db — admin write to a column env overrides
 - `artifacts/diagnostic-erp/src/pages/HopeHospitalConnection.tsx:113` :: `rotate-key` :: display — the in-app button behind that endpoint
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:28` :: `DEFAULT_HOPE_CALLBACK_URL` :: derive — hard-coded LAN fallback when env is unset
 
@@ -144,14 +144,14 @@ rotation does not stick. Verified in code, the real precedence is **not one rule
 and they differ by which half of the edge you are on.
 
 **Outbound signing secret — env is the *only* authority, per request.**
-`artifacts/api-server/src/services/integration/outbox.ts:105` reads
+`artifacts/api-server/src/services/integration/outbox.ts:114` reads
 `process.env[\`INTEGRATION_${code}_SIGNING_SECRET\`] ?? null` with no DB candidate in the
 expression at all. There is nothing for the DB to win against: a secret stored anywhere
 other than the environment is never read.
 
 **Callback URL — env beats DB, per delivery. The precedence expression is
-`artifacts/api-server/src/services/integration/outbox.ts:106` :: `url: envUrl ?? dbUrl`.**
-So the admin edit at `artifacts/api-server/src/routes/integration/admin.ts:107` has no
+`artifacts/api-server/src/services/integration/outbox.ts:115` :: `url: envUrl ?? dbUrl`.**
+So the admin edit at `artifacts/api-server/src/routes/integration/admin.ts:111` has no
 effect while the env variable is set, and a container start re-overwrites the column from
 env anyway (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:147` :: `callbackUrl`).
 
@@ -186,14 +186,14 @@ that process is `care-api`.
 |---|---|---|
 | CARE partner key only | HOPE's bearer no longer hashes to `key_hash` → every inbound request 401 (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:108` :: `invalid_or_revoked_key`) | Yes — restore the pair; nothing is queued inbound |
 | HOPE partner key only | the same 401, from the other side | Yes |
-| CARE signing secret only | CARE signs new, HOPE verifies old → callback 401; rows go `pending → http_401` and dead-letter at attempt 8 (`artifacts/api-server/src/services/integration/outbox.ts:428` :: `maxAttempts`) | Partially — dead rows need `POST /api/integration/admin/outbox/:id/retry` (`artifacts/api-server/src/routes/integration/admin.ts:213` :: `retry`) |
+| CARE signing secret only | CARE signs new, HOPE verifies old → callback 401; rows go `pending → http_401` and dead-letter at attempt 8 (`artifacts/api-server/src/services/integration/outbox.ts:437` :: `maxAttempts`) | Partially — dead rows need `POST /api/integration/admin/outbox/:id/retry` (`artifacts/api-server/src/routes/integration/admin.ts:333` :: `retry`) |
 | HOPE callback secret only | same, mirrored | Partially, as above |
 | `INTEGRATION_HOPE_CALLBACK_URL` only | events POSTed to the wrong host; unreachable ⇒ retry, then dead-letter | Yes, if caught inside the retry budget |
-| DB `code` for the partner | the env var CARE reads changes name (`artifacts/api-server/src/services/integration/outbox.ts:100`) → secret null → `delivery_not_configured`, everything stays `pending` | Yes, by restoring the code |
+| DB `code` for the partner | the env var CARE reads changes name (`artifacts/api-server/src/services/integration/outbox.ts:109`) → secret null → `delivery_not_configured`, everything stays `pending` | Yes, by restoring the code |
 
 **Window shape, stated plainly.** With `max_attempts = 8`
 (`lib/db/src/schema/integrationOutbox.ts:34`) and `30s·2ⁿ` capped at 1 h
-(`artifacts/api-server/src/services/integration/outbox.ts:109`), an event queued at the
+(`artifacts/api-server/src/services/integration/outbox.ts:118`), an event queued at the
 start of a broken window exhausts its retries roughly 30–40 minutes later; a window longer
 than about an hour dead-letters whatever was queued in it, and those rows return only via
 the manual retry route.
@@ -221,7 +221,7 @@ directions in either order, so the tie-breaker is which restart the clinic feels
 - **Rollback:** none required; this step changed nothing. Delete the notes file if it holds anything beyond names and prefixes.
 
 ### Step 2 — Confirm whether the channel is actually live
-- **Pre-check:** read-only admin access to `GET /api/integration/admin/outbox` (`artifacts/api-server/src/routes/integration/admin.ts:192` :: `outbox`).
+- **Pre-check:** read-only admin access to `GET /api/integration/admin/outbox` (`artifacts/api-server/src/routes/integration/admin.ts:304` :: `outbox`).
 - **Action:** record counts by status. Non-zero `pending`/`sending` means real events are in flight and the window must be scheduled around them.
 - **Post-check:** the counts are written into the approval record.
 - **Abort criterion:** any `sending` row older than one dispatch tick (`artifacts/api-server/src/services/integration/scheduler.ts:82`) — that delivery is mid-POST and would be cut in flight.
@@ -265,16 +265,16 @@ directions in either order, so the tie-breaker is which restart the clinic feels
 ### Step 8 — Restart `care-api`  *(OWNER-APPROVAL REQUIRED — interrupts the live Bill Desk)*
 - **Pre-check:** clinic staff warned; no `sending` rows (Step 2); `ENABLE_SCHEDULERS` set on exactly one process so a second dispatcher does not start (`artifacts/api-server/src/services/integration/scheduler.ts:82`); the schema containers are healthy.
 - **Action:** restart the `care-api` container. This is the only clinic-visible action in this runbook. `docker/api-entrypoint.sh:19` and `artifacts/api-server/src/index.ts:3032` then re-stamp `integration_partners.key_hash` and `callback_url` from the new environment before the server takes traffic.
-- **Post-check:** the startup log contains `Hope↔Care integration bootstrapped` and not `bootstrap failed`; the row's `key_prefix` shows the new 14 characters via `GET /api/integration/admin/partners` (`artifacts/api-server/src/routes/integration/admin.ts:56` :: `keyPrefix`) — never by selecting the table.
+- **Post-check:** the startup log contains `Hope↔Care integration bootstrapped` and not `bootstrap failed`; the row's `key_prefix` shows the new 14 characters via `GET /api/integration/admin/partners` (`artifacts/api-server/src/routes/integration/admin.ts:60` :: `keyPrefix`) — never by selecting the table.
 - **Abort criterion:** the API logs `HOPE_PARTNER_KEY is not set` (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:62`), or `partnerAction` is absent, or the process crash-loops. Then the DB still holds the OLD hash while HOPE sends the NEW key: inbound is broken and must be rolled back immediately.
 - **Rollback:** restore CARE's `.env` from the Step 5 copy and restart `care-api` once more (a second clinic-visible interruption — which is exactly why Step 4 exists); roll HOPE back too if Step 7 already ran.
 
 ### Step 9 — Prove it without clinical traffic
 - **Pre-check:** Step 8's post-check is green.
-- **Action:** run the read-only proofs in (f). Inbound is proved with a `GET` against a partner-authenticated **read-only** route, `GET /api/integration/v1/catalogue` (`artifacts/api-server/src/routes/integration/inbound.ts:258`), which authenticates the new bearer key and writes no clinical row. Outbound acceptance is proved only by delivery state — see (f)3 for the honest limit.
+- **Action:** run the read-only proofs in (f). Inbound is proved with a `GET` against a partner-authenticated **read-only** route, `GET /api/integration/v1/catalogue` (`artifacts/api-server/src/routes/integration/inbound.ts:276`), which authenticates the new bearer key and writes no clinical row. Outbound acceptance is proved only by delivery state — see (f)3 for the honest limit.
 - **Post-check:** inbound answers 200 with the new key and 401 with the old; rows queued during the window move to `sent`.
 - **Abort criterion:** inbound answers 401 with the new key (environment and database disagree — check `docker-compose.yml:343`), or queued rows reach `dead`.
-- **Rollback:** if inbound fails, revert both hosts to their stamped copies and restart both — never leave the pair half-moved. If only outbound dead-lettered, keep the new credentials and re-drive the dead rows with `POST /api/integration/admin/outbox/:id/retry` (`artifacts/api-server/src/routes/integration/admin.ts:213`); that is a repair, not a revert.
+- **Rollback:** if inbound fails, revert both hosts to their stamped copies and restart both — never leave the pair half-moved. If only outbound dead-lettered, keep the new credentials and re-drive the dead rows with `POST /api/integration/admin/outbox/:id/retry` (`artifacts/api-server/src/routes/integration/admin.ts:333`); that is a repair, not a revert.
 
 ### Step 10 — Record, and destroy the scratch material
 - **Pre-check:** every proof in (f) captured.
@@ -312,7 +312,7 @@ shorter than `MIN_PARTNER_KEY_LENGTH = 32` (`artifacts/api-server/src/lib/bootst
    (`scripts/check-env-secrets.mjs:122` :: `trim`), and the inbound middleware trims the
    bearer token (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:86` :: `trim`),
    but the outbox signer does **no** trimming
-   (`artifacts/api-server/src/services/integration/outbox.ts:105` :: `process.env`) — so a
+   (`artifacts/api-server/src/services/integration/outbox.ts:114` :: `process.env`) — so a
    secret that picked up a stray newline disagrees with the peer in exactly the way a wrong
    secret does, and only the digest comparison in (e)4 will show it.
 3. **Write it into the env file without displaying it:**
@@ -349,10 +349,10 @@ shorter than `MIN_PARTNER_KEY_LENGTH = 32` (`artifacts/api-server/src/lib/bootst
 | Is the live value one this repository published? | `scripts/check-env-secrets.mjs` | exit 0. `PUBLISHED_CREDENTIALS` (`scripts/check-env-secrets.mjs:59`) is compared by `findPublishedMatch` (`scripts/check-env-secrets.mjs:151`); a hit reports name and reason only (`scripts/check-env-secrets.mjs:220` :: `reason`). Deploy-enforced at `deploy-synology.sh:163` |
 | Is the deployment still gate-clean? | `scripts/ops-preflight.mjs` | `credentials.safe` (`scripts/ops-preflight.mjs` :: `credentials.safe`) answers the published/weak question; `env.required` (`scripts/ops-preflight.mjs` :: `env.required`) answers presence — **note `HOPE_PARTNER_KEY` and `INTEGRATION_HOPE_SIGNING_SECRET` are not in `REQUIRED_ENV`** (`scripts/ops-preflight.mjs` :: `REQUIRED_ENV`), so an absent Hope credential surfaces only through `credentials.safe` and `hope.integration`; `hope.integration` (`scripts/ops-preflight.mjs` :: `hope.integration`) answers "armed and has a callback URL"; `hope.receiver_version` (`scripts/ops-preflight.mjs` :: `hope.receiver_version`) answers only what an operator previously recorded, because the HOPE side is not observable from here |
 | Did I commit anything? | `scripts/check-no-committed-secrets.mjs --baseline scripts/committed-secrets-baseline.json` | `passed against baseline … 9 findings in 8 files`. Shrink-only ratchet at `scripts/check-no-committed-secrets.mjs:215`; its own findings print masked values (`scripts/check-no-committed-secrets.mjs:247` :: `masked`) |
-| Is the value in the **process**, not just the file? | `printenv` inside the running container | `docker exec care-api sh -c 'for v in HOPE_PARTNER_KEY INTEGRATION_HOPE_SIGNING_SECRET; do if printenv "$v" >/dev/null; then echo "$v=set"; else echo "$v=unset"; fi; done'` prints presence only. This is what separates "I edited `.env`" from "the value is loaded", because the signer reads a boot-frozen `process.env` at dispatch time (`artifacts/api-server/src/services/integration/outbox.ts:105`) |
+| Is the value in the **process**, not just the file? | `printenv` inside the running container | `docker exec care-api sh -c 'for v in HOPE_PARTNER_KEY INTEGRATION_HOPE_SIGNING_SECRET; do if printenv "$v" >/dev/null; then echo "$v=set"; else echo "$v=unset"; fi; done'` prints presence only. This is what separates "I edited `.env`" from "the value is loaded", because the signer reads a boot-frozen `process.env` at dispatch time (`artifacts/api-server/src/services/integration/outbox.ts:114`) |
 | Could `.env` be right and the container still wrong? | `docker-compose.yml` | `docker-compose.yml:341` and `docker-compose.yml:343` are the only path from `.env` into `care-api`; a missing line makes the secret unset no matter what the file says |
 | Is the callback target still the right host? | `scripts/deploy-health.mjs` | `hopeOriginFromEnvText` (`scripts/deploy-health.mjs` :: `hopeOriginFromEnvText`) reports the HOPE origin and reachability as a **note, never a gate** (`scripts/deploy-health.mjs` :: `hopeNote`) — it opens a socket, so it proves reachability, not credential agreement |
-| Is inbound really authenticating with the new key? | `GET /api/integration/v1/catalogue` | `artifacts/api-server/src/routes/integration/inbound.ts:258` — read-only, permission `diagnostic_referral:read`, no clinical write; 200 with the new key and 401 with the old. Every attempt, allowed or denied, lands in `integration_partner_audit_log` (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:129` :: `logAttempt`) |
+| Is inbound really authenticating with the new key? | `GET /api/integration/v1/catalogue` | `artifacts/api-server/src/routes/integration/inbound.ts:276` — read-only, permission `diagnostic_referral:read`, no clinical write; 200 with the new key and 401 with the old. Every attempt, allowed or denied, lands in `integration_partner_audit_log` (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:129` :: `logAttempt`) |
 
 ### f3. The honest limit on proving the OUTBOUND half
 
@@ -360,15 +360,15 @@ shorter than `MIN_PARTNER_KEY_LENGTH = 32` (`artifacts/api-server/src/lib/bootst
 requires a real referral / report / film row; there is no `*.test` or `ping` type among
 them, and `dispatchPendingOutbox` has no dry-run parameter — its option object takes
 `limit`, `workerId`, `timeoutMs`, `staleLeaseMs` only
-(`artifacts/api-server/src/services/integration/outbox.ts:224` :: `opts`). So the
+(`artifacts/api-server/src/services/integration/outbox.ts:233` :: `opts`). So the
 least-impact proof the code supports today is **indirect**:
 
 1. prove the **value** agrees on both hosts with the posture probe (no traffic at all);
 2. prove CARE **signed** something by watching an event that had to move anyway go
    `pending → sent` in `GET /api/integration/admin/outbox`
-   (`artifacts/api-server/src/routes/integration/admin.ts:192`);
+   (`artifacts/api-server/src/routes/integration/admin.ts:304`);
 3. prove HOPE **accepted** the signature only from the absence of `http_401` in the
-   per-attempt log (`artifacts/api-server/src/routes/integration/admin.ts:207` :: `attempts`).
+   per-attempt log (`artifacts/api-server/src/routes/integration/admin.ts:322` :: `attempts`).
 
 If neither (2) nor (3) is reachable inside the window, **outbound acceptance is unproved**
 and must be recorded as unproved rather than assumed. A staging pair would close this gap;
@@ -428,7 +428,7 @@ this repository contains nothing wired for that purpose.
    means re-writing `superadmin.key` on the pen drive itself. Bundling them
    into a Hope rotation is how this becomes an outage.*
 3. **The in-app rotate-key button is a live footgun for this partner.** It writes only the
-   DB (`artifacts/api-server/src/routes/integration/admin.ts:95`) and is re-overwritten at
+   DB (`artifacts/api-server/src/routes/integration/admin.ts:99`) and is re-overwritten at
    the next boot (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:145`), while
    the UI still offers it (`artifacts/diagnostic-erp/src/pages/HopeHospitalConnection.tsx:113`).
    Nothing in the code disables it for the `HOPE` row. *Decision: remove the button for this
@@ -437,18 +437,18 @@ this repository contains nothing wired for that purpose.
    Inbound comparison is a single-value `eq` against one `text` column
    (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:104`,
    `lib/db/src/schema/integrationPartners.ts:28`); outbound is one `process.env` lookup
-   (`artifacts/api-server/src/services/integration/outbox.ts:105`). There is no array, no
+   (`artifacts/api-server/src/services/integration/outbox.ts:114`). There is no array, no
    `alt`/`previous`/`old` key, no key list, and no `kid` selector consulted at verification
    time — `key_prefix` is display-only (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:116`).
    So a rotation **must** contain a window where one side signs with the new value and the
    other verifies with the old. Outgoing events in that window are not lost — they retry
-   (`artifacts/api-server/src/services/integration/outbox.ts:109`) until attempt 8
+   (`artifacts/api-server/src/services/integration/outbox.ts:118`) until attempt 8
    (`lib/db/src/schema/integrationOutbox.ts:34`) and then dead-letter. **Incoming referrals
    in that window are refused outright with a 401** and are only recoverable if HOPE retries
    them, which is outside this repository. *Decision: accept the window, or fund a
    dual-accept change first.*
 5. **Clock skew is part of the signature.** `x-care-timestamp` is unix seconds
-   (`artifacts/api-server/src/services/integration/outbox.ts:374`) and the HMAC covers
+   (`artifacts/api-server/src/services/integration/outbox.ts:383`) and the HMAC covers
    `<timestamp>.<body>` (`artifacts/api-server/src/services/integration/outbox.ts:86`). There
    is no nonce, and no skew tolerance is defined anywhere in this repository — the receiver's
    rule lives in HOPE. *Decision: verify both hosts' clocks before the window.*
@@ -460,7 +460,7 @@ this repository contains nothing wired for that purpose.
    (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:147`,
    `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:148`,
    `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:149`). Any admin narrowing
-   of HOPE's permissions (`artifacts/api-server/src/routes/integration/admin.ts:109`) is
+   of HOPE's permissions (`artifacts/api-server/src/routes/integration/admin.ts:113`) is
    widened back to the full allowlist on the next boot. *Decision: acceptable for a partner
    holding `whatsapp:enqueue`?*
 8. **The callback URL is not a secret but is a hard-coded fallback.**
@@ -491,7 +491,7 @@ this repository contains nothing wired for that purpose.
 - **That outbound HMAC acceptance can be proved without a real event.** The search for a
   test/ping event type and for a dry-run flag found neither, so the claim is not made ((f)3).
 - **That clock skew, retry count or backoff are configurable.** The only values found are
-  code-level defaults (`artifacts/api-server/src/services/integration/outbox.ts:240`,
+  code-level defaults (`artifacts/api-server/src/services/integration/outbox.ts:249`,
   `lib/db/src/schema/integrationOutbox.ts:34`); no env variable for tolerance, skew,
   attempts or backoff exists in `docker-compose.yml`.
 - **HOPE's restart command.** Its project name and container names are not in this
