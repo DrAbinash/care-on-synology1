@@ -476,14 +476,19 @@ async function main() {
     // stamps customized_at — and rule 2 then refuses to touch it forever.
     //
     // This pins what that must and must not mean. It must not mean the shipped
-    // wording wins (that is a clinic's own sentence dying on a deploy), and it
-    // must not mean the seed quietly attaches the shipped box's clinical
-    // metadata to wording nobody verified: baseline_replaces is a normal-
-    // suppression rule and category drives the critical-result workflow, so
-    // copying either onto a sentence the factory never wrote is a clinical claim
-    // invented by a build script. The remedy for a box the owner does want
-    // factory-identical already exists and is asserted here too — factory_
-    // definition is exactly what POST /findings/:id/restore-defaults reads back.
+    // wording wins (that is a clinic's own sentence dying on a deploy), and the
+    // seed itself must not quietly attach clinical metadata to wording nobody
+    // verified — rule 3's `customized_at IS NULL` gate stays, so no redeploy can
+    // rewrite a clinic's box out from under it. What the seed must not do, the
+    // back-fill migration does, and only from the row's own declaration: a
+    // stamped row already carries concept / conflict_group / baseline_replaces in
+    // its factory_definition snapshot, so filling the holes is the catalogue's
+    // statement about that exact box, not a claim invented by a build script.
+    // category (the critical-result workflow) and properties (the interaction
+    // contract tied to the wording) are asserted still untouched. The remedy for
+    // a box the owner wants factory-identical also stays asserted here —
+    // factory_definition is exactly what POST /findings/:id/restore-defaults
+    // reads back.
     console.log(`\n${YEL}§5 QUICK SELECT FACTORY BOX ADOPTION (identity vs clinical meaning)${NC}`);
 
     const SEED_FILE_RE = /^zzzzzzzzzzzzzzzzzzzzz_quick_select_factory_boxes_r(\d{3})_([0-9a-f]{12})\.sql$/;
@@ -544,12 +549,23 @@ async function main() {
       assert(`§5 ${box.label} carries the snapshot Restore defaults reads back`, box.label.toLowerCase(),
         String(snapshot.label ?? "").toLowerCase());
 
-      // No clinical metadata invented. These four are what normal suppression,
-      // mutual exclusion, impression-worthiness and the laterality chips derive
-      // from; the seed leaves every one of them to the radiologist.
-      for (const col of ["concept", "conflict_group", "baseline_replaces", "properties"]) {
-        assert(`§5 ${box.label} was not given the shipped ${col}`, "", String(box[col] ?? ""));
+      // The four ownership columns split in two, and the split is the whole point.
+      // concept / conflict_group / baseline_replaces are what normal suppression
+      // and mutual exclusion derive from, and a stamped row carries its own
+      // declaration of them in factory_definition — so
+      // zzzz..._quick_select_adopted_ownership_backfill.sql fills a hole with THAT
+      // row's declaration and invents nothing. properties is different in kind: it
+      // is an interaction contract tied to the wording (the shipped Midline shift
+      // box declares "side" because its sentence carries a {side} token), so it
+      // stays blank on a row whose sentence the factory never wrote. Expected
+      // values are read from the snapshot rather than restated here, so this pin
+      // cannot drift from the catalogue.
+      for (const [col, key] of [["concept", "concept"], ["conflict_group", "conflictGroup"],
+        ["baseline_replaces", "baselineReplaces"]]) {
+        assert(`§5 ${box.label} was given the ${col} its own snapshot declares`,
+          String(snapshot[key] ?? "").trim(), String(box[col] ?? "").trim());
       }
+      assert(`§5 ${box.label} was not given the shipped properties`, "", String(box.properties ?? ""));
       assert(`§5 ${box.label} was not given the shipped category`, "null", box.category);
       assert(`§5 ${box.label} was not given the shipped mnemonic`, "", box.mnemonic);
       assert(`§5 ${box.label} was not given the shipped scope_modality`, "", box.scope_modality);
