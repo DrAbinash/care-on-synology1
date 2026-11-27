@@ -16,7 +16,8 @@
  * truth (`isProvisionalNormalTemplate`, `scaffoldSentenceSet`), so the composer boundary
  * now has the data to do the bookkeeping itself instead of asking a 14B local model to do
  * it. This is the same retirement `baselineReplaces` already drives, with the same limits
- * — whole normalized sentence, `FULL_REPORT` only, never a hand-typed sentence — and the
+ * — whole normalized sentence, `FULL_REPORT` only, never a sentence he authored by typing
+ * or by dictation — and the
  * same refusal to guess:
  *
  *   the abnormality must be the RADIOLOGIST's. A draft that invented the word cannot
@@ -208,6 +209,33 @@ describe("a typed abnormality retires the normals it contradicts, and no others"
     expect(unresolvedBaselineContradictions(
       draft({ findings: retired, impression: "" }), snapshot, "FULL_REPORT").join(" "))
       .toContain(DWI_NORMAL);
+  });
+
+  it("a sentence he dictated is protected exactly like one he typed", () => {
+    // The Voice → Composer handover: Smart Dictation writes his spoken sentences
+    // into Findings with provenance `radiologist-voice`, then the composer drafts
+    // from that text. The retirement rule protected `manual` only, so the same
+    // words survived when he typed them and disappeared when he spoke them — the
+    // more natural input was the one the drafter could delete.
+    const snapshot = brain(`${DWI_NORMAL} ${DWI_FINDING}`, [], {
+      findings: { "no restricted diffusion is seen on dwi adc": ["radiologist-voice"] },
+    });
+    const retired = retireFindings(snapshot);
+    expect(retired, "dictated wording is authored wording").toContain(DWI_NORMAL);
+    // Protection is not silence: what the tile contradicts is still named to him.
+    expect(unresolvedBaselineContradictions(
+      draft({ findings: retired, impression: "" }), snapshot, "FULL_REPORT").join(" "))
+      .toContain(DWI_NORMAL);
+  });
+
+  it("attribution written by the machine is still retireable — the new source is the only one added", () => {
+    // Paired arm: broadening the protected set to dictated prose must not quietly
+    // turn `quick-select`/`quick-findings` attribution into authorship. The tile's
+    // own declaration is what replaces the baseline it names.
+    const snapshot = brain(`${DWI_NORMAL} ${DWI_FINDING}`, [], {
+      findings: { "no restricted diffusion is seen on dwi adc": ["quick-select"] },
+    });
+    expect(retireFindings(snapshot)).not.toContain(DWI_NORMAL);
   });
 
   it("nothing is retired outside FULL_REPORT, where the task is to rewrite his prose", () => {
