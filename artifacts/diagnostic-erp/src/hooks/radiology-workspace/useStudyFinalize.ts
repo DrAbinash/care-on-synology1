@@ -26,7 +26,7 @@ import {
   type FinalizeReportContent,
   type FinalizeStudyContext,
 } from "@/lib/radiologyReportLifecycle";
-import { finalizeRefusalMessage, unlinkedCloseMessage } from "@/lib/finalizeOutcomeMessage";
+import { finalizeRefusalMessage, identityRefusalRecovery, unlinkedCloseMessage } from "@/lib/finalizeOutcomeMessage";
 import {
   contentRefusalHeadline,
   contentOverrideFields,
@@ -1053,7 +1053,7 @@ const runFinalizeGauntlet = useCallback(async () => {
         description: finalizeResult.reportCreationCode
           ? `Nothing has been signed, printed or sent: ${finalizeResult.reportCreationSkipped} `
             + "Your draft is unchanged on screen and still saved on this device, and the study stays open and stays in your queue. "
-            + "Resolve that in Match Center and finalize again — the same draft is reused, so no second report is created."
+            + identityRefusalRecovery(finalizeResult.reportCreationCode)
           : finalizeResult.reportCreationSkipped.includes("no patient")
           ? "No patient is linked to this study, so there is no billable patient to attach a report to. Nothing has been printed or sent. Link the study to its patient and bill in Match Center, then finalize again."
           : finalizeResult.reportStatusSent

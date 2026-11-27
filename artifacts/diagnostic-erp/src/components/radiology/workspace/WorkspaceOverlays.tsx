@@ -29,6 +29,7 @@ import { useWorkspace, formatSignOff, lookupProfile, EMPTY_FIELD_PROVENANCE, typ
 import type { Study, MeasurementRow, PriorStudy } from "@/lib/zai-workspace/types";
 import { CopilotRail } from "@/components/radiology/zai-workspace/copilot-rail";
 import { LinkStudyDialog } from "@/components/radiology/LinkStudyDialog";
+import { AttachPatientDialog } from "@/components/radiology/AttachPatientDialog";
 import {
   canForceReleaseStudyLock,
   defaultReadingQueueDatePreset,
@@ -249,6 +250,8 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
     leftPanelRef,
     legacyTab,
     linkStudyOpen,
+    attachPatientOpen,
+    setAttachPatientOpen,
     linkedReportId,
     linkedReportIdRef,
     signedReport,
@@ -716,6 +719,24 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
           });
           useWorkspace.getState().setLinkedStudies(primary, linked);
           toast({ title: "Study linked", description: `${primary.title} and ${linked.title} share this report.` });
+        }}
+      />
+      {/* The doctor's own press for the arrival that has no bill to link. The route
+          re-checks his role and recomputes the evidence; this only writes the row's
+          patient and re-reads what the screen shows about it. */}
+      <AttachPatientDialog
+        open={attachPatientOpen}
+        onOpenChange={setAttachPatientOpen}
+        worklistId={studyId ?? null}
+        onAttached={({ overridden }) => {
+          void worklistDetailQ.refetch();
+          _commandDispatcher?.refresh?.();
+          toast({
+            title: overridden ? "Patient attached, with the reason you wrote" : "Patient attached",
+            description:
+              "This arrival now names a CARE patient, so it can be signed. Nothing was signed, sent or "
+              + "printed by that press, and your draft is unchanged.",
+          });
         }}
       />
       <FinalizeSignDialog

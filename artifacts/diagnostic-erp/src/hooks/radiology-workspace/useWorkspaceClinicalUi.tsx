@@ -602,6 +602,10 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
   const [bootstrapAppliedThisOpen, setBootstrapAppliedThisOpen] = useState(false);
   const [stagedAiProposals, setStagedAiProposals] = useState<StagedAiProposal[]>([]);
   const [linkStudyOpen, setLinkStudyOpen] = useState(false);
+  // The attach-a-patient door, for an arrival with no bill to link. Kept beside
+  // `linkStudyOpen` because the two are the two halves of one decision: link the
+  // examination the desk already billed, or name the patient the desk has not.
+  const [attachPatientOpen, setAttachPatientOpen] = useState(false);
   // ohifUnavailable owned by useOhifViewerBridge (Phase 4)
   const commandDispatcherRef = useRef<{ dispatch: (cmd: string) => DispatchResult } | null>(null);
   const canVerifyRef = useRef(false);
@@ -4509,6 +4513,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     applyStudyLocalEdit,
     applyPattern,
     applyVoiceComposerWithUndo,
+    attachPatientOpen,
     autoCollapseQueueOnStudyOpen,
     autoLinkNotifiedRef,
     autoRevealKeyRef,
@@ -4802,6 +4807,7 @@ export function useWorkspaceClinicalUi({ studyId }: { studyId?: number }) {
     setAiSelectedKeyImageIds,
     setAllowEditSigned,
     setAppliedNormalFormatName,
+    setAttachPatientOpen,
     setBootstrapAppliedThisOpen,
     setCanUndoStartReport,
     setCaptureBusy,
