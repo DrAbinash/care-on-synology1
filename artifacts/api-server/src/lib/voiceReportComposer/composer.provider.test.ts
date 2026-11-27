@@ -296,10 +296,11 @@ describe("Smart Dictation failure diagnosis (PHI-safe reason codes)", () => {
  * used to carry the first 1,200 characters of Findings and NOTHING of the
  * impression or technique — so a correction to a sentence past the cut was
  * invisible to the model, and it was asked to replace an impression it had
- * never seen. The background Composer fixed exactly this in #1442 by carrying
- * the whole report and letting `planComposerTextContext` answer the fit
- * question; a request that cannot fit now fails with the ceiling named instead
- * of sending a clipped report and calling the answer a success.
+ * never seen. The background Composer solved it in
+ * `reportComposer/composerContextBudget.ts` — carry the whole report and let
+ * `planComposerTextContext` answer the fit question; a request that cannot fit
+ * now fails with the ceiling named instead of sending a clipped report and
+ * calling the answer a success.
  */
 describe("Composer prompt carries the report being edited", () => {
   const LONG_FINDINGS = [
