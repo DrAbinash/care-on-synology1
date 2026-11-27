@@ -16,6 +16,7 @@ import { api } from "@/lib/fetchApi";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { doctorLabel, historyEntries, diagnosisEntries } from "@/lib/referralDisplay";
 
 interface ReferralListItem {
   id: number; referralUuid: string; patientName: string; patientPhone: string | null;
@@ -29,6 +30,8 @@ interface ReferralItem {
   department: string | null; modality: string | null; itemStatus: string; resolvedTestIds: number[]; careModality: string;
 }
 interface MatchCandidate { carePatientId: number; patientCode: string; name: string; phone: string; gender: string | null; score: number; reasons: string[]; }
+interface CatalogueTest { id: number; code: string | null; name: string; department: string | null; category: string | null; price: string | null; }
+interface CataloguePackage { id: number; code: string | null; name: string; price: string | null; testCount: number; }
 interface ReferralDetail {
   referral: {
     id: number; referralUuid: string; status: string; matchStatus: string; mappingStatus: string;
@@ -38,6 +41,7 @@ interface ReferralDetail {
     sourcePatientId: string; sourceEncounterId: string | null; referringDoctorName: string | null;
     referringDoctorSpecialization: string | null; department: string | null; clinicalHistory: string | null;
     provisionalDiagnosis: string | null; priority: string; careOrderId: number | null; carePatientId: number | null;
+    expectedItemCount: number | null;
   };
   items: ReferralItem[];
   events: Array<{ id: number; eventType: string; actorName: string | null; organisation: string | null; reason: string | null; createdAt: string }>;
@@ -125,9 +129,57 @@ export default function HopeReferrals() {
   const cancel = useMutation({ mutationFn: () => api.post(`/api/hope-referrals/${selectedId}/cancel`, { reason: "cancelled_by_care" }), onSuccess: () => ok("Referral cancelled."), onError: err });
   const decline = useMutation({ mutationFn: () => api.post(`/api/hope-referrals/${selectedId}/decline`, { reason: "declined_by_patient" }), onSuccess: () => ok("Marked declined."), onError: err });
 
+  // ── Mapping an unmapped line, from the inbox ──────────────────────────────
+  // The only remedy this screen used to offer for an unmapped test was "map to a
+  // CARE test in the mapping admin" — and that admin has no mapping form at all,
+  // so the referral could never be accepted. One click here now writes both the
+  // item and the catalogue row (persistMapping), so the next referral with the
+  // same HOPE wording resolves by itself.
+  const [mappingFor, setMappingFor] = useState<number | null>(null);
+  const [catalogueQuery, setCatalogueQuery] = useState("");
+  const catalogue = useQuery<{ tests: CatalogueTest[]; packages: CataloguePackage[] }>({
+    queryKey: ["hope-catalogue", catalogueQuery],
+    queryFn: () => api.get(`/api/hope-referrals/catalogue?q=${encodeURIComponent(catalogueQuery)}`),
+    enabled: mappingFor != null,
+    staleTime: 30_000,
+  });
+  const mapTest = useMutation({
+    mutationFn: (vars: { itemId: number; careTestId?: number; carePackageId?: number }) =>
+      api.post<{ persisted: boolean }>(`/api/hope-referrals/${selectedId}/map-test`, { ...vars, persistMapping: true }),
+    onSuccess: (r) => {
+      setMappingFor(null);
+      ok(r.persisted
+        ? "Mapped, and saved in the catalogue — the next Hope referral with this name maps itself."
+        : "Mapped for this referral only.");
+    },
+    onError: err,
+  });
+
   const d = detail.data;
   const unmappedCount = d?.items.filter((i) => i.itemStatus === "unmapped").length ?? 0;
   const acceptableCount = d?.items.filter((i) => (i.careTestId || i.carePackageId) && !["accepted", "billed", "declined", "cancelled"].includes(i.itemStatus)).length ?? 0;
+  // HOPE sends one investigation per line; a <div> collapses those newlines into
+  // a single run-on sentence, which is how "R51.9 — Headache G43.9 — Migraine"
+  // reached the screen as if it were one diagnosis.
+  const historyList = historyEntries(d?.referral.clinicalHistory);
+  const diagnosisList = diagnosisEntries(d?.referral.provisionalDiagnosis);
+  // CARE cannot tell a merged prescription line from a short prescription on its
+  // own — so Hope sends the count it prescribed, and a disagreement is shown.
+  const expectedItems = d?.referral.expectedItemCount ?? null;
+  const itemCountMismatch = expectedItems != null && d != null && expectedItems !== d.items.length;
+
+  // A disabled button that says nothing is how an unmapped referral sat in the
+  // inbox for days: the desk could see Accept was grey but not what would make
+  // it clickable. One sentence, derived from the same two counts the button uses.
+  const acceptBlockReason = !d
+    ? null
+    : !d.referral.carePatientId
+      ? "Verify the patient before creating an order."
+      : acceptableCount === 0
+        ? unmappedCount > 0
+          ? `${unmappedCount} test${unmappedCount === 1 ? "" : "s"} not mapped to a CARE item — use “map this test” above.`
+          : "Every item on this referral is already booked or declined."
+        : null;
 
   return (
     <div className="p-4 h-full flex flex-col gap-4">
@@ -180,7 +232,7 @@ export default function HopeReferrals() {
                 <div className="text-xs text-muted-foreground mt-0.5">
                   {r.patientAge ?? "?"}{r.patientGender ? `/${r.patientGender}` : ""} · {r.patientPhone ?? "no phone"} · HOPE {r.sourcePatientId}
                 </div>
-                <div className="text-xs text-muted-foreground mt-0.5">Dr {r.referringDoctorName ?? "—"} · {r.testCount} test(s)</div>
+                <div className="text-xs text-muted-foreground mt-0.5">{doctorLabel(r.referringDoctorName)} · {r.testCount} test(s)</div>
                 <div className="flex items-center gap-1.5 mt-1.5">
                   <span className={`text-[10px] rounded px-1.5 py-0.5 ${statusColor(r.status)}`}>{r.status}</span>
                   {r.matchStatus === "conflict" && <span className="text-[10px] rounded px-1.5 py-0.5 bg-red-100 text-red-800">identity conflict</span>}
@@ -202,15 +254,45 @@ export default function HopeReferrals() {
                 <div>
                   <div className="text-lg font-semibold">{d.referral.patientName}</div>
                   <div className="text-sm text-muted-foreground">{d.referral.patientAge ?? "?"}{d.referral.patientGender ? `/${d.referral.patientGender}` : ""} · {d.referral.patientPhone ?? "no phone"} · HOPE ID {d.referral.sourcePatientId}</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">Encounter {d.referral.sourceEncounterId ?? "—"} · Dr {d.referral.referringDoctorName ?? "—"} {d.referral.referringDoctorSpecialization ? `(${d.referral.referringDoctorSpecialization})` : ""}</div>
+                  <div className="text-xs text-muted-foreground mt-0.5">Encounter {d.referral.sourceEncounterId ?? "—"} · {doctorLabel(d.referral.referringDoctorName)} {d.referral.referringDoctorSpecialization ? `(${d.referral.referringDoctorSpecialization})` : ""}</div>
                 </div>
                 <span className={`text-xs rounded px-2 py-1 ${statusColor(d.referral.status)}`}>{d.referral.status}</span>
               </div>
 
-              {(d.referral.clinicalHistory || d.referral.provisionalDiagnosis) && (
-                <div className="rounded-md bg-slate-50 p-3 text-sm">
-                  {d.referral.clinicalHistory && <div><span className="font-medium">Clinical history:</span> {d.referral.clinicalHistory}</div>}
-                  {d.referral.provisionalDiagnosis && <div><span className="font-medium">Provisional Dx:</span> {d.referral.provisionalDiagnosis}</div>}
+              {(historyList.length > 0 || diagnosisList.length > 0) && (
+                <div className="rounded-md bg-slate-50 p-3 text-sm space-y-1">
+                  {historyList.length > 0 && (
+                    <div>
+                      <span className="font-medium">Clinical history:</span>
+                      {historyList.length === 1 ? ` ${historyList[0]}` : (
+                        <ul className="list-disc pl-5 mt-0.5">
+                          {historyList.map((h) => <li key={h}>{h}</li>)}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                  {diagnosisList.length > 0 && (
+                    <div>
+                      <span className="font-medium">Provisional Dx:</span>
+                      {diagnosisList.length === 1 ? ` ${diagnosisList[0]}` : (
+                        <ul className="list-disc pl-5 mt-0.5">
+                          {diagnosisList.map((dx) => <li key={dx}>{dx}</li>)}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {itemCountMismatch && (
+                <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 flex items-start gap-2">
+                  <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                  <div>
+                    <b>Hope prescribed {expectedItems} investigations; CARE received {d.items.length}.</b>{" "}
+                    {expectedItems > d.items.length
+                      ? "Lines are missing — read the prescription against this list before accepting, and add anything absent as a separate CARE order line."
+                      : "CARE holds more lines than Hope counted; check for a duplicate before billing."}
+                  </div>
                 </div>
               )}
 
@@ -264,16 +346,79 @@ export default function HopeReferrals() {
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {d.items.map((it) => (
-                    <div key={it.id} className="flex items-center justify-between rounded-md border p-2 text-sm">
-                      <div>
-                        <div className="font-medium">{it.sourceTestName} {it.sourceTestCode ? <span className="text-xs text-muted-foreground">[{it.sourceTestCode}]</span> : null}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {it.careTestId || it.carePackageId
-                            ? <>→ CARE: {it.careDisplayName ?? "mapped"} · <span className="capitalize">{it.careModality}</span></>
-                            : <span className="text-orange-700">unmapped — map to a CARE test in the mapping admin</span>}
+                    <div key={it.id} className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between rounded-md border p-2 text-sm gap-2">
+                        <div className="min-w-0">
+                          <div className="font-medium">{it.sourceTestName} {it.sourceTestCode ? <span className="text-xs text-muted-foreground">[{it.sourceTestCode}]</span> : null}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {it.careTestId || it.carePackageId
+                              ? <>→ CARE: {it.careDisplayName ?? "mapped"} · <span className="capitalize">{it.careModality}</span>{it.carePackageId ? " · package" : ""}</>
+                              : <span className="text-orange-700">unmapped — pick the CARE test or package this line means</span>}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            className="text-xs text-blue-700 hover:underline"
+                            onClick={() => { setMappingFor(mappingFor === it.id ? null : it.id); setCatalogueQuery(""); }}
+                          >
+                            {it.careTestId || it.carePackageId ? "change" : "map this test"}
+                          </button>
+                          <span className={`text-[10px] rounded px-1.5 py-0.5 ${it.itemStatus === "unmapped" ? "bg-orange-100 text-orange-800" : statusColor(it.itemStatus.toUpperCase())}`}>{it.itemStatus}</span>
                         </div>
                       </div>
-                      <span className={`text-[10px] rounded px-1.5 py-0.5 ${it.itemStatus === "unmapped" ? "bg-orange-100 text-orange-800" : statusColor(it.itemStatus.toUpperCase())}`}>{it.itemStatus}</span>
+
+                      {mappingFor === it.id && (
+                        <div className="rounded-md border border-blue-200 bg-blue-50/40 p-2">
+                          <div className="text-xs text-muted-foreground mb-1">
+                            Mapping “{it.sourceTestName}” — this choice is also saved for future Hope referrals.
+                          </div>
+                          <Input
+                            autoFocus
+                            placeholder="Search CARE tests or packages…"
+                            value={catalogueQuery}
+                            onChange={(e) => setCatalogueQuery(e.target.value)}
+                            className="bg-white text-sm"
+                          />
+                          {catalogue.isLoading && <div className="text-xs text-muted-foreground p-2">Loading the catalogue…</div>}
+                          {catalogue.data && (
+                            <div className="mt-2 max-h-60 overflow-y-auto flex flex-col gap-1">
+                              {catalogue.data.tests.map((t) => (
+                                <button key={`t${t.id}`} type="button" disabled={mapTest.isPending}
+                                  className="flex items-center justify-between gap-2 rounded border bg-white px-2 py-1 text-left text-sm hover:border-blue-400 disabled:opacity-50"
+                                  onClick={() => mapTest.mutate({ itemId: it.id, careTestId: t.id })}>
+                                  <span className="min-w-0 truncate">
+                                    <span className="font-medium">{t.name}</span>
+                                    <span className="text-xs text-muted-foreground ml-1">{t.code ? `${t.code} · ` : ""}{t.department ?? ""}</span>
+                                  </span>
+                                  <span className="shrink-0 text-[10px] rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">test</span>
+                                </button>
+                              ))}
+                              {catalogue.data.packages.map((p) => (
+                                <button key={`p${p.id}`} type="button" disabled={mapTest.isPending}
+                                  className="flex items-center justify-between gap-2 rounded border bg-white px-2 py-1 text-left text-sm hover:border-blue-400 disabled:opacity-50"
+                                  onClick={() => mapTest.mutate({ itemId: it.id, carePackageId: p.id })}>
+                                  <span className="min-w-0 truncate">
+                                    <span className="font-medium">{p.name}</span>
+                                    <span className="text-xs text-muted-foreground ml-1">{p.code ?? ""}</span>
+                                  </span>
+                                  <span className="shrink-0 text-[10px] rounded bg-violet-100 px-1.5 py-0.5 text-violet-800">package · {p.testCount} tests</span>
+                                </button>
+                              ))}
+                              {catalogue.data.tests.length === 0 && catalogue.data.packages.length === 0 && (
+                                <div className="text-xs text-muted-foreground p-2">
+                                  Nothing in the CARE catalogue matches that. Try a shorter word — the exact phrase Hope
+                                  types, not the brand — or map the line to the closest test CARE actually bills.
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div className="text-[11px] text-muted-foreground mt-2">
+                            For a combo line such as CBC / B SUGAR / TSH, pick the <b>package</b>: one HOPE line can only
+                            carry a single CARE target, and a lone test books only itself.
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -282,13 +427,15 @@ export default function HopeReferrals() {
               {/* Step 3 — actions */}
               <section className="flex flex-wrap gap-2 pt-1 border-t">
                 <Button variant="outline" size="sm" onClick={() => contact.mutate()}>Contact patient</Button>
-                <Button size="sm" disabled={!d.referral.carePatientId || acceptableCount === 0 || accept.isPending}
+                <Button size="sm" disabled={!!acceptBlockReason || accept.isPending}
                   onClick={() => accept.mutate(undefined)}>
                   <Stethoscope className="h-4 w-4 mr-1" />Accept all & create CARE order
                 </Button>
                 <Button variant="outline" size="sm" onClick={() => decline.mutate()}>Patient declined</Button>
                 <Button variant="ghost" size="sm" className="text-red-600" onClick={() => cancel.mutate()}>Cancel referral</Button>
-                {!d.referral.carePatientId && <span className="text-xs text-muted-foreground self-center">Verify the patient before creating an order.</span>}
+                {acceptBlockReason && (
+                  <span className="text-xs text-orange-700 self-center">{acceptBlockReason}</span>
+                )}
               </section>
 
               {/* Timeline */}

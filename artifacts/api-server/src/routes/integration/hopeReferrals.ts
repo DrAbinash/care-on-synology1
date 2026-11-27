@@ -7,7 +7,7 @@
 // ============================================================================
 import { Router } from "express";
 import { z } from "zod";
-import { and, desc, eq, gte, inArray, or, ilike, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, or, ilike, sql } from "drizzle-orm";
 import { db } from "@workspace/db";
 import {
   diagnosticReferralsTable,
@@ -16,18 +16,16 @@ import {
   externalPatientLinksTable,
   patientsTable,
   integrationOutboxTable,
-  serviceCatalogueMappingsTable,
-  serviceCatalogueMappingSynonymsTable,
   testsTable,
+  packagesTable,
 } from "@workspace/db";
 import type { StaffAuthRequest } from "../../middleware/requireStaffAuth";
 import { matchPatient } from "../../services/integration/patientMatching";
-import { expandTargetToTestIds, classifyModality } from "../../services/integration/catalogueMapping";
+import { expandTargetToTestIds, classifyModality, ensureManualMapping, describeTarget } from "../../services/integration/catalogueMapping";
 import { createOrAppendCareOrder, type AcceptLine } from "../../services/integration/careOrder";
 import { writeReferralEvent, writeLinkEvent } from "../../services/integration/audit";
 import { assertTransition, isReferralStatus, TERMINAL_STATUSES } from "../../services/integration/referralStateMachine";
 import { enqueueOutboxEvent } from "../../services/integration/outbox";
-import { normalizeTestName } from "../../services/integration/normalize";
 import type { ReferralStatus } from "@workspace/db";
 
 export const hopeReferralsRouter = Router();
@@ -115,6 +113,61 @@ hopeReferralsRouter.get("/", async (req, res) => {
       testCount: countMap.get(r.id) ?? 0, receivedAt: r.receivedAt,
     })),
   });
+});
+
+// ── Catalogue search for the inbox mapping picker ────────────────────────────
+// Mounted BEFORE `/:id`: the detail route casts its param with Number(), so a
+// request that fell through to it would answer 400 "Invalid id" instead of a
+// list. Read-only and bounded — it exists so a desk can find the CARE item a
+// HOPE line means; the id the clerk picks is what POST /:id/map-test stores.
+// Packages are returned alongside tests because a combo line ("CBC/B SUGAR/…")
+// is one HOPE item but several CARE tests, and `expandTargetToTestIds` only
+// expands a package target.
+hopeReferralsRouter.get("/catalogue", async (req, res) => {
+  const q = String(req.query.q ?? "").trim().slice(0, 80);
+
+  const testConds: ReturnType<typeof eq>[] = [eq(testsTable.isActive, true)];
+  const pkgConds: ReturnType<typeof eq>[] = [eq(packagesTable.isActive, true)];
+  if (q) {
+    testConds.push(or(ilike(testsTable.name, `%${q}%`), ilike(testsTable.code, `%${q}%`)) as ReturnType<typeof eq>);
+    pkgConds.push(or(ilike(packagesTable.name, `%${q}%`), ilike(packagesTable.packageCode, `%${q}%`)) as ReturnType<typeof eq>);
+  }
+
+  const tests = await db
+    .select({
+      id: testsTable.id,
+      code: testsTable.code,
+      name: testsTable.name,
+      department: testsTable.department,
+      category: testsTable.category,
+      price: testsTable.price,
+    })
+    .from(testsTable)
+    .where(and(...testConds))
+    .orderBy(asc(testsTable.name))
+    .limit(25);
+
+  const packages = await db
+    .select({
+      id: packagesTable.id,
+      code: packagesTable.packageCode,
+      name: packagesTable.name,
+      price: packagesTable.price,
+      // `packages.id` is spelled as SQL text on purpose. Interpolating
+      // ${packagesTable.id} into the template emits an UNQUALIFIED "id", which
+      // Postgres resolves innermost-first to `pt.id`, so the correlation becomes
+      // `pt.package_id = pt.id` and every package reads 0 (measured: a package
+      // with two member rows returned testCount=0). Counted over active members
+      // only, because that is exactly what `expandTargetToTestIds` puts on the
+      // order — the badge and the invoice must agree.
+      testCount: sql<number>`(select count(*)::int from package_tests pt join diagnostic_tests dt on dt.id = pt.test_id where pt.package_id = packages.id and dt.is_active = true)`,
+    })
+    .from(packagesTable)
+    .where(and(...pkgConds))
+    .orderBy(asc(packagesTable.name))
+    .limit(15);
+
+  res.json({ tests, packages, query: q });
 });
 
 // ── Detail (referral + items + events + LIVE patient candidates) ─────────────
@@ -224,29 +277,35 @@ hopeReferralsRouter.post("/:id/map-test", async (req: StaffAuthRequest, res) => 
   const [item] = await db.select().from(diagnosticReferralItemsTable).where(and(eq(diagnosticReferralItemsTable.id, parsed.data.itemId), eq(diagnosticReferralItemsTable.referralId, id))).limit(1);
   if (!item) { res.status(404).json({ error: "Item not found" }); return; }
 
-  let displayName: string | null = item.careDisplayName;
-  let department: string | null = item.department;
-  let modality: string | null = item.modality;
-  if (parsed.data.careTestId) {
-    const [t] = await db.select().from(testsTable).where(eq(testsTable.id, parsed.data.careTestId)).limit(1);
-    if (!t) { res.status(400).json({ error: "CARE test not found" }); return; }
-    displayName = t.name; department = t.department; modality = t.department;
+  // Before this route stored a package target it left care_display_name null, so
+  // the item badge read "mapped" with nothing beside it.
+  const target = await describeTarget(db, { careTestId: parsed.data.careTestId, carePackageId: parsed.data.carePackageId });
+  if (!target) {
+    res.status(400).json({ error: parsed.data.careTestId ? "CARE test not found" : "CARE package not found" });
+    return;
   }
+  const displayName = target.careDisplayName;
+  const department = target.department;
+  const modality = target.modality;
 
+  let catalogueMappingId: number | null = null;
   await db.transaction(async (tx) => {
     let mappingId: number | null = item.mappingId;
     if (parsed.data.persistMapping) {
-      const [m] = await tx.insert(serviceCatalogueMappingsTable).values({
-        sourceSystem: ref.sourceOrg, sourceCode: item.sourceTestCode ?? null,
-        sourceName: item.sourceTestName, sourceNameNormalized: normalizeTestName(item.sourceTestName),
-        sourceModality: item.sourceModality ?? null, careTestId: parsed.data.careTestId ?? null,
-        carePackageId: parsed.data.carePackageId ?? null, careDisplayName: displayName, department, modality,
-        mappingType: parsed.data.carePackageId ? "one_to_package" : "one_to_one",
-        mappingStatus: "active", confidence: "100", createdBy: staffName(req),
-      }).returning({ id: serviceCatalogueMappingsTable.id });
-      mappingId = m.id;
-      // Add the source name as a synonym for future auto-resolution.
-      await tx.insert(serviceCatalogueMappingSynonymsTable).values({ mappingId: m.id, synonym: item.sourceTestName, synonymNormalized: normalizeTestName(item.sourceTestName) }).catch(() => {});
+      const ensured = await ensureManualMapping(tx, {
+        sourceSystem: ref.sourceOrg,
+        sourceCode: item.sourceTestCode ?? null,
+        sourceName: item.sourceTestName,
+        sourceModality: item.sourceModality ?? null,
+        careTestId: parsed.data.careTestId ?? null,
+        carePackageId: parsed.data.carePackageId ?? null,
+        careDisplayName: displayName,
+        department,
+        modality,
+        createdBy: staffName(req),
+      });
+      mappingId = ensured.mappingId;
+      catalogueMappingId = ensured.mappingId;
     }
     await tx.update(diagnosticReferralItemsTable).set({
       careTestId: parsed.data.careTestId ?? null, carePackageId: parsed.data.carePackageId ?? null,
@@ -261,7 +320,14 @@ hopeReferralsRouter.post("/:id/map-test", async (req: StaffAuthRequest, res) => 
     const mapping = unmapped === 0 ? "all_mapped" : unmapped === all.length ? "unmapped" : "partial";
     await tx.update(diagnosticReferralsTable).set({ mappingStatus: mapping }).where(eq(diagnosticReferralsTable.id, id));
   });
-  res.json({ itemId: item.id, itemStatus: "mapped" });
+  res.json({
+    itemId: item.id,
+    itemStatus: "mapped",
+    mappingId: catalogueMappingId,
+    // The clerk needs to know whether the next referral will map itself or whether
+    // they will have to do this again, so say which of the two happened.
+    persisted: !!parsed.data.persistMapping,
+  });
 });
 
 // ── Accept selected/all items → create the CARE order ────────────────────────
