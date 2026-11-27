@@ -2,6 +2,7 @@
  * Pure helpers for AI Pipeline Self-Test outcome classification.
  * No DB / network — unit-tested directly.
  */
+import type { RunnerDisposition } from "./runnerAbsenceWait";
 
 export type StageStatus = "pass" | "fail" | "skip" | "not_reached";
 
@@ -64,6 +65,11 @@ export interface PathProbeResult {
   runnersAfter?: unknown;
   /** After unload+wait: true when /api/ps confirms model absent before request. */
   runnerClearedBeforeRequest?: boolean | null;
+  /**
+   * Which residency outcome produced the line above, because "not cleared" covers four
+   * different facts and only two of them invalidate the probe.
+   */
+  runnerDisposition?: RunnerDisposition | null;
   unloadWaitDetail?: string | null;
 }
 
@@ -289,6 +295,14 @@ export function deriveSelfTestFinal(input: {
   contextProbe8192Pass?: boolean | null;
   contextProbe16384Pass?: boolean | null;
   contextBudgetExceeded?: boolean;
+  /**
+   * The GPU/context clean-runner matrix's stop state, as the matrix left it. Measured
+   * 26 Nov: a matrix that hard-stopped on its own unload wait still produced a PASS
+   * headline, because PASS is decided by the full-pipeline probes and they had run.
+   * The headline is about the pipeline, so it stays — but it must not read as though
+   * the residency evidence behind the overnight context budget exists.
+   */
+  gpuContextHardStop?: string | null;
 }): { final: SelfTestFinal; summary: string } {
   if (input.noMri) {
     return {
@@ -309,13 +323,21 @@ export function deriveSelfTestFinal(input: {
   const providerOkFullFail =
     (provider1 === true || provider6 === true) && anyFullFail;
 
+  const residencyCaveat =
+    input.gpuContextHardStop && input.gpuContextHardStop !== "none"
+      ? ` GPU/context clean-runner leg STOPPED (${input.gpuContextHardStop}) — residency and per-ctx latency were NOT measured this run.`
+      : "";
+
   if (allFullPass && directOk) {
-    return { final: "PASS", summary: "PASS — end-to-end AI pipeline healthy (1 and multi-image)." };
+    return {
+      final: "PASS",
+      summary: `PASS — end-to-end AI pipeline healthy (1 and multi-image).${residencyCaveat}`,
+    };
   }
   if (allFullPass && !directOk) {
     return {
       final: "PASS",
-      summary: "PASS — CARE pipeline healthy (direct probe had issues; review Direct steps).",
+      summary: `PASS — CARE pipeline healthy (direct probe had issues; review Direct steps).${residencyCaveat}`,
     };
   }
 

@@ -9,6 +9,15 @@
  */
 
 import { hardenedLocalRequest } from "@workspace/ai-providers";
+import {
+  classifyRunnerDisposition,
+  formatResidencyMiB,
+  planRunnerAbsenceWait,
+  RUNNER_EXPIRY_WAIT_CEILING_MS,
+  type RunnerDisposition,
+  type RunnerResidency,
+  type RunnerWaitSource,
+} from "./runnerAbsenceWait";
 
 export interface OllamaRunnerSnapshot {
   model: string;
@@ -195,36 +204,88 @@ export function isModelAbsentFromPs(ps: OllamaPsSnapshot, model: string): boolea
   return !ps.runners.some((r) => modelNameMatches(r.model, model));
 }
 
+/** The runner reported for the target model, or null when /api/ps names none. */
+export function pickRunnerResidency(ps: OllamaPsSnapshot, model: string): RunnerResidency | null {
+  if (!ps.ok) return null;
+  const hit = ps.runners.find((r) => modelNameMatches(r.model, model));
+  if (!hit) return null;
+  return {
+    contextLength: hit.contextLength,
+    sizeVramBytes: hit.sizeVramBytes,
+    expiresAt: hit.expiresAt,
+  };
+}
+
 /**
- * Poll GET /api/ps until the model is absent (or timeout).
+ * Poll GET /api/ps until the model is absent (or the wait ends).
  * Used by GPU/context clean-runner probes after unload.
+ *
+ * The budget comes from the runner's own reported `expires_at` when there is one:
+ * a fixed 20 s against a server that keeps models for 5 minutes could only ever
+ * report failure, and did — on every run — for days.
  */
 export async function waitUntilModelAbsent(opts: {
   endpointUrl: string;
   model: string;
   timeoutMs?: number;
   pollMs?: number;
+  ceilingMs?: number;
 }): Promise<{
   absent: boolean;
   attempts: number;
   elapsedMs: number;
+  timeoutMs: number;
+  waitSource: RunnerWaitSource;
+  residency: RunnerResidency | null;
   lastPs: OllamaPsSnapshot;
 }> {
-  const timeoutMs = opts.timeoutMs ?? 20_000;
+  const fixedTimeoutMs = opts.timeoutMs ?? 20_000;
   const pollMs = opts.pollMs ?? 500;
   const t0 = Date.now();
+  const hardStopMs = t0 + Math.max(fixedTimeoutMs, opts.ceilingMs ?? RUNNER_EXPIRY_WAIT_CEILING_MS);
   let attempts = 0;
   let lastPs = await fetchOllamaPs(opts.endpointUrl);
   attempts += 1;
-  while (!isModelAbsentFromPs(lastPs, opts.model) && Date.now() - t0 < timeoutMs) {
+  let residency = pickRunnerResidency(lastPs, opts.model);
+  const initial = planRunnerAbsenceWait({
+    residency,
+    nowMs: t0,
+    fixedTimeoutMs,
+    ceilingMs: opts.ceilingMs,
+  });
+  let deadline = Math.min(t0 + initial.timeoutMs, hardStopMs);
+  let waitSource: RunnerWaitSource = initial.source;
+  while (!isModelAbsentFromPs(lastPs, opts.model) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, pollMs));
     lastPs = await fetchOllamaPs(opts.endpointUrl);
     attempts += 1;
+    // Re-read the expiry each poll: a request landing meanwhile restarts the server's timer.
+    // Only an expiry-derived budget may extend the deadline; re-arming a fixed one each poll
+    // would creep to the ceiling and turn a 20 s wait into a 330 s one.
+    residency = pickRunnerResidency(lastPs, opts.model);
+    const now = Date.now();
+    const next = planRunnerAbsenceWait({
+      residency,
+      nowMs: now,
+      fixedTimeoutMs,
+      ceilingMs: opts.ceilingMs,
+    });
+    if (next.source === "runner-expires-at") {
+      const extended = Math.min(Math.max(deadline, now + next.timeoutMs), hardStopMs);
+      if (extended > deadline) {
+        deadline = extended;
+        waitSource = next.source;
+      }
+    }
   }
+  const absent = isModelAbsentFromPs(lastPs, opts.model);
   return {
-    absent: isModelAbsentFromPs(lastPs, opts.model),
+    absent,
     attempts,
     elapsedMs: Date.now() - t0,
+    timeoutMs: deadline - t0,
+    waitSource,
+    residency,
     lastPs,
   };
 }
@@ -235,8 +296,13 @@ export async function unloadAndWaitUntilAbsent(opts: {
   model: string;
   unloadTimeoutMs?: number;
   waitTimeoutMs?: number;
+  waitCeilingMs?: number;
+  pollMs?: number;
+  /** The num_ctx the caller is about to request, so a matching resident runner is recognised. */
+  requestedNumCtx?: number | null;
 }): Promise<{
   ok: boolean;
+  disposition: RunnerDisposition;
   unload: Awaited<ReturnType<typeof unloadOllamaModel>>;
   wait: Awaited<ReturnType<typeof waitUntilModelAbsent>>;
   detail: string;
@@ -250,16 +316,64 @@ export async function unloadAndWaitUntilAbsent(opts: {
     endpointUrl: opts.endpointUrl,
     model: opts.model,
     timeoutMs: opts.waitTimeoutMs,
+    ceilingMs: opts.waitCeilingMs,
+    pollMs: opts.pollMs,
   });
-  const ok = wait.absent;
+  const disposition = classifyRunnerDisposition({
+    absent: wait.absent,
+    psOk: wait.lastPs.ok,
+    residency: wait.residency,
+    requestedNumCtx: opts.requestedNumCtx ?? null,
+  });
   return {
-    ok,
+    ok: disposition === "absent",
+    disposition,
     unload,
     wait,
-    detail: ok
-      ? `unload+absent ok (${wait.elapsedMs}ms, ${wait.attempts} polls) · ${formatPsSummary(wait.lastPs)}`
-      : `unload ok=${unload.ok} but runner still present after ${wait.elapsedMs}ms · ${formatPsSummary(wait.lastPs)}`,
+    detail: describeRunnerDisposition(unload, wait, disposition, opts.requestedNumCtx ?? null),
   };
+}
+
+/**
+ * One line that says WHICH of the outcomes actually happened, because the old text
+ * ("unload ok but runner still present after 20000ms") read as a fault in the model
+ * server when it was a fault in our own budget.
+ */
+function describeRunnerDisposition(
+  unload: Awaited<ReturnType<typeof unloadOllamaModel>>,
+  wait: Awaited<ReturnType<typeof waitUntilModelAbsent>>,
+  disposition: RunnerDisposition,
+  requestedNumCtx: number | null,
+): string {
+  const ps = formatPsSummary(wait.lastPs);
+  const waited = `${wait.elapsedMs}ms/${wait.attempts} polls (budget ${wait.timeoutMs}ms, ${wait.waitSource})`;
+  if (disposition === "absent") {
+    return `unload+absent ok · waited ${waited} · ${ps}`;
+  }
+  const resident = wait.residency;
+  const ctx = resident?.contextLength ?? null;
+  const vram = resident ? `${formatResidencyMiB(resident.sizeVramBytes)}MiB` : "?MiB";
+  const expiry = resident?.expiresAt ?? "—";
+  const asked = requestedNumCtx === null ? "not requested" : String(requestedNumCtx);
+  switch (disposition) {
+    case "resident-matching-ctx":
+      return (
+        `runner still resident but at the requested num_ctx=${ctx} (${vram}, expires ${expiry}) — ` +
+        `probing it rather than waiting it out; unload ok=${unload.ok}, waited ${waited} · ${ps}`
+      );
+    case "resident-other-ctx":
+      return (
+        `unload ok=${unload.ok}, runner still resident at ctx=${ctx} (≠ requested ${asked}, ${vram}, ` +
+        `expires ${expiry}) after ${waited} · ${ps}`
+      );
+    case "resident-unknown-ctx":
+      return (
+        `unload ok=${unload.ok}, runner still resident with no context length reported ` +
+        `(server gives no ctx field) after ${waited} · ${ps}`
+      );
+    case "ps-unreadable":
+      return `unload ok=${unload.ok}, /api/ps unreadable so residency cannot be judged after ${waited} · ${ps}`;
+  }
 }
 
 /** Compact one-line summary for step details / reports. */

@@ -29,6 +29,7 @@ function emptyRow(partial: Partial<GpuContextProbeRow> & Pick<GpuContextProbeRow
     psBefore: "ps=0 runners",
     psAfter: "ps=1 qwen",
     runnerClearedBeforeRequest: true,
+    runnerDisposition: "absent",
     ...partial,
   };
 }
@@ -97,19 +98,73 @@ describe("decideGpuContextProbeAction", () => {
     expect(runHigherCtx.action).toBe("run");
   });
 
-  it("stops when runner was not cleared", () => {
+  it("stops when the residency contaminates the next cell", () => {
     const prior = [
       emptyRow({
         id: "gpu-1-4096",
         imageCount: 1,
         numCtx: 4096,
         runnerClearedBeforeRequest: false,
+        runnerDisposition: "resident-other-ctx",
         pass: false,
         errorCode: "RUNNER_NOT_CLEARED",
       }),
     ];
     const d = decideGpuContextProbeAction({
       cell: cell6144,
+      prior,
+      availableImageCount: 6,
+      hardStop: "none",
+    });
+    expect(d.action).toBe("skip");
+    expect(d.hardStop).toBe("runner_not_cleared");
+    // The old text blamed the model server for our own budget; the disposition names the
+    // half that actually failed.
+    expect(d.reason).toContain("resident-other-ctx");
+  });
+
+  it("carries on when the resident runner is already at the requested ctx", () => {
+    // This is the case the clinic hit on every run: the model would not leave, but the
+    // cache that stayed WAS the size being probed. Refusing it lost the evidence; running
+    // it measures the same thing, and the row records that it was not a clean unload.
+    const prior = [
+      emptyRow({
+        id: "gpu-1-4096",
+        imageCount: 1,
+        numCtx: 4096,
+        runnerClearedBeforeRequest: false,
+        runnerDisposition: "resident-matching-ctx",
+      }),
+    ];
+    const sameCtx = decideGpuContextProbeAction({
+      cell: cell2,
+      prior,
+      availableImageCount: 6,
+      hardStop: "none",
+    });
+    expect(sameCtx.action).toBe("run");
+    expect(sameCtx.hardStop).toBe("none");
+    const higherCtx = decideGpuContextProbeAction({
+      cell: cell6144,
+      prior,
+      availableImageCount: 6,
+      hardStop: "none",
+    });
+    expect(higherCtx.action).toBe("run");
+  });
+
+  it("treats an unreadable /api/ps as contamination, not as an absence", () => {
+    const prior = [
+      emptyRow({
+        id: "gpu-1-4096",
+        imageCount: 1,
+        numCtx: 4096,
+        runnerClearedBeforeRequest: false,
+        runnerDisposition: "ps-unreadable",
+      }),
+    ];
+    const d = decideGpuContextProbeAction({
+      cell: cell2,
       prior,
       availableImageCount: 6,
       hardStop: "none",
@@ -136,6 +191,42 @@ describe("formatGpuContextDiagnosticReport", () => {
     expect(text).toContain("productionDefaultsChanged: false");
     expect(text).toContain("gpu-1-4096 | 1 | 4096");
     expect(text).not.toMatch(/patient|accession|studyInstanceUid/i);
+  });
+
+  it("prints which residency outcome each row measured, so a probe is not read as a clean unload", () => {
+    const text = formatGpuContextDiagnosticReport({
+      selfTestId: "abc",
+      model: "qwen3-vl:8b",
+      endpoint: "http://127.0.0.1:11434",
+      availableImageCount: 6,
+      hardStop: "none",
+      rows: [
+        emptyRow({ id: "gpu-1-4096", imageCount: 1, numCtx: 4096 }),
+        emptyRow({
+          id: "gpu-2-4096",
+          imageCount: 2,
+          numCtx: 4096,
+          runnerClearedBeforeRequest: false,
+          runnerDisposition: "resident-matching-ctx",
+        }),
+        emptyRow({
+          id: "gpu-1-6144",
+          imageCount: 1,
+          numCtx: 6144,
+          skipped: true,
+          skipReason: "SKIP — only 1 image(s) available (need 2)",
+          runnerDisposition: null,
+        }),
+      ],
+      productionDefaultsChanged: false,
+    });
+    // The header carries the column and the legend says what its values mean; a paste-back
+    // that only says "PASS" cannot be reviewed for whether the runner was ever alone.
+    expect(text).toContain("availCtx | err | runner | respLen");
+    expect(text).toContain("resident-matching-ctx");
+    expect(text).toContain("absent");
+    expect(text).toContain("the KV cache is the requested size");
+    expect(text).toContain("the runner's own expires_at");
   });
 });
 
