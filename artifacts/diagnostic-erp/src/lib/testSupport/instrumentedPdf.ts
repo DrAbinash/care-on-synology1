@@ -12,6 +12,13 @@ export interface DrawnText {
   text: string;
   x: number;
   y: number;
+  /**
+   * The size handed to the most recent `setFontSize`, in the pt the caller
+   * passed — not jsPDF's `getFontSize()`, which reports it back in the
+   * document's own unit. A test that has to prove "the prose stepped and the
+   * heading did not" needs the number the generator actually wrote.
+   */
+  fontSize: number;
 }
 
 /** One `doc.line()` — the only way a PDF test can see a rule, since an underline
@@ -41,6 +48,7 @@ export interface InstrumentedDoc {
  */
 type TextCall = Parameters<jsPDF["text"]>;
 type LineCall = Parameters<jsPDF["line"]>;
+type SizeCall = Parameters<jsPDF["setFontSize"]>;
 
 export function createInstrumentedPdf(
   ...args: ConstructorParameters<typeof jsPDF>
@@ -51,8 +59,16 @@ export function createInstrumentedPdf(
   const originalText = doc.text.bind(doc);
   const originalLine = doc.line.bind(doc);
   const originalLineWidth = doc.setLineWidth.bind(doc);
+  const originalFontSize = doc.setFontSize.bind(doc);
   // jsPDF's own default, in the millimetres every test in this repo renders with.
   let lineWidth = 0.2000249987493747;
+  // jsPDF's own default point size.
+  let fontSize = 16;
+
+  doc.setFontSize = (...call: SizeCall): jsPDF => {
+    fontSize = call[0];
+    return originalFontSize(...call);
+  };
 
   doc.setLineWidth = (w: number): jsPDF => {
     lineWidth = w;
@@ -79,6 +95,7 @@ export function createInstrumentedPdf(
       text: typeof content === "string" ? content : content.join("\n"),
       x,
       y,
+      fontSize,
     });
     return originalText(...call);
   };

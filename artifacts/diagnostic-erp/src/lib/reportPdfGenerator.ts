@@ -24,6 +24,7 @@ import {
 } from "./careLetterpadChrome";
 import { parseInlineEmphasis } from "@workspace/report-quality";
 import { resolveDoctorDegreeFromCatalog } from "./reportDemography";
+import { pdfBodySizePt, pdfGapMm, type PrintFormatAdjustment } from "./reportPrintFormat";
 
 export type PrintSettings = {
   paperSize: "A4" | "A5" | "Letter";
@@ -374,6 +375,15 @@ function ageSexLine(age?: string, sex?: string): string {
   return a || s || "";
 }
 
+/**
+ * A gap in millimetres, restated for the report's ± Spacing steps —
+ * `pdfGapMm` bound to one format, so a drawing helper can step the gaps it owns
+ * without learning what a step is worth. The identity version is what every
+ * caller without a format gets, which is what keeps a document nobody resized
+ * on the same paper it has always been on.
+ */
+type Stepper = (baseMm: number) => number;
+
 function drawSectionHeading(
   doc: jsPDF,
   text: string,
@@ -381,6 +391,11 @@ function drawSectionHeading(
   y: number,
   font: string,
   size: number,
+  /** Steps the gap below this heading. Measured on the print page, the
+   *  `.section-heading` below gap is one of the gaps the Spacing stepper moves,
+   *  so it is stepped through the same closure the body uses. The identity
+   *  default keeps every caller that has no format holding the old paper. */
+  gap: Stepper = (base) => base,
 ): number {
   doc.setFont(font, "bold");
   doc.setFontSize(size);
@@ -390,7 +405,7 @@ function drawSectionHeading(
   doc.setDrawColor(0);
   doc.setLineWidth(0.35);
   doc.line(x, y + 0.7, x + w, y + 0.7);
-  return y + size * 0.42 + 1.2;
+  return y + size * 0.42 + gap(1.2);
 }
 
 function drawWrappedBody(
@@ -444,6 +459,9 @@ function drawFindingsBlock(
   contentBottom: number,
   ensureSpace: (currentY: number, needed: number) => number,
   onNewPage?: () => void,
+  /** Steps every after-gap this block owns. Identity default: a caller with no
+   *  format keeps the paper it has always printed. */
+  gap: Stepper = (base) => base,
 ): number {
   const normalized = normalizeReportPlainText(findings);
   const blocks = parseFindingsDocument(normalized);
@@ -452,8 +470,14 @@ function drawFindingsBlock(
   // - 6-8 pt (2.1-2.8mm) before anatomical subheadings
   // - 4-6 pt (1.4-2.1mm) between independent observations
   // - Keep headings with their associated content
+  // Only the AFTER gap steps, and that is the page's own rule rather than a
+  // judgement call: measured 27 Nov, `.body div { margin-top: 0 !important }`
+  // annihilates every top gap inside the body column, so the separation one
+  // paragraph gets from the next on paper is entirely the previous paragraph's
+  // margin-bottom — which steps at 3 px. A PDF that stepped both sides of that
+  // same join would grow it at 6 px a step, twice the preview.
   const HEADING_SPACE_BEFORE = lineH * 0.7;  // ~2.8mm for medium (6-8pt target)
-  const PARA_SPACE_AFTER = lineH * 0.5;      // ~2.0mm for medium (4-6pt target)
+  const PARA_SPACE_AFTER = gap(lineH * 0.5); // ~2.0mm for medium (4-6pt target)
   
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
@@ -478,7 +502,7 @@ function drawFindingsBlock(
       doc.setTextColor(30, 27, 75);
       doc.text(block.text, x, y);
       y += lineH;
-      y += lineH * 0.25;  // Small space after heading before content
+      y += gap(lineH * 0.25);  // Small space after heading before content
       continue;
     }
     if (block.kind === "table") {
@@ -731,6 +755,9 @@ function drawNumberedImpression(
    * workspace passes its saved preference so the PDF matches the screen and print.
    */
   style: "bulleted" | "numbered" | "plain" = "numbered",
+  /** Steps the gap after each impression line — the page steps list-item and
+   *  paragraph gaps. Identity default keeps the old paper. */
+  gap: Stepper = (base) => base,
 ): number {
   // The shared bullet rule, not this file's own copy of it: the page and Word
   // strip `-`/`•`/`*` and require whitespace after a number, so the narrower
@@ -751,7 +778,7 @@ function drawNumberedImpression(
     doc.setFontSize(bodySize);
     const lines = doc.splitTextToSize(emphasisPlain(paragraph), maxW) as string[];
     if (contentBottom !== undefined && ensureSpace) {
-      y = ensureSpace(y, lines.length * lineH + lineH * 0.25);
+      y = ensureSpace(y, lines.length * lineH + gap(lineH * 0.25));
     }
     // Through the same emphasis pass as the findings, because the impression is the
     // one field a radiologist most often marks up: it used to be drawn with plain
@@ -761,7 +788,7 @@ function drawNumberedImpression(
       doc, paragraph, x, y, maxW, font, bodySize, lineH, x, true,
       contentBottom !== undefined && ensureSpace ? (next) => ensureSpace(next, lineH) : undefined,
     );
-    return y + lineH * 0.25;
+    return y + gap(lineH * 0.25);
   }
 
   items.forEach((item, i) => {
@@ -774,7 +801,7 @@ function drawNumberedImpression(
     const lines = doc.splitTextToSize(emphasisPlain(item), maxW - prefixW) as string[];
     // Check space before each impression item
     if (contentBottom !== undefined && ensureSpace) {
-      const itemHeight = lines.length * lineH + lineH * 0.25;
+      const itemHeight = lines.length * lineH + gap(lineH * 0.25);
       y = ensureSpace(y, itemHeight);
     }
     doc.text(prefix, x, y);
@@ -782,7 +809,7 @@ function drawNumberedImpression(
       doc, item, x + prefixW, y, maxW - prefixW, font, bodySize, lineH, x + prefixW, true,
       contentBottom !== undefined && ensureSpace ? (next) => ensureSpace(next, lineH) : undefined,
     );
-    y += lineH * 0.25;
+    y += gap(lineH * 0.25);
   });
   return y;
 }
@@ -1022,6 +1049,14 @@ export function generateReportPDF(
     doctorsCatalog?: Array<{ name: string; degree?: string | null }>;
     /** Optional pre-created jsPDF instance (for testing with instrumented docs). */
     doc?: jsPDF;
+    /**
+     * The preview toolbar's per-report ± Font/Spacing steps. Absent or zero means
+     * this document is drawn at exactly the bytes it was drawn at before the
+     * steppers reached this door; the Style tier (`settings.fontSize`) stays the
+     * base either way, because these steps are RELATIVE by design — see
+     * {@link PrintFormatAdjustment}.
+     */
+    format?: PrintFormatAdjustment | null;
   },
 ): jsPDF {
   const fmt = settings.paperSize;
@@ -1042,9 +1077,32 @@ export function generateReportPDF(
   const pageH = isLand ? w : h;
   const m = settings.margins;
   const contentW = pageW - m.left - m.right;
+  const format = opts?.format ?? null;
   const fs = FONT_SIZES[settings.fontSize];
   const font = settings.fontFamily;
-  const lineH = fs.line;
+  // The ± Font steps reach ONE size here: the body prose. The print page applies
+  // its font step to the `body, .body` rule alone, and every other construct on
+  // the sheet — the section headings, the study title, the demography box, the
+  // measurements table, the closing line, the signature block, the key-image
+  // captions, the footer chrome — carries its own size, so they hold their
+  // tier's number here too.
+  const bodyPt = pdfBodySizePt(format, fs.body);
+  // jsPDF lays a line out at the advance it is handed rather than deriving
+  // leading from the glyphs, so `fs.line` cannot sit still while the prose grows:
+  // the medium tier at Font +4 would draw 12.5pt lines 11.3pt apart and they
+  // would print overlapping. Growing the advance by the factor the prose grew by
+  // is what the page's unitless `line-height` does, so this carries that one
+  // coupling — written as a delta FROM `fs.line`, so at no steps this is
+  // bit-for-bit the number the tier carries.
+  // The page's OTHER line-height rule is deliberately not carried: its Spacing
+  // stepper lifts the ratio itself by 0.05 a step (`LINE_HEIGHT_STEP` in
+  // institutionalReportStyle.ts), and `reportPrintFormat.ts` declined to restate
+  // that for Word for the same reason it is not restated here — the press is for
+  // the absolute gap steps, and most of the gaps below are `lineH` multiples, so
+  // folding the ratio into this number would make each of them grow twice.
+  const lineH = fs.line + ((bodyPt - fs.body) * fs.line) / fs.body;
+  /** A block gap in mm — the page's measured 3 px per spacing step. */
+  const gap = (baseMm: number): number => pdfGapMm(baseMm, format);
   doc.setFont(font);
 
   let y = m.top;
@@ -1367,9 +1425,9 @@ export function generateReportPDF(
       case "clinicalHistory": {
         if (!report.clinicalHistory?.trim()) break;
         y = ensureSpace(y, 12);
-        y = drawSectionHeading(doc, "CLINICAL HISTORY:", m.left, y, font, fs.heading);
-        y = drawWrappedBody(doc, normalizeReportPlainText(report.clinicalHistory.trim()), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace);
-        y += lineH * 0.55;
+        y = drawSectionHeading(doc, "CLINICAL HISTORY:", m.left, y, font, fs.heading, gap);
+        y = drawWrappedBody(doc, normalizeReportPlainText(report.clinicalHistory.trim()), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace);
+        y += gap(lineH * 0.55);
         break;
       }
       case "technique": {
@@ -1379,23 +1437,23 @@ export function generateReportPDF(
         // this layout at all — that is a configuration choice, not an omission.
         const techniqueText = techniqueSectionText(report.technique);
         y = ensureSpace(y, 12);
-        y = drawSectionHeading(doc, "TECHNIQUE:", m.left, y, font, fs.heading);
-        y = drawWrappedBody(doc, normalizeReportPlainText(techniqueText), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace);
-        y += lineH * 0.55;
+        y = drawSectionHeading(doc, "TECHNIQUE:", m.left, y, font, fs.heading, gap);
+        y = drawWrappedBody(doc, normalizeReportPlainText(techniqueText), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace);
+        y += gap(lineH * 0.55);
         break;
       }
       case "comparison": {
         if (!report.comparison?.trim()) break;
         y = ensureSpace(y, 12);
-        y = drawSectionHeading(doc, "COMPARISON:", m.left, y, font, fs.heading);
-        y = drawWrappedBody(doc, normalizeReportPlainText(report.comparison.trim()), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace);
-        y += lineH * 0.55;
+        y = drawSectionHeading(doc, "COMPARISON:", m.left, y, font, fs.heading, gap);
+        y = drawWrappedBody(doc, normalizeReportPlainText(report.comparison.trim()), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace);
+        y += gap(lineH * 0.55);
         break;
       }
       case "measurements": {
         if (!report.measurements || report.measurements.length === 0) break;
         y = ensureSpace(y, 28);
-        y = drawSectionHeading(doc, "MEASUREMENTS:", m.left, y, font, fs.heading);
+        y = drawSectionHeading(doc, "MEASUREMENTS:", m.left, y, font, fs.heading, gap);
         autoTable(doc, {
           startY: y,
           head: [["Measurement", "Value"]],
@@ -1419,9 +1477,9 @@ export function generateReportPDF(
       case "findings": {
         if (!report.findings?.trim()) break;
         y = ensureSpace(y, 16);
-        y = drawSectionHeading(doc, "FINDINGS:", m.left, y, font, fs.heading);
-        y = drawFindingsBlock(doc, report.findings.trim(), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace, drawLetterPadChrome);
-        y += lineH * 0.4;
+        y = drawSectionHeading(doc, "FINDINGS:", m.left, y, font, fs.heading, gap);
+        y = drawFindingsBlock(doc, report.findings.trim(), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace, drawLetterPadChrome, gap);
+        y += gap(lineH * 0.4);
         break;
       }
       case "keyImages": {
@@ -1432,6 +1490,19 @@ export function generateReportPDF(
         if (!sideRail) break;
         const rest = keyImageList.slice(railDrawn);
         if (rest.length === 0) break;
+        // No gap is added here, and that is measured rather than assumed. The
+        // print page steps ONE top gap at the wider 4 px rate — the KEY IMAGES
+        // heading, the only banner-shaped element outside `.body`, where
+        // `.body div { margin-top: 0 }` cannot outrank it. This door has no such
+        // position: the rail fills to `contentBottom` whenever anything
+        // overflows it, so the continuation's first row is placed by
+        // `Math.max(y, railBottomY + 2)` and then by `ensureRoom`, both of which
+        // overwrite the cursor. Measured on the instrumented renderer with 9
+        // images: the continued heading draws at y = 56.100 mm at Spacing 0, 1,
+        // 2 and 4 — a fresh page top, which no inter-block gap can move. Adding
+        // `sectionGap()` here would be a line that changes nothing, so the
+        // section rate is deliberately absent from this file; the in-column 3 px
+        // rate is what reaches every gap the cursor actually owns.
         y = drawContinuedKeyImages(doc, rest, {
           left: m.left,
           contentW,
@@ -1456,17 +1527,17 @@ export function generateReportPDF(
       case "impression": {
         if (!report.impression?.trim()) break;
         y = ensureSpace(y, 14);
-        y = drawSectionHeading(doc, "IMPRESSION:", m.left, y, font, fs.heading);
-        y = drawNumberedImpression(doc, normalizeReportPlainText(report.impression.trim()), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace, settings.impressionStyle ?? "numbered");
-        y += lineH * 0.4;
+        y = drawSectionHeading(doc, "IMPRESSION:", m.left, y, font, fs.heading, gap);
+        y = drawNumberedImpression(doc, normalizeReportPlainText(report.impression.trim()), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace, settings.impressionStyle ?? "numbered", gap);
+        y += gap(lineH * 0.4);
         break;
       }
       case "recommendation": {
         if (!report.recommendation?.trim()) break;
         y = ensureSpace(y, 12);
-        y = drawSectionHeading(doc, "RECOMMENDATION:", m.left, y, font, fs.heading);
-        y = drawWrappedBody(doc, normalizeReportPlainText(report.recommendation.trim()), m.left, y, colW(), font, fs.body, lineH, contentBottom, ensureSpace);
-        y += lineH * 0.4;
+        y = drawSectionHeading(doc, "RECOMMENDATION:", m.left, y, font, fs.heading, gap);
+        y = drawWrappedBody(doc, normalizeReportPlainText(report.recommendation.trim()), m.left, y, colW(), font, bodyPt, lineH, contentBottom, ensureSpace);
+        y += gap(lineH * 0.4);
         break;
       }
     }

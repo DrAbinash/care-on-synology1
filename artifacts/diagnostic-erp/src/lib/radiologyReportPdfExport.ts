@@ -26,6 +26,7 @@ import {
 import { generateReportPDF, loadPrintSettings, type PrintClinic, type ReportKeyImage, type ReportSignerOfRecord } from "./reportPdfGenerator";
 import { draftAwarePrintSettings } from "./draftAwarePrintSettings";
 import type { CareLetterpadChrome } from "./careLetterpadChrome";
+import type { PrintFormatAdjustment } from "./reportPrintFormat";
 import { dicomWebFetch } from "./browserDicomWeb";
 import { findingsMapToText } from "./findingsMapText";
 import { findingsBlocksToPlainText, findingsDocumentHasStructure, parseFindingsDocument } from "./findingsDocument";
@@ -563,6 +564,14 @@ export interface RadiologyPdfExportInput {
    * just-signed row is the D-06 case the watermark exists for.
    */
   unsignedDraft?: boolean;
+  /**
+   * The preview toolbar's per-report ± Font/Spacing steps, so the PDF an
+   * unsigned draft exports carries the size the radiologist approved on screen
+   * instead of the clinic's Style tier alone. Same rates the print page and the
+   * Word sheet use — see `reportPrintFormat.ts`. Absent means the paper this
+   * door drew before the steppers reached it.
+   */
+  format?: PrintFormatAdjustment | null;
 }
 
 /**
@@ -678,6 +687,10 @@ export async function exportRadiologyReportToPdf(input: RadiologyPdfExportInput)
       },
     },
     input.clinic,
-    { letterhead: input.letterhead, doctorsCatalog: input.doctorsCatalog },
+    {
+      letterhead: input.letterhead,
+      doctorsCatalog: input.doctorsCatalog,
+      format: input.format ?? null,
+    },
   );
 }

@@ -165,3 +165,76 @@ export function wordSectionGapTwips(
   if (!hasPrintFormatAdjustment(a)) return baseTwips;
   return Math.max(0, baseTwips + (a as PrintFormatAdjustment).spacingSteps * TWIPS_PER_SECTION_SPACING_STEP);
 }
+
+/**
+ * The same steps again, this time in the units the client jsPDF door draws with.
+ *
+ * WHY THIS EXISTS. "Download PDF" on a DRAFT renders the report in the browser
+ * through `reportPdfGenerator.ts`, and that generator sizes its prose from the
+ * Style tier alone (`FONT_SIZES[settings.fontSize]`) — it has never read these
+ * two steps. Measured 27 Nov on main: the preview toolbar's Font/Spacing steppers
+ * reach the preview HTML (query string), the printed page, the signed artifact
+ * (frozen at sign time, #1472) and now the .docx (#1474) — and reach this door
+ * not at all. So a radiologist who pressed Font + to make a draft fit, looked at
+ * a preview that grew, and downloaded a PDF that had not moved. This is the same
+ * defect #1474 closed for Word, in the door the owner actually checks first: his
+ * report of "the unsigned PDF is 1 page, the signed one is 2" was read off the
+ * two files this function lays out.
+ *
+ * The rates are the ones measured above, restated in this renderer's units:
+ * 1 CSS px is 0.75 pt (jsPDF sets font sizes in points), so one font step is
+ * 0.75 pt; and 1 CSS px is 25.4/96 = 0.264583 mm, so the 3 px spacing step is
+ * 0.79375 mm. What holds there holds here: headings, the study title, the
+ * demography box, the measurements table, the closing line, the signature
+ * block, the captions and the footer chrome keep the tier's size.
+ *
+ * The page's SECOND gap rate — 4 px on `.section-heading`/`.image-panel-heading`
+ * `margin-top` — has no counterpart here, and no helper is offered for it. Inside
+ * the body column `margin-top: 0 !important` kills that rate, so every in-column
+ * join this file steps is already the 3 px after-gap; outside it, the one element
+ * that takes it is the KEY IMAGES heading, and measured 27 Nov on this renderer's
+ * own draw log, that block cannot be stepped: with 9 key images the continued
+ * heading lands at y = 56.100 mm at Spacing 0, 1, 2 and 4 alike, because its row
+ * is placed by `Math.max(y, railBottomY + 2)` and then by `ensureRoom`, either of
+ * which overwrites the cursor with a page top. A gap added before them changes
+ * nothing, so it is not added.
+ *
+ * The line ADVANCE is not a spacing-step target here either, same ruling as
+ * Word: the page's 1.45 → 1.65 ratio shift is not carried. But unlike Word, this
+ * renderer computes its own advance, so the advance has to follow the prose size
+ * or lines collide at Font +4 — that coupling lives in `reportPdfGenerator.ts`
+ * and is a font effect, not a spacing one.
+ *
+ * ONE CONSEQUENCE OF THAT COUPLING, stated rather than hidden. Most of this door's
+ * block gaps are multiples of its own advance, so a Font press grows them; the page's
+ * `margin-bottom` is an absolute 8 px and holds still under the same press. The two
+ * doors therefore separate at Font ±, by design: freezing the PDF's gaps at their
+ * base millimetres would put less than one line of prose between paragraphs at
+ * Font +4, which is the collision the advance exists to prevent. What is stepped on
+ * both sides identically is the SPACING press, and that is the control a radiologist
+ * actually uses to make a report fit one sheet.
+ */
+
+/** 1 CSS px in pt: 0.75. One font step is one px of prose, so one step is 0.75 pt. */
+const PT_PER_FONT_STEP = 0.75;
+
+/** 1 CSS px in mm (25.4/96). One spacing step is 3 px of gap, so 3 × this. */
+const MM_PER_CSS_PX = 25.4 / 96;
+const MM_PER_SPACING_STEP = 3 * MM_PER_CSS_PX;
+
+/** @returns the body prose size in pt; the tier's own size untouched at no steps. */
+export function pdfBodySizePt(
+  a: PrintFormatAdjustment | null | undefined,
+  basePt: number,
+): number {
+  if (!hasPrintFormatAdjustment(a)) return basePt;
+  return Math.max(1, basePt + (a as PrintFormatAdjustment).fontSizeSteps * PT_PER_FONT_STEP);
+}
+
+/** A block gap in mm — the 3 px rate. Floored at zero: the page can pull a gap
+ *  negative at Spacing −4, a PDF whose next block starts above the last one
+ *  would print overlapping lines. */
+export function pdfGapMm(baseMm: number, a: PrintFormatAdjustment | null | undefined): number {
+  if (!hasPrintFormatAdjustment(a)) return baseMm;
+  return Math.max(0, baseMm + (a as PrintFormatAdjustment).spacingSteps * MM_PER_SPACING_STEP);
+}
