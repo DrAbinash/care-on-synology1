@@ -58,6 +58,25 @@ export function resolveCareLetterpadChrome(letterhead?: CareLetterpadChrome | nu
   return { ...DEFAULT_CARE_LETTERPAD, ...overlay, kind: overlay.kind ?? DEFAULT_CARE_LETTERPAD.kind };
 }
 
+/**
+ * Where the pre-printed pad's own foot ink starts, in millimetres from the
+ * sheet's top edge — measured 27 Nov on the owner's scan of a real sheet
+ * (`CARE LETTERPAD A4.pdf`): her name at 264.3, the degree at 268.9, the navy
+ * services bar at 275.7 – 283.1 and the disclaimer at 285 – 295.6.
+ *
+ * Physical, not CSS: the draft-PDF door draws in page millimetres with its own
+ * 4 mm / 14 mm margins, while the print page reserves the same space as
+ * `CARE_LETTERPAD_PREPRINTED_FOOT_MM` inside a 3 mm page margin
+ * (api-server/src/lib/careLetterheadChrome.ts). One sheet, one measurement, two
+ * coordinate systems.
+ *
+ * Below this line the paper is already written, so on pre-printed paper the
+ * signature band ends above it — with the mark as the only thing the software
+ * adds, because the pad prints the name, the degree, the bar and the disclaimer
+ * itself.
+ */
+export const CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM = 264.3;
+
 export function parseMeasurementPt(value?: string | null): number | undefined {
   if (!value) return undefined;
   const m = String(value).trim().match(/^(\d{1,3}(?:\.\d{1,2})?)pt$/i);

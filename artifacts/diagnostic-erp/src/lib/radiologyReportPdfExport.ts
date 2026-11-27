@@ -512,7 +512,13 @@ export interface RadiologyPdfExportInput {
   frozenKeyImages?: ReportKeyImage[];
   clinic: PrintClinic;
   letterhead?: CareLetterpadChrome;
-  /** When false, the CARE letterpad header (logo + address) is omitted — for pre-printed letterheads. */
+  /**
+   * The workspace's paper chip. False = the sheet is a pre-printed CARE letter
+   * pad, so this door draws none of what the pad already prints: not the logo
+   * and address at the top, not the services bar and disclaimer at the bottom,
+   * and in the foot band nothing but the signature mark — a draft nobody signed
+   * still says NOT SIGNED, which the pad does not print.
+   */
   showLetterpadHeader?: boolean;
   /** Structured measurements (e.g. spine canal AP rows) for the MEASUREMENTS section. */
   measurements?: Array<{ label: string; value: string }>;
@@ -627,6 +633,12 @@ export async function exportRadiologyReportToPdf(input: RadiologyPdfExportInput)
   });
   const impressionText = input.impression.filter(Boolean).join("\n");
   const recommendationText = input.recommendation?.trim() ?? "";
+  // The paper the radiologist chose with the Header chip. One decision, and on
+  // pre-printed paper it has three effects on this sheet: no letterhead ink, no
+  // services bar or disclaimer, and a foot band that carries the signature mark
+  // alone — because the pad prints the name, the degree, the bar and the
+  // sentence into those positions itself.
+  const padPaper = input.showLetterpadHeader === false;
   generateReportPDF(
     {
       patientName: input.patientName,
@@ -673,12 +685,12 @@ export async function exportRadiologyReportToPdf(input: RadiologyPdfExportInput)
       impressionStyle: input.impressionStyle ?? settings.impressionStyle,
       header: {
         ...settings.header,
-        enabled: input.showLetterpadHeader !== false, // respect toggle; default true
+        enabled: !padPaper,
       },
       footer: {
         ...settings.footer,
         // Pre-printed letterheads also have the services bar + disclaimer pre-printed.
-        enabled: input.showLetterpadHeader !== false ? settings.footer.enabled : false,
+        enabled: padPaper ? false : settings.footer.enabled,
       },
       show: {
         ...settings.show,
@@ -691,6 +703,7 @@ export async function exportRadiologyReportToPdf(input: RadiologyPdfExportInput)
       letterhead: input.letterhead,
       doctorsCatalog: input.doctorsCatalog,
       format: input.format ?? null,
+      physicalLetterpad: padPaper,
     },
   );
 }

@@ -25,6 +25,7 @@ import { describe, expect, it } from "vitest";
 import { chromium } from "playwright";
 import {
   CARE_LETTERPAD,
+  CARE_LETTERPAD_PREPRINTED_FOOT_MM,
   CARE_LETTERPAD_PREPRINTED_HEADER_MM,
   defaultHeaderCfg,
   renderReportDocument,
@@ -134,6 +135,143 @@ describe("the Header switch is a paper choice, not a layout choice", () => {
   });
 });
 
+/** The pad's own foot, measured on the owner's scan the same way as the header:
+ *  her name at 264.3 mm from the top edge, the degree at 268.9, the navy services
+ *  bar at 275.7 – 283.1 and the disclaimer at 285 – 295.6. */
+const PAD_FOOT_FIRST_INK_MM = 264.3;
+
+/** The renderer's own bottom page margin, from `@page margin: 4mm 6mm 3mm 6mm`. */
+const PAGE_BOTTOM_MARGIN_MM = 3;
+
+/** A 1 × 1 PNG. The mark's own pixels are irrelevant here — the box it is drawn
+ *  in has a fixed height (`.sigbox .sigimg { height: 50px }`), which is what the
+ *  geometry below measures. */
+const MARK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8DwHwAABQAB4F+/ygAAAABJRU5ErkJggg==";
+
+/** The report the clinic actually signs: a record that carries the mark. */
+function signedModel(): ReportDocumentModel {
+  const m = model();
+  return { ...m, signatures: [{ ...m.signatures[0]!, imageDataUrl: MARK }] };
+}
+
+function signedHtml(template: RenderableTemplate): string {
+  return renderReportDocument(signedModel(), template, { customCss: CSS });
+}
+
+function signedMarkup(template: RenderableTemplate): string {
+  const out = signedHtml(template);
+  return out.slice(out.indexOf("</style>"));
+}
+
+/** A report that carries no signature record at all — an unsigned draft, or a
+ *  signed one from before the mark was captured. This is the only shape where
+ *  the renderer gets to choose a name for the band, so it is the shape the
+ *  substitution test has to use; a model that already names a signer never
+ *  reaches that branch on either paper. */
+function bareHtml(template: RenderableTemplate): string {
+  return renderReportDocument({ ...model(), signatures: [] }, template, { customCss: CSS });
+}
+
+function bareMarkup(template: RenderableTemplate): string {
+  const out = bareHtml(template);
+  return out.slice(out.indexOf("</style>"));
+}
+
+describe("the pad's foot band is the sign alone", () => {
+  // "FOOTER BAND ON PAD SHOULD ONLY HAVE SIGN BECAUSE ITS ALREADY PRE PRINTED
+  // WITH DR. SUGANDHA PRIYADARSHINI WITH DEGREE" — the owner, 27 Nov, the same
+  // sitting that produced the header measurement above. The pad's foot is the
+  // mirror image of its header: name, degree, services bar and disclaimer are
+  // printed on the sheet, and the software's band printed all four again,
+  // slightly out of register, over them.
+  it("draws the mark and nothing else, on pre-printed paper", () => {
+    const band = signedMarkup(withLetterpadHeader(TEMPLATE, false));
+    expect(band).toContain(`class="sigimg"`);
+    // The identity the paper carries, gone from the bytes rather than hidden: a
+    // `display: none` would still put her name in the emailed PDF's text layer,
+    // the PACS copy and the public link, which are these same bytes.
+    expect(band).not.toContain(`class="signame"`);
+    expect(band).not.toContain("Dr. Test Signer");
+    expect(band).not.toContain("MD (Radiodiagnosis)");
+    expect(band).not.toContain("Reg. No:");
+    expect(band).not.toContain("Signed:");
+    // The bar and the disclaimer, likewise pre-printed.
+    expect(band).not.toContain("letterpad-services");
+    expect(band).not.toContain("letterpad-disclaimer");
+    expect(band).not.toContain(CARE_LETTERPAD.servicesRow1);
+    expect(band).not.toContain(CARE_LETTERPAD.disclaimer);
+  });
+
+  it("reserves the foot the measurement says the pad prints into", () => {
+    const band = signedMarkup(withLetterpadHeader(TEMPLATE, false));
+    // Deleting the duplicated ink is only half the fix: the band is bottom-
+    // anchored, so without this the mark slides DOWN onto the printed services
+    // bar. The geometry test below is what ties the reserve to the sheet.
+    expect(band).toContain(`<div class="letterpad-foot-gap" aria-hidden="true"></div>`);
+    expect(signedHtml(withLetterpadHeader(TEMPLATE, false))).toContain(
+      `.letterpad-foot-gap { height: ${CARE_LETTERPAD_PREPRINTED_FOOT_MM}mm; }`,
+    );
+    // The reserve covers the paper's own foot, measured from the bottom edge of
+    // the printable area rather than the top.
+    const printableBottomMm = 297 - PAGE_BOTTOM_MARGIN_MM;
+    expect(CARE_LETTERPAD_PREPRINTED_FOOT_MM).toBeGreaterThanOrEqual(printableBottomMm - PAD_FOOT_FIRST_INK_MM);
+  });
+
+  it("leaves the whole foot standing on plain A4, same signature and all", () => {
+    // The control. Nothing about this report changes because one switch two
+    // doors away went OFF: on paper that pre-prints nothing, every line the
+    // software draws is the only copy of it.
+    const plain = signedMarkup(TEMPLATE);
+    expect(plain).toContain("Dr. Test Signer");
+    expect(plain).toContain("MD (Radiodiagnosis)");
+    expect(plain).toContain("Reg. No: REG-12345");
+    expect(plain).toContain("letterpad-services");
+    expect(plain).toContain(CARE_LETTERPAD.servicesRow1);
+    // Escaped on the page, so compared on a clause that carries no `&`.
+    expect(plain).toContain("not for medico-legal purpose");
+    expect(plain).not.toContain("letterpad-foot-gap");
+    expect(signedHtml(TEMPLATE)).not.toContain(".letterpad-foot-gap {");
+    // And the document is byte-for-byte what it was before this switch existed.
+    expect(signedHtml(withLetterpadHeader(TEMPLATE, true))).toBe(signedHtml(TEMPLATE));
+    expect(signedHtml(withLetterpadHeader(TEMPLATE, null))).toBe(signedHtml(TEMPLATE));
+  });
+
+  it("substitutes no name on pad paper when the report carries no mark", () => {
+    // The pad's printed name is the identity here, so the band stays empty —
+    // and with nothing to lift, the reserve goes too: an empty 32 mm band is
+    // body the last page would lose for nothing.
+    const band = bareMarkup(withLetterpadHeader(TEMPLATE, false));
+    expect(band).not.toContain(CARE_LETTERPAD.radiologist);
+    expect(band).not.toContain(CARE_LETTERPAD.credentials);
+    expect(band).not.toContain("letterpad-foot-gap");
+    // Plain A4 still falls back to the chrome's radiologist, as it always did.
+    expect(bareMarkup(TEMPLATE)).toContain(CARE_LETTERPAD.radiologist);
+    expect(bareMarkup(TEMPLATE)).toContain("Signed:");
+  });
+
+  it("still says NOT SIGNED, because that is not an identity", () => {
+    const m = { ...model(), signerUnsigned: true };
+    const out = renderReportDocument(m, withLetterpadHeader(TEMPLATE, false), { customCss: CSS });
+    const band = out.slice(out.indexOf("</style>"));
+    expect(band).toContain(`class="signot"`);
+    expect(band).toContain("NOT SIGNED");
+    expect(band).toContain(`class="letterpad-foot-gap"`);
+    expect(band).not.toContain("letterpad-services");
+  });
+
+  it("does not touch a template that has no pre-printed sibling", () => {
+    // A clinic-branded template is not the pad's layout at all: it draws the CRM's
+    // own name and address and a plain footer, so the paper switch has nothing to
+    // stay out of and the document is byte-for-byte the one it always was.
+    const clinic = { ...TEMPLATE, letterhead: { kind: "clinic" as const } };
+    const band = signedMarkup(withLetterpadHeader(clinic, false));
+    expect(band).toContain("Dr. Test Signer");
+    expect(band).toContain(`class="signame"`);
+    expect(band).not.toContain("letterpad-foot-gap");
+    expect(band).toBe(signedMarkup(clinic));
+  });
+});
+
 function hasChromium(): boolean {
   try {
     return existsSync(chromium.executablePath());
@@ -144,7 +282,8 @@ function hasChromium(): boolean {
 
 // The measurement runs in the page, so it is written against the smallest DOM
 // shape it touches rather than against a `dom` lib this package does not compile.
-type BrowserNode = { getBoundingClientRect: () => { top: number } };
+type BrowserRect = { top: number; bottom: number };
+type BrowserNode = { getBoundingClientRect: () => BrowserRect };
 type BrowserDocument = { querySelector: (sel: string) => BrowserNode | null };
 
 /** The patient row is the first thing the printer puts ink on under the header
@@ -154,6 +293,16 @@ function patientRowTopPx(): number {
   const el = doc.querySelector(".patient-section");
   if (!el) throw new Error("no patient row rendered");
   return el.getBoundingClientRect().top;
+}
+
+/** The mark's own box, not the image inside it: `.sigbox .sigimg` has a fixed
+ *  height, so its bottom edge is where the ink the printer lays down for the
+ *  signature ends, whatever pixels the account uploaded. */
+function markBottomPx(): number {
+  const doc = (globalThis as unknown as { document: BrowserDocument }).document;
+  const el = doc.querySelector(".letterpad .sigimg");
+  if (!el) throw new Error("no signature mark rendered");
+  return el.getBoundingClientRect().bottom;
 }
 
 describe.skipIf(!hasChromium())("where the report lands on the pad (Chromium)", () => {
@@ -184,6 +333,47 @@ describe.skipIf(!hasChromium())("where the report lands on the pad (Chromium)", 
       // ON is the plain-paper path and is unchanged: its own letterhead occupies
       // the band, and the report starts under it.
       expect(await firstInkTopMm(browser, TEMPLATE)).toBeLessThan(PAD_LAST_INK_MM);
+    } finally {
+      await browser.close();
+    }
+  }, 120_000);
+
+  /** The bottom edge of the box the signature mark is drawn in, mm from the
+   *  sheet's top edge. The band is bottom-anchored, so this is where the mark
+   *  ends up on the paper. */
+  async function markBottomMm(
+    browser: Awaited<ReturnType<typeof chromium.launch>>,
+    document: string,
+  ): Promise<number> {
+    const page = await browser.newPage();
+    await page.emulateMedia({ media: "print" });
+    await page.setViewportSize({ width: 794, height: 1123 });
+    await page.setContent(document, { waitUntil: "load" });
+    const pxPerMm = 96 / 25.4;
+    const bottom = await page.evaluate(markBottomPx) / pxPerMm;
+    await page.close();
+    return Math.round((bottom + PAGE_TOP_MARGIN_MM) * 10) / 10;
+  }
+
+  it("keeps the mark out of the pad's printed foot, and shows what emptying the band alone would have done", async () => {
+    const browser = await chromium.launch({ args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    try {
+      const pad = await markBottomMm(browser, signedHtml(withLetterpadHeader(TEMPLATE, false)));
+      // The paper's own ink starts at 264.3 mm; the mark stops above it.
+      expect(pad).toBeLessThan(PAD_FOOT_FIRST_INK_MM);
+      // …and not because the mark moved off the sheet: it still rides at the
+      // bottom of the body, where the clinic reads a signature.
+      expect(pad).toBeGreaterThan(240);
+
+      // The counterfactual the reserve exists to prevent: a band that carries
+      // the mark and nothing else, with no reserve, is bottom-anchored and
+      // lands the mark at the printable edge — 294 mm, i.e. inside the pad's
+      // printed services bar and disclaimer. `footerCfg.show: false` produces
+      // exactly that shape of band on the plain-paper path, so this measures the
+      // layout rather than asserting the arithmetic.
+      const unreserved: RenderableTemplate = { ...TEMPLATE, footerCfg: { show: false } };
+      const naive = await markBottomMm(browser, signedHtml(unreserved));
+      expect(naive).toBeGreaterThan(PAD_FOOT_FIRST_INK_MM);
     } finally {
       await browser.close();
     }

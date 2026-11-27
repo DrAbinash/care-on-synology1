@@ -17,6 +17,7 @@ import { parseFindingsDocument } from "./findingsDocument";
 import { isAbnormalFindingsLine } from "./abnormalEmphasis";
 import { normalizeImpressionBullet, techniqueSectionText } from "./radiologyReportPreviewHtml";
 import {
+  CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM,
   resolveCareLetterpadChrome,
   parseMeasurementMm,
   parseMeasurementPt,
@@ -1057,6 +1058,20 @@ export function generateReportPDF(
      * {@link PrintFormatAdjustment}.
      */
     format?: PrintFormatAdjustment | null;
+    /**
+     * This document is printed on pre-printed CARE letter-pad paper: the sheet
+     * already carries the clinic's name and address at the top and the
+     * radiologist's name, her degree, the services bar and the disclaimer at the
+     * bottom, so this door draws neither the identity nor the bar there.
+     *
+     * It is its own flag rather than `!settings.header.enabled` because that
+     * toggle is the *station's* letterhead preference, shared by every document
+     * this generator prints — echo, fetal, Doppler, the legacy radiology pages —
+     * and a clinic that saves it OFF to save toner must not find its reports
+     * unsigned. Only the radiology door, which owns the paper chip, sets this.
+     * Same name and same meaning as the Word door's `physicalLetterpad`.
+     */
+    physicalLetterpad?: boolean;
   },
 ): jsPDF {
   const fmt = settings.paperSize;
@@ -1614,6 +1629,17 @@ export function generateReportPDF(
     const footerTop = pageH - barH - discPad;
     const GAP_ABOVE_BAR_MM = 1.0;
     const sigRight = pageW - m.right;
+    // Plain A4: the band's lower edge is the navy strip drawn under it.
+    // Pre-printed pad paper: that strip, the disclaimer, the radiologist's name
+    // and her degree are already on the sheet, so the strip this band used to sit
+    // above is not drawn at all, and anchoring to it would drop the mark onto the
+    // printed services bar. The pad's own foot ink starts 32.7 mm from the bottom
+    // edge of the sheet (297 − 264.3, measured on the owner's scan), so the band
+    // stops by that much above the page bottom and keeps 2.3 mm of air.
+    const padPaper = opts?.physicalLetterpad === true;
+    const bandBottom = padPaper
+      ? pageH - (297 - CARE_LETTERPAD_PREPRINTED_FOOT_TOP_MM) - 2.3
+      : footerTop - GAP_ABOVE_BAR_MM;
 
     if (!sig) {
       // Nothing authorized this document, so it says so where a name would have sat —
@@ -1621,18 +1647,25 @@ export function generateReportPDF(
       doc.setFont(font, "bold");
       doc.setFontSize(fs.body - 0.5);
       doc.setTextColor(153, 27, 27);
-      doc.text("NOT SIGNED", sigRight, footerTop - GAP_ABOVE_BAR_MM - lineH, { align: "right" });
-      y = Math.max(y, footerTop - GAP_ABOVE_BAR_MM);
+      doc.text("NOT SIGNED", sigRight, bandBottom - lineH, { align: "right" });
+      y = Math.max(y, bandBottom);
     } else {
-      const hasDetails =
+      // Pre-printed pad paper: the band is the mark alone. The pad prints the
+      // name and the degree it would otherwise repeat, and a record with no mark
+      // contributes nothing rather than a typed identity over the printed one —
+      // the same rule, from the same switch, as the print page's
+      // `signaturesHtml` (api-server/src/lib/reportPresentation.ts).
+      const markOnly = padPaper;
+      const hasDetails = !markOnly && (
         (sig.showQualification && !!sig.qualification) ||
-        (sig.showRegistrationNo && !!sig.registrationNo);
+        (sig.showRegistrationNo && !!sig.registrationNo)
+      );
       // Name + optional degree baselines; last line sits ~1.0mm above the blue bar.
-      const textBlockH = lineH + (hasDetails ? lineH : 0);
+      const textBlockH = markOnly ? 0 : lineH + (hasDetails ? lineH : 0);
       // X-7 — the image is drawn 36×14mm; reserving/advancing 12 left the name
       // baseline ~2mm inside the image's bottom edge. 14 matches what is drawn.
       const imageH = sig.imageDataUrl ? 14 : 0;
-      let sigY = footerTop - GAP_ABOVE_BAR_MM - textBlockH - imageH;
+      let sigY = bandBottom - textBlockH - imageH;
 
       if (sig.imageDataUrl) {
         try {
@@ -1641,21 +1674,23 @@ export function generateReportPDF(
         } catch { /* skip */ }
       }
 
-      doc.setFont(font, "bold");
-      doc.setFontSize(fs.body + 0.5);
-      doc.setTextColor(185, 28, 28);
-      doc.text(sig.name, sigRight, sigY, { align: "right" });
-      sigY += lineH;
-
-      doc.setTextColor(20, 20, 20);
-      doc.setFont(font, "normal");
-      doc.setFontSize(fs.body - 0.5);
-      const details: string[] = [];
-      if (sig.showQualification && sig.qualification) details.push(sig.qualification);
-      if (sig.showRegistrationNo && sig.registrationNo) details.push(`Reg. No: ${sig.registrationNo}`);
-      if (details.length) {
-        doc.text(details.join(", "), sigRight, sigY, { align: "right" });
+      if (!markOnly) {
+        doc.setFont(font, "bold");
+        doc.setFontSize(fs.body + 0.5);
+        doc.setTextColor(185, 28, 28);
+        doc.text(sig.name, sigRight, sigY, { align: "right" });
         sigY += lineH;
+
+        doc.setTextColor(20, 20, 20);
+        doc.setFont(font, "normal");
+        doc.setFontSize(fs.body - 0.5);
+        const details: string[] = [];
+        if (sig.showQualification && sig.qualification) details.push(sig.qualification);
+        if (sig.showRegistrationNo && sig.registrationNo) details.push(`Reg. No: ${sig.registrationNo}`);
+        if (details.length) {
+          doc.text(details.join(", "), sigRight, sigY, { align: "right" });
+          sigY += lineH;
+        }
       }
       y = Math.max(y, sigY);
     }

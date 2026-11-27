@@ -54,14 +54,44 @@ export const CARE_LETTERPAD = {
  * object the clinic owns; a reprint of the pad with a different layout changes
  * this line and nothing else.
  *
- * The 264.3 mm foot band is deliberately NOT reserved here, even though the pad
- * pre-prints a name, a services bar and a disclaimer into it. This HTML is not
- * only the pad: the same bytes become the emailed PDF, the PACS copy and the
- * public link, where no paper is involved and the attestation and the disclaimer
- * have to be on the page. Reserving the foot would delete them from those
- * surfaces to fix one.
+ * The foot band was deliberately left unreserved for as long as the pad path
+ * had only one surface to defend: the same bytes become the emailed PDF, the
+ * PACS copy and the public link, where no paper is involved and the services
+ * bar and the disclaimer have to be on the page. The owner ruled the other way
+ * on 27 Nov — "footer band on pad should only have sign because its already
+ * pre printed with Dr. Sugandha Priyadarshini with degree" — and accepts the
+ * back-and-forth ("we want only forward changes, even if it changes back we are
+ * not concerned"), so `CARE_LETTERPAD_PREPRINTED_FOOT_MM` below now reserves it
+ * too, and a report signed on pad paper carries the mark, the status stamp and
+ * the QR in its electronic copies instead of the typed identity, the bar and
+ * the disclaimer.
  */
 export const CARE_LETTERPAD_PREPRINTED_HEADER_MM = 44;
+
+/**
+ * What a report printed on the pad keeps empty at the BOTTOM of the sheet, mm.
+ *
+ * Measured on the same scan as the header: the pad prints this radiologist's
+ * own name at 264.3 mm from the top edge and her degree at 268.9 mm, the
+ * services bar at 275.7 – 283.1 mm and the disclaimer at 285 – 295.6 mm. Below
+ * 264.3 mm the paper is already written; the mark belongs just above it, which
+ * is where she signs.
+ *
+ * It is a reserve, not just a deletion, because the band is bottom-anchored:
+ * the print page pins the sheet to exactly the printable height (290 mm inside
+ * an `@page` margin of 4 mm / 3 mm) and aligns its `tfoot` cell to the bottom,
+ * so emptying the band of the ink it duplicated slides the mark DOWN onto the
+ * printed services bar. Printable area ends at 4 + 290 = 294 mm, the paper's
+ * foot starts at 264.3 mm, and 294 − 264.3 = 29.7 mm of that is the pad's. The
+ * remaining ~2 mm is air for the mark's own bottom edge, so nothing of ours
+ * reaches the printed name.
+ *
+ * Two things the pad does NOT pre-print leave the signed report with this
+ * change, because the ruling was "only have sign": the registration number and
+ * the signing timestamp. The sign date stays on the page as the status stamp,
+ * and both survive in the database record and behind the verification QR.
+ */
+export const CARE_LETTERPAD_PREPRINTED_FOOT_MM = 32;
 
 /** Template-definition subset (no logoSrc / combined address — those stay renderer-only). */
 export const CARE_LETTERPAD_TEMPLATE_FIELDS = {
