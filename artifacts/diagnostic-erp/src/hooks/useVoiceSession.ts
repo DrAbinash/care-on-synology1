@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   parseVoiceTranscript, normalizeDictationText, describeIntent, describeVoiceGrammar,
+  isVoiceControlCommand,
   type ParsedVoiceCommand, type DictationTarget,
 } from "@/lib/voiceCommandGrammar";
 import {
@@ -222,6 +223,17 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
       return;
     }
     if (modeRef.current === "dictation") {
+      // A control phrase spoken with the field microphone open is still a
+      // control phrase: "save draft" must save, not be typed into Findings.
+      // Only whole utterances that are pure commands qualify (every grammar
+      // rule is ^…$-anchored), and isVoiceControlCommand keeps the prose-shaped
+      // rules out of the interception.
+      const spoken = parseVoiceTranscript(transcript, { providerConfidence });
+      if (isVoiceControlCommand(spoken.intent)) {
+        setPhase("idle");
+        handleParsed(spoken);
+        return;
+      }
       // Dictation mode: whole utterance → deterministic normalize → editable preview.
       // NEVER auto-submit. Optional cleanupDictation must stay conservative (no AI rewrite).
       const { rawTranscript, normalizedTranscript } = normalizeRadiologyDictation(transcript);
@@ -359,7 +371,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
       setFeedback(`Confirm or cancel the pending command first (heard: “${transcript}”)`);
       return;
     }
-    if (modeRef.current === "dictation") {
+    if (modeRef.current === "dictation" && !isVoiceControlCommand(intent)) {
       const { rawTranscript, normalizedTranscript } = normalizeRadiologyDictation(transcript);
       const text = normalizeDictationText(normalizedTranscript, { autoPunctuation: current.settings.autoPunctuation });
       const dictParse: ParsedVoiceCommand = {

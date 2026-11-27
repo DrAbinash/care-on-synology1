@@ -4,7 +4,9 @@ import {
   normalizeRadiologyDictationIdempotent,
   normalizeSpokenSpinalLevels,
   normalizeSpokenMeasurements,
+  normalizeHouseSpellings,
   applySpokenPunctuationCommands,
+  BRITISH_SPELLINGS,
   NEGATION_GUARD_PHRASES,
 } from "./voiceDictationNormalize";
 
@@ -45,6 +47,74 @@ describe("spoken measurements", () => {
 
   it("never hallucinates a different measurement value", () => {
     expect(normalizeSpokenMeasurements("6.6 mm")).toBe("6.6 mm");
+  });
+
+  it("converts BOTH dimensions, not just the one nearest the unit", () => {
+    // The single-number pass used to convert only "three", leaving
+    // "four by 3 mm" to be signed into a report.
+    expect(normalizeSpokenMeasurements("four by three millimeters")).toBe("4 × 3 mm");
+    expect(normalizeSpokenMeasurements("twenty six point nine by twenty four point zero millimeters"))
+      .toBe("26.9 × 24.0 mm");
+    expect(normalizeSpokenMeasurements("8x6 centimeters")).toBe("8 × 6 cm");
+  });
+
+  it("does not glue the separator when no unit follows the decimal", () => {
+    // "26.9by 24.0 mm" is what an eaten \s* produced once the space was the
+    // only thing separating the number from "by".
+    expect(normalizeSpokenMeasurements("26.9 by 24.0 millimeters")).toBe("26.9 × 24.0 mm");
+  });
+
+  it("prints the units CARE prints: HU, cc, mL", () => {
+    expect(normalizeSpokenMeasurements("fifty hounsfield units")).toBe("50 HU");
+    expect(normalizeSpokenMeasurements("forty cubic centimeters")).toBe("40 cc");
+    expect(normalizeSpokenMeasurements("twelve milliliters")).toBe("12 mL");
+    // A short unit must keep its own dimension: 12 ml is a volume, not a length.
+    expect(normalizeSpokenMeasurements("12 ml of free fluid")).toBe("12 mL of free fluid");
+    expect(normalizeSpokenMeasurements("2 cc calcified nodule")).toBe("2 cc calcified nodule");
+    // Bare "cubic centimetres" must be claimed before the centimetre pass runs,
+    // or the report reads "cubic cm".
+    expect(normalizeSpokenMeasurements("measured in cubic centimeters")).toBe("measured in cc");
+  });
+});
+
+describe("CARE house spellings", () => {
+  it("converts the American forms the speech engine prints", () => {
+    expect(normalizeHouseSpellings("cerebral edema with mass effect")).toBe("cerebral oedema with mass effect");
+    expect(normalizeHouseSpellings("an enhancing tumor with hemorrhage")).toBe(
+      "an enhancing tumour with haemorrhage",
+    );
+    expect(normalizeHouseSpellings("ischemic changes and anemia")).toBe("ischaemic changes and anaemia");
+    expect(normalizeHouseSpellings("a hematoma, hematogenous spread")).toBe("a haematoma, haematogenous spread");
+  });
+
+  it("keeps the capitalisation of the word it rewrites", () => {
+    expect(normalizeHouseSpellings("Edema is present. tumor noted, edema noted.")).toBe(
+      "Oedema is present. tumour noted, oedema noted.",
+    );
+  });
+
+  it("leaves hemi- words and other terms alone", () => {
+    // hemisphere / hemoglobin / hemothorax are CARE's own house forms; converting
+    // them would be inventing a spelling nobody dictated.
+    expect(normalizeHouseSpellings("right cerebral hemisphere haemoglobin normal")).toBe(
+      "right cerebral hemisphere haemoglobin normal",
+    );
+    expect(normalizeHouseSpellings("no hemothorax")).toBe("no hemothorax");
+  });
+
+  it("is idempotent and runs inside the full normalize", () => {
+    const out = normalizeRadiologyDictation("Edema around the tumor is ischemic.").normalizedTranscript;
+    expect(out).toBe("Oedema around the tumour is ischaemic.");
+    expect(normalizeRadiologyDictationIdempotent("Edema around the tumor is ischemic.")).toBe(out);
+    for (const american of Object.keys(BRITISH_SPELLINGS)) {
+      expect(BRITISH_SPELLINGS[american]).not.toMatch(/hemi/);
+    }
+  });
+
+  it("does not touch a negation phrase it is guarding", () => {
+    for (const phrase of NEGATION_GUARD_PHRASES) {
+      expect(normalizeHouseSpellings(phrase)).toBe(phrase);
+    }
   });
 });
 

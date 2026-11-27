@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   parseVoiceTranscript, normalizeTranscript, normalizeDictationText,
   describeIntent, describeVoiceGrammar, speakableCommands, suggestCommands,
+  isVoiceControlCommand,
   LOW_CONFIDENCE_THRESHOLD,
   type VoiceWorkflowCommand,
 } from "./voiceCommandGrammar";
@@ -339,5 +340,41 @@ describe("descriptions + help", () => {
     const categories = help.map((h) => h.category);
     expect(categories).toEqual(expect.arrayContaining(["Workflow", "Dictation", "Quick Select", "Viewer", "Voice"]));
     expect(help.find((h) => h.category === "Workflow")!.examples).toContain("save draft");
+  });
+});
+
+describe("isVoiceControlCommand — what dictation mode may intercept (#45)", () => {
+  const control = (raw: string) => isVoiceControlCommand(parseVoiceTranscript(raw).intent);
+
+  it("session and workspace control intercepts", () => {
+    for (const phrase of ["save draft", "finalize", "verify report", "next study", "previous", "open viewer", "focus impression", "cancel", "wake up", "go to sleep", "next image", "zoom out"]) {
+      expect(control(phrase), phrase).toBe(true);
+    }
+  });
+
+  it("anything that can be the start of a dictated sentence does not", () => {
+    for (const phrase of [
+      // dictate — prose with a field name in front of it
+      "add findings a 3 mm lesion", "impression normal study", "technique multiplanar",
+      // quick-select / modifier / combination act on the catalogue
+      "select findings hernia", "severity mild", "laterality right", "combine brain and cervical",
+      // viewer-unsupported rules are /^measure( .+)?$/ and /^pan( .+)?$/:
+      // "measure the lesion at six millimeters" is a sentence, not a command.
+      "measure the lesion at six millimeters", "pan left",
+      // nothing matched at all
+      "small hiatal hernia", "",
+    ]) {
+      expect(control(phrase), phrase).toBe(false);
+    }
+  });
+
+  it("a low-confidence reading keeps the command it heard, so it is confirmed not typed", () => {
+    // #1483: a clean grammar match heard below the confidence threshold is
+    // demoted to AMBIGUOUS with its intent intact, so dictation mode hands it to
+    // the preview the radiologist confirms instead of filing the words as prose.
+    const heard = parseVoiceTranscript("save draft", { providerConfidence: 0.2 });
+    expect(heard.confidenceBand).toBe("AMBIGUOUS");
+    expect(heard.intent).toEqual({ type: "workflow", command: "save" });
+    expect(isVoiceControlCommand(heard.intent)).toBe(true);
   });
 });
