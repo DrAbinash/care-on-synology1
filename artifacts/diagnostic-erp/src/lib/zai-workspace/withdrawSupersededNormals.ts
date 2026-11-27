@@ -304,11 +304,23 @@ export function retainedNormalReviewWarnings(
   retained: readonly { sentence: string; slot: string; reason: string }[],
 ): { sentence: string; token: string; hint: string }[] {
   if (retained.length === 0) return [...prior];
-  const keyOf = (token: string, sentence: string) => `${token}::${normalizeForDedupe(sentence)}`;
+  // One sentence gets one line, keyed on the sentence alone. Two things make the token
+  // useless as part of the key: the sibling rule and this rule name the same clash under
+  // different token spellings ("midline" vs "this exam · midline"), and a warning this
+  // rule already armed is stored with its own " — kept, …" tail, so keying on the stored
+  // string let the Generate door append a second identical line under the click door's.
+  // Measured on the Aneurysm → Glioma recurrence pair, where both doors are right about
+  // the same parenchyma normal.
+  const bare = (s: string) => {
+    const cut = s.indexOf(" — kept, ");
+    return cut < 0 ? s : s.slice(0, cut);
+  };
+  const keyOf = (sentence: string) => normalizeForDedupe(bare(sentence));
+  const named = new Set(prior.map((w) => keyOf(w.sentence)));
   const out = [...prior];
   for (const r of retained) {
-    const key = keyOf(r.slot, r.sentence);
-    if (out.some((w) => keyOf(w.token, w.sentence) === key)) continue;
+    if (named.has(keyOf(r.sentence))) continue;
+    named.add(keyOf(r.sentence));
     out.push({
       token: r.slot,
       sentence: `${r.sentence} — kept, ${r.reason}.`,
@@ -538,6 +550,40 @@ export function unreconcilableNormalSentences(
     }
   }
   return out;
+}
+
+/**
+ * The approved normals THIS press falsifies and the page still prints.
+ *
+ * `unreconcilableNormalSentences` judges the whole finished page, which is right for a
+ * door that composes a whole report and wrong for a door that writes one sentence: run
+ * on every click it would arm its banner for a contradiction two earlier presses left
+ * behind, and the radiologist would read the warning as noise about a tile he has not
+ * touched. So the click door asks the narrower question — of the sentences this press
+ * just wrote, which falsify a normal that is still on the page afterwards — and that is
+ * intersection of two rules already shipped and already measured: `proseContradictedBaselines`
+ * (what this prose retires) and `unreconcilableNormalSentences` (what is still printed and
+ * still contradicted). A normal this click did retire has left the page, so it cannot be
+ * named twice; a normal this click falsifies and could not remove is named whether the
+ * reason was a box with no concept, a fence around his own typed wording, or no applied
+ * row to delete.
+ *
+ * Overlap with the ledger's sibling rule is expected and handled at the door, not here:
+ * `detectUnownedSiblingConflicts` matches a page sentence only when it carries an explicit
+ * negation and shares a distinctive word with the pressed text, so it names
+ * "No midline shift is seen." and cannot see "…are normal in size and configuration." at
+ * all. This rule is keyed on the canon's concept, so it reaches the second while doubling
+ * the first — the caller drops a sentence the sibling line already carries.
+ */
+export function pressKeptContradictedNormals(
+  scaffoldRows: readonly ScaffoldNormalRow[],
+  pressedText: string,
+  findingsAfter: string,
+): { sentence: string; slot: string; reason: string }[] {
+  const falsified = proseContradictedBaselines(scaffoldRows, splitToSentences(pressedText));
+  if (falsified.size === 0) return [];
+  return unreconcilableNormalSentences(findingsAfter, scaffoldRows)
+    .filter((w) => falsified.has(w.sentence));
 }
 
 /**
