@@ -19,6 +19,11 @@ import {
 type SyncState = {
   pendingCount: number;
   lastSyncedAt: string | null;
+  /**
+   * When the API last answered a reachability probe. Session-only: it answers
+   * "is the server there", which is a different question from `lastSyncedAt`.
+   */
+  lastCheckedAt: string | null;
   isSyncing: boolean;
   lastError: string | null;
   /** True when the last shell/API probe succeeded (server answered). */
@@ -49,6 +54,7 @@ function readState(): SyncState {
   return {
     ...readPersisted(),
     pendingCount: getQueuedBills().length,
+    lastCheckedAt: null,
     isSyncing: false,
     apiReachable: true,
     authPaused: false,
@@ -120,7 +126,11 @@ export function useSyncStatus() {
     }
 
     const reachable = await probeBillingApi();
-    setState((prev) => ({ ...prev, apiReachable: reachable }));
+    setState((prev) => ({
+      ...prev,
+      apiReachable: reachable,
+      lastCheckedAt: reachable ? new Date().toISOString() : prev.lastCheckedAt,
+    }));
 
     if (!reachable) return;
 

@@ -17,6 +17,7 @@ export function SyncPanel() {
   const {
     pendingCount,
     lastSyncedAt,
+    lastCheckedAt,
     isSyncing,
     lastError,
     triggerSync,
@@ -66,9 +67,18 @@ export function SyncPanel() {
     printViaIframe(html);
   }, [queryClient]);
 
-  const lastSyncText = lastSyncedAt
-    ? new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : "Never";
+  const hhmm = (iso: string) =>
+    new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // `lastSyncedAt` is the offline BILL queue being flushed. A desk that has
+  // never lost the server never queues a bill, so that field stays null and the
+  // footer read "Last sync: Never" beside an API that answered every few
+  // seconds. Say what is actually true instead: the queue time when there is
+  // one, otherwise when the server last replied.
+  const syncText = lastSyncedAt
+    ? `Last sync: ${hhmm(lastSyncedAt)}`
+    : lastCheckedAt
+      ? `Last checked: ${hhmm(lastCheckedAt)}`
+      : "Checking…";
 
   const connectionLabel = !isOnline
     ? "Offline"
@@ -121,7 +131,7 @@ export function SyncPanel() {
       {/* Row 2: last sync + error */}
       <div className="flex items-center justify-between">
         <span className="text-white/40">
-          Last sync: {lastSyncText}
+          {syncText}
         </span>
         {lastError && (
           <span className="text-red-300 truncate" title={lastError}>Sync failed</span>

@@ -1,0 +1,66 @@
+// ============================================================================
+// HOPE referral display text. Three strings arrive from HOPE that the inbox
+// used to render as it received them, and each one read wrong on the screen a
+// clinician decides from: a doctor shown as "Dr Dr. Q. Example", and clinical
+// history / diagnoses whose item separators are real newlines that HTML collapses
+// into one run-on sentence.
+//
+// These are pure so a test can prove the shape without a database or a browser.
+// ============================================================================
+
+const HONORIFIC = /^(dr|dr\.|prof|prof\.|smt|sri|shri|mr|mr\.|mrs|mrs\.|ms|ms\.|miss)\b\.?\s*/i;
+
+/**
+ * "Dr. Q. Example" → "Dr. Q. Example" (unchanged), "Q. Example" →
+ * "Dr Q. Example".
+ *
+ * HOPE stores its doctors with the title already in the name field — its own
+ * staff master asks for "Dr. Name" — while the inbox prepended a second "Dr ".
+ * The prefix is only added when the value does not already carry one.
+ */
+export function doctorLabel(name: string | null | undefined): string {
+  const clean = (name ?? "").trim();
+  if (!clean) return "—";
+  return HONORIFIC.test(clean) ? clean : `Dr ${clean}`;
+}
+
+/** One entry per line, so a caller can render a list instead of a paragraph. */
+export function splitLines(text: string | null | undefined): string[] {
+  return (text ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * Clinical history as HOPE ordered it.
+ *
+ * HOPE joins its chief-complaint lines with "\n" and CARE stored that string
+ * verbatim; rendered inside a normal <div> the newline collapsed, so
+ * "Headache\nRadiculopathy\nGhabrahat" reached the radiologist as
+ * "Headache Radiculopathy Ghabrahat". When the value is genuinely one line it
+ * stays one line — splitting on spaces would invent boundaries that are not
+ * there.
+ */
+export function historyEntries(text: string | null | undefined): string[] {
+  return splitLines(text);
+}
+
+// An ICD-10 entry as HOPE prints it: a code, a dash, then free text that may
+// itself contain commas — "R51.9 — Headache, unspecified".
+const ICD_ENTRY_START = /(?=[A-Z]\d{2}(?:\.\d{1,4})?\s*[—–-])/g;
+
+/**
+ * Provisional diagnoses, one per entry.
+ *
+ * "R51.9 — Headache, unspecified G43.9 — Migraine, unspecified" is two
+ * diagnoses, and read as one sentence the boundary between them is guesswork.
+ * Newline-separated input splits on the newline; a single run splits on the
+ * ICD code shape. Anything that does not match that shape is left whole rather
+ * than chopped at a guess.
+ */
+export function diagnosisEntries(text: string | null | undefined): string[] {
+  const lines = splitLines(text);
+  if (lines.length > 1) return lines;
+  const [only] = lines;
+  if (!only) return [];
+  const parts = only.split(ICD_ENTRY_START).map((s) => s.trim()).filter(Boolean);
+  return parts.length > 1 ? parts : [only];
+}
