@@ -460,7 +460,14 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}${
           failureCode ? `; cause=${failureCode} (${failureDetail})` : ""
         }`,
-        resourceFailureCode: null,
+        resourceFailureCode:
+          // A window that closed before the answer could start is a resource failure, not a
+          // draft. Naming it here hands it to the pipeline's existing halve-the-images
+          // recovery instead of storing HTTP 200 with no content as a success; the other
+          // causes on this arm (spent answer budget, no content at all, unparseable text)
+          // stay null, because nothing about the box failed for them and the clinic's
+          // scoreboard groups on those names.
+          failureCode === "CONTEXT_BUDGET_EXCEEDED" ? "CONTEXT_BUDGET_EXCEEDED" : null,
         failureCode,
         failureDetail,
         httpStatus: lastDiag?.httpStatus ?? (direct.success ? 200 : null),

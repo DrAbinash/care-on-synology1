@@ -75,6 +75,7 @@ describe("productionVisionPolicy preflight", () => {
       requestedImages: 20,
       numCtx: 8192,
       promptLength: 500,
+      outputReserveTokens: 4096,
     });
     expect(r.reduced).toBe(true);
     expect(r.selectedImages).toBeLessThan(20);
