@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   parseVoiceTranscript, normalizeTranscript, normalizeDictationText,
-  describeIntent, describeVoiceGrammar, LOW_CONFIDENCE_THRESHOLD,
+  describeIntent, describeVoiceGrammar, speakableCommands, suggestCommands,
+  LOW_CONFIDENCE_THRESHOLD,
   type VoiceWorkflowCommand,
 } from "./voiceCommandGrammar";
 
@@ -188,7 +189,7 @@ describe("ambiguity + unrecognized (Phase 7)", () => {
     ]);
   });
 
-  it("unmatched input is UNRECOGNIZED with a help hint", () => {
+  it("unmatched input is UNRECOGNIZED with commands it could actually have meant", () => {
     const parse = parseVoiceTranscript("make me a sandwich");
     expect(parse.intent).toBeNull();
     expect(parse.confidenceBand).toBe("UNRECOGNIZED");
@@ -210,6 +211,96 @@ describe("ambiguity + unrecognized (Phase 7)", () => {
     expect(high.confidenceBand).toBe("CLEAR");
     const none = parseVoiceTranscript("save draft", { providerConfidence: null });
     expect(none.confidenceBand).toBe("CLEAR");
+  });
+});
+
+describe("did-you-mean candidates are real commands (dead-end fix)", () => {
+  // The old UNRECOGNIZED branch offered one "alternative" that was a help
+  // sentence — clicking it re-parsed to "Command not recognized", so the chip
+  // could not be followed. Every chip offered now has to be speakable.
+  const MISHEARDS = [
+    "make me a sandwich", "safe draft", "next ship", "closing the panel",
+    "refresh the que", "sign out", "impresion", "generate the impression now",
+    "zoom in please", "unparks", "focus finings", "hello there",
+    "the weather in jamshedpur today",
+  ];
+
+  it.each(MISHEARDS)('every alternative offered for "%s" parses back to a command', (heard) => {
+    const parse = parseVoiceTranscript(heard);
+    expect(parse.confidenceBand).toBe("UNRECOGNIZED");
+    expect(parse.alternatives.length).toBeGreaterThan(0);
+    for (const alt of parse.alternatives) {
+      const replay = parseVoiceTranscript(alt);
+      expect(replay.confidenceBand, alt).toBe("CLEAR");
+      expect(replay.intent, alt).not.toBeNull();
+    }
+  });
+
+  it("never offers a help sentence, a placeholder or the old 'Say …' hint", () => {
+    for (const heard of MISHEARDS) {
+      for (const alt of parseVoiceTranscript(heard).alternatives) {
+        expect(alt, heard).not.toMatch(/^Say\b/);
+        expect(alt, heard).not.toContain("<");
+        expect(alt, heard).not.toMatch(/help for the full list/);
+      }
+    }
+  });
+
+  it("ranks the nearest command first instead of a fixed list", () => {
+    expect(suggestCommands("safe draft")).toEqual(["save draft"]);
+    expect(suggestCommands("next ship")).toEqual(["next study", "next image"]);
+    expect(suggestCommands("closing the panel")).toEqual(["close panel"]);
+    // Nothing in common: fall back to the commonest commands, still real ones.
+    expect(suggestCommands("hello there")).toEqual(speakableCommands().slice(0, 3));
+    // A shared stopword is not a shared intent ("in"/"the" must not reach "zoom in").
+    expect(suggestCommands("the weather in jamshedpur today")).toEqual(speakableCommands().slice(0, 3));
+    expect(suggestCommands("the weather in jamshedpur today")).not.toContain("zoom in");
+  });
+
+  it("the derived pool stays inside the grammar", () => {
+    const pool = speakableCommands();
+    expect(pool.length).toBeGreaterThanOrEqual(12);
+    for (const phrase of pool) {
+      const parse = parseVoiceTranscript(phrase);
+      expect(parse.confidenceBand, phrase).toBe("CLEAR");
+      expect(parse.intent, phrase).not.toBeNull();
+    }
+  });
+
+  it("a mis-heard phrase never lands a signing command one click away", () => {
+    const heardPhrases = ["signed the report", "finalising", "signature please", "make me a sandwich"];
+    let checked = 0;
+    for (const heard of heardPhrases) {
+      const parse = parseVoiceTranscript(heard);
+      expect(parse.confidenceBand, heard).toBe("UNRECOGNIZED");
+      expect(parse.alternatives.length, heard).toBeGreaterThan(0);
+      for (const alt of parse.alternatives) {
+        checked += 1;
+        const intent = parseVoiceTranscript(alt).intent;
+        expect(intent, alt).not.toEqual(expect.objectContaining({ command: "finalize" }));
+      }
+    }
+    expect(checked).toBeGreaterThan(3);
+    expect(speakableCommands()).not.toContain("finalize");
+    expect(speakableCommands()).not.toContain("sign report");
+  });
+
+  it("no suggestion writes clinical text the radiologist did not say", () => {
+    const inventedParameterTypes = ["dictate", "quick-select", "quick-modifier", "combination"];
+    for (const phrase of speakableCommands()) {
+      const intent = parseVoiceTranscript(phrase).intent!;
+      expect(inventedParameterTypes, phrase).not.toContain(intent.type);
+      expect(intent.type, phrase).not.toBe("viewer-unsupported");
+    }
+  });
+
+  it("verb-less finding suggestions still carry the speaker's own words", () => {
+    const parse = parseVoiceTranscript("finding pleural effusion");
+    expect(parse.alternatives).toEqual([
+      "select finding pleural effusion",
+      "add finding pleural effusion",
+      "search finding pleural effusion",
+    ]);
   });
 });
 

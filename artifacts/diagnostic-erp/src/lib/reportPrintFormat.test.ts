@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   CSS_PX_PER_FONT_STEP,
   FONT_SIZE_CHOICES,
@@ -6,6 +7,10 @@ import {
   NO_PRINT_FORMAT_ADJUSTMENT,
   adjustPrintFormat,
   adjustmentForReport,
+  cssBodyFontSize,
+  cssGapPx,
+  cssLineHeight,
+  cssSectionGapPx,
   formatReportKey,
   hasPrintFormatAdjustment,
   printFormatQuery,
@@ -125,5 +130,65 @@ describe("FONT_SIZE_CHOICES — what the size picker actually offers", () => {
     // No option may print an absolute point size: the print page, the .docx and the
     // draft PDF start from different bases, so one label would be true on one door.
     expect(FONT_SIZE_CHOICES.some((c) => /pt\b/.test(c.description) || /pt\b/.test(c.label))).toBe(false);
+  });
+});
+
+describe("the CSS door — the client fallback preview steps at the server's rates", () => {
+  it("emits the door's own literal at no steps, which is what keeps an untouched report byte-identical", () => {
+    expect(cssBodyFontSize(NO_PRINT_FORMAT_ADJUSTMENT, 13)).toBe("13pt");
+    expect(cssBodyFontSize(null, 13)).toBe("13pt");
+    expect(cssGapPx(10, NO_PRINT_FORMAT_ADJUSTMENT)).toBe(10);
+    expect(cssSectionGapPx(12, NO_PRINT_FORMAT_ADJUSTMENT)).toBe(12);
+    expect(cssLineHeight(1.6, NO_PRINT_FORMAT_ADJUSTMENT)).toBe("1.6");
+  });
+
+  it("writes the font step the server's way: px added to the pt base, sign spelled out", () => {
+    expect(cssBodyFontSize({ fontSizeSteps: 2, spacingSteps: 0 }, 13)).toBe("calc(13pt + 2px)");
+    expect(cssBodyFontSize({ fontSizeSteps: -2, spacingSteps: 0 }, 13)).toBe("calc(13pt - 2px)");
+    // A spacing press must not move the prose, and a font press must not move the gaps.
+    expect(cssBodyFontSize({ fontSizeSteps: 0, spacingSteps: 4 }, 13)).toBe("13pt");
+    expect(cssGapPx(10, { fontSizeSteps: 3, spacingSteps: 0 })).toBe(10);
+  });
+
+  it("moves 3 px a press inside the body and 4 px at a section start", () => {
+    const a = { fontSizeSteps: 0, spacingSteps: 2 };
+    expect(cssGapPx(10, a)).toBe(16);
+    expect(cssSectionGapPx(12, a)).toBe(20);
+    expect(cssLineHeight(1.6, a)).toBe("1.70");
+  });
+
+  it("does NOT floor a CSS gap at zero, because the server does not floor its own", () => {
+    // Word and PDF clamp at 0 (a sheet whose next block starts above the last one
+    // would collide); CSS takes a negative margin and the letter-pad page emits
+    // one, so flooring here would stop the fallback moving where the page moves.
+    expect(cssGapPx(10, { fontSizeSteps: 0, spacingSteps: -4 })).toBe(-2);
+    expect(cssSectionGapPx(12, { fontSizeSteps: 0, spacingSteps: -4 })).toBe(-4);
+  });
+
+  /**
+   * The rates above are not this module's invention — they are the server's, and
+   * this test is what stops the two CSS doors from quietly acquiring different
+   * arithmetic. Read off the server's own source rather than imported: the ERP
+   * package does not depend on `@workspace/api-server`, and a cross-package import
+   * that resolves at my desk is the one that goes red in CI.
+   */
+  it("agrees with institutionalReportStyle.ts on every rate and on the clamp", () => {
+    const serverSrc = readFileSync(
+      new URL("../../../api-server/src/lib/institutionalReportStyle.ts", import.meta.url),
+      "utf8",
+    );
+    const constOf = (name: string): number => {
+      const m = serverSrc.match(new RegExp(`^(?:export )?const ${name} = ([0-9.]+);`, "m"));
+      if (!m) throw new Error(`institutionalReportStyle.ts no longer declares \`${name}\` as a number constant`);
+      return Number(m[1]);
+    };
+    const step1 = { fontSizeSteps: 1, spacingSteps: 1 };
+
+    expect(cssGapPx(0, step1) - 0).toBe(constOf("GAP_STEP_PX"));
+    expect(cssSectionGapPx(0, step1) - 0).toBe(constOf("SECTION_GAP_STEP_PX"));
+    expect(Number((parseFloat(cssLineHeight(0, step1)) - 0).toFixed(2))).toBe(constOf("LINE_HEIGHT_STEP"));
+    const fontPx = Number(cssBodyFontSize(step1, 13).match(/(\d+)px\)/)?.[1]);
+    expect(fontPx).toBe(constOf("FONT_STEP_PX"));
+    expect(MAX_PRINT_FORMAT_STEPS).toBe(constOf("MAX_FORMAT_STEPS"));
   });
 });

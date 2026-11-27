@@ -240,6 +240,42 @@ export function useWorkspaceExportShare(opts: UseWorkspaceExportShareOptions) {
    */
   const printFormatRef = useRef<PrintFormatAdjustment>(NO_PRINT_FORMAT_ADJUSTMENT);
 
+// ─── Preview typography: which report, and its ± steps ─────────────────────
+// Derived HERE, above `buildClientPreviewHtml` and the export callbacks, for one
+// reason: the fallback preview is a `useCallback`, so a size it cannot LIST in a
+// dependency array is a size that never redraws. That is the same defect this
+// module exists to close, in the degraded path — the button moved, the document
+// did not. `linkedReportId` travels with it because `formatReportKey` needs it.
+const linkedReportId = useMemo(() => {
+  const row = workflow.currentRow as { reportId?: number | null } | null | undefined;
+  const draft = existingDraft as { finalReportId?: number | null } | null | undefined;
+  return draft?.finalReportId ?? row?.reportId ?? null;
+}, [workflow.currentRow, existingDraft]);
+linkedReportIdRef.current = linkedReportId;
+
+/** The report the typography adjustment belongs to: its row, else the draft, else the study. */
+const printFormatKey = formatReportKey({ linkedReportId, draftId, studyId });
+const printFormat = adjustmentForReport(printFormatKey, printFormatStore);
+printFormatRef.current = printFormat;
+const stepPrintFormat = useCallback((field: FormatField, delta: number) => {
+  if (!printFormatKey) return;
+  setPrintFormatStore({
+    key: printFormatKey,
+    adjustment: adjustPrintFormat(adjustmentForReport(printFormatKey, printFormatStore), field, delta),
+  });
+}, [printFormatKey, printFormatStore]);
+
+/** The size picker's write: the same field, set to the step it shows rather than
+ *  nudged by one. One pathway means one stored shape, so every door — and the size
+ *  frozen at sign time — reads either control's choice identically. */
+const setPrintFormat = useCallback((field: FormatField, value: number) => {
+  if (!printFormatKey) return;
+  setPrintFormatStore({
+    key: printFormatKey,
+    adjustment: setPrintFormatStep(adjustmentForReport(printFormatKey, printFormatStore), field, value),
+  });
+}, [printFormatKey, printFormatStore]);
+
 // ─── Word/PDF export (legacy layout path + Classic/Premium) ────────────────
 const { data: presentationTemplates } = useQuery<PresentationTemplatesPayload>({
   queryKey: ["presentation-templates"],
@@ -377,6 +413,7 @@ const buildClientPreviewHtml = useCallback(
       imageRefs,
       headingCase,
       sectionSpacing,
+      printFormat,
       impressionStyle,
       signerLine,
       findingsProvenance,
@@ -390,7 +427,7 @@ const buildClientPreviewHtml = useCallback(
   [
     canonicalDemography, studyNameForExport, techniqueText, clinicalHistoryText,
     findingsText, impressionText, recommendationText, imageRefs,
-    headingCase, sectionSpacing, impressionStyle, signerLine, reportLayout,
+    headingCase, sectionSpacing, printFormat, impressionStyle, signerLine, reportLayout,
     useStructured, findingsMap, findingsProvenance, impressionProvenance,
   ],
 );
@@ -967,36 +1004,11 @@ const handleSaveTeachingCase = useCallback(async () => {
   } catch (err) { toast({ title: "Teaching case save failed", description: err instanceof Error ? err.message : "Unknown error", variant: "destructive" }); }
 }, [studyId, toast, workflow.currentRow]);
 
-// ─── Verify / countersign (legacy D9) — additive; does not replace Finalize ─
-const linkedReportId = useMemo(() => {
-  const row = workflow.currentRow as { reportId?: number | null } | null | undefined;
-  const draft = existingDraft as { finalReportId?: number | null } | null | undefined;
-  return draft?.finalReportId ?? row?.reportId ?? null;
-}, [workflow.currentRow, existingDraft]);
-linkedReportIdRef.current = linkedReportId;
-
-/** The report the typography adjustment belongs to: its row, else the draft, else the study. */
-const printFormatKey = formatReportKey({ linkedReportId, draftId, studyId });
-const printFormat = adjustmentForReport(printFormatKey, printFormatStore);
-printFormatRef.current = printFormat;
-const stepPrintFormat = useCallback((field: FormatField, delta: number) => {
-  if (!printFormatKey) return;
-  setPrintFormatStore({
-    key: printFormatKey,
-    adjustment: adjustPrintFormat(adjustmentForReport(printFormatKey, printFormatStore), field, delta),
-  });
-}, [printFormatKey, printFormatStore]);
-
-/** The size picker's write: the same field, set to the step it shows rather than
- *  nudged by one. One pathway means one stored shape, so every door — and the size
- *  frozen at sign time — reads either control's choice identically. */
-const setPrintFormat = useCallback((field: FormatField, value: number) => {
-  if (!printFormatKey) return;
-  setPrintFormatStore({
-    key: printFormatKey,
-    adjustment: setPrintFormatStep(adjustmentForReport(printFormatKey, printFormatStore), field, value),
-  });
-}, [printFormatKey, printFormatStore]);
+// The report this workspace is on (`linkedReportId`) and its typography
+// adjustment (`printFormat`, `stepPrintFormat`, `setPrintFormat`) are derived
+// above `buildClientPreviewHtml`, not here — that builder has to LIST the
+// adjustment in its dependency array or a Font press cannot redraw the
+// fallback. See the block under "── Preview typography ──" near the top.
 
 // ─── Report share (WhatsApp) — dialog with phone + verify-then-send ─────────
 const handleShare = useCallback(() => {
@@ -1012,6 +1024,7 @@ const handleShare = useCallback(() => {
   setWhatsappShareOpen(true);
 }, [toast]);
 
+// ─── Verify / countersign (legacy D9) — additive; does not replace Finalize ─
 const { data: finalReport } = useQuery<{
   id?: number;
   signedByName?: string | null;
