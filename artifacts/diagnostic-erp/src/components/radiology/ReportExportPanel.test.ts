@@ -47,6 +47,15 @@ function iframeHtml(node: unknown): string | undefined {
 beforeEach(() => vi.stubGlobal("React", React));
 afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
+// The panel now mounts two queries: the preview HTML and, beside the Font
+// picker, the server's page count. `useQuery` is mocked wholesale here, so the
+// mock has to pick the preview's options by key — taking the last call handed
+// the observer the page-count query and the iframe never filled.
+const PREVIEW_QUERY_KEY = "report-export-server-preview";
+const isPreviewQuery = (query: { queryKey?: readonly unknown[] }) =>
+  query.queryKey?.[0] === PREVIEW_QUERY_KEY;
+const OTHER_QUERY_RESULT = { data: undefined, isFetching: false, error: null, refetch: noop };
+
 describe("premium preview image changes", () => {
   it("refreshes the mounted query and iframe for caption, addition, inclusion, order and deletion", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -54,6 +63,7 @@ describe("premium preview image changes", () => {
     let observer: QueryObserver<string> | undefined;
     let current = props();
     mocks.query.mockImplementation((next) => {
+      if (!isPreviewQuery(next)) return OTHER_QUERY_RESULT;
       options = next;
       return observer?.getCurrentResult() ?? { data: undefined, isFetching: false, refetch: noop };
     });
@@ -90,7 +100,11 @@ describe("premium preview image changes", () => {
 
   it("keys live picker captions but ignores mutable frozen rows for signed artifacts", () => {
     let options: QueryObserverOptions<string>;
-    mocks.query.mockImplementation((next) => { options = next; return { data: "", isFetching: false, refetch: noop }; });
+    mocks.query.mockImplementation((next) => {
+      if (!isPreviewQuery(next)) return OTHER_QUERY_RESULT;
+      options = next;
+      return { data: "", isFetching: false, refetch: noop };
+    });
     const current = { ...props(), linkedReportId: 99 };
     ReportExportPanel(current);
     const signedKey = options!.queryKey;
@@ -101,6 +115,29 @@ describe("premium preview image changes", () => {
     const originalKey = options!.queryKey;
     ReportExportPanel({ ...props(), imageRefs: [{ ...ref, caption: "Corrected" } as any] });
     expect(options!.queryKey).not.toEqual(originalKey);
+  });
+});
+
+describe("the page-count query beside Font", () => {
+  it("rides the preview's own identity, stays shut with the drawer, and never retries", () => {
+    const byKey: Record<string, QueryObserverOptions<unknown>> = {};
+    mocks.query.mockImplementation((next) => {
+      byKey[String(next.queryKey[0])] = next;
+      return { data: undefined, isFetching: false, error: null, refetch: noop };
+    });
+    ReportExportPanel(props());
+    const preview = byKey["report-export-server-preview"];
+    const count = byKey["report-export-page-count"];
+    expect(preview, "the preview query stopped mounting").toBeTruthy();
+    expect(count, "the panel no longer asks for a page count").toBeTruthy();
+    // The count is an answer about the page on the screen, so it must go stale on
+    // exactly the preview's terms — its URL plus every debounce/image member.
+    expect(String(count!.queryKey[1])).toContain("pageCount=1");
+    expect(count!.queryKey.slice(2)).toEqual(preview!.queryKey.slice(2));
+    // Each answer costs the server a Chromium render beside the clinic's PACS, so
+    // a shut drawer asks nothing and a refusal is reported, not replayed.
+    expect(count!.enabled).toBe(false);
+    expect(count!.retry).toBe(0);
   });
 });
 
