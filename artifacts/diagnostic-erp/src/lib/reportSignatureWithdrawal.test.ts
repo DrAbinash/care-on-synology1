@@ -249,15 +249,17 @@ describe("the server contract the client gate claims to mirror", () => {
     const route = withdrawRoute();
     expect(route).toContain('if (existing.status === "verified" || existing.status === "delivered") {');
     // The same two statuses, in the same order, in the client gate — so one
-    // cannot widen without the test noticing.
-    expect(LIB).toContain('if (row.status === "verified" || row.status === "delivered") return false;');
+    // cannot widen without the test noticing. The gate answers with the refusal
+    // code now, because the reporting workspace has to explain a missing button
+    // rather than only hide it; `canWithdrawSignature` asks that same function.
+    expect(LIB).toContain('if (row.status === "verified" || row.status === "delivered") return "already_verified";');
   });
 
   it("counts pending_verification as signed, which is why the gate accepts it", () => {
     expect(SIGNED_GUARD).toContain(
       'export const SIGNED_REPORT_STATUSES = ["pending_verification", "verified", "delivered"] as const;',
     );
-    expect(LIB).toContain('return row.signedAt != null || row.status === "pending_verification";');
+    expect(LIB).toContain('return row.signedAt != null || row.status === "pending_verification"');
   });
 
   it("really does answer in-transaction refusals with `detail`, not `message`", () => {

@@ -52,6 +52,7 @@ import {
   type PrintFormatAdjustment,
 } from "@/lib/reportPrintFormat";
 import { useWorkspace } from "@/lib/zai-workspace/store";
+import { useSignatureReopen } from "@/hooks/radiology-workspace/useSignatureReopen";
 import { readWorkspaceClinicalTexts } from "@/lib/zai-workspace/workspaceClinicalTexts";
 import { detectCriticalFindings } from "@/lib/criticalResults";
 import { criticalCommsEnabled } from "@/lib/criticalResultCommsFlag";
@@ -994,7 +995,7 @@ const { data: finalReport } = useQuery<{
   signedAt?: string | Date | null;
   structuredJson?: { audit?: { signature?: { state?: string } } } | null;
   status?: string | null;
-  lifecycle?: { state?: string; superseded?: boolean };
+  lifecycle?: { state?: string; structuredSigned?: boolean; superseded?: boolean };
   version?: { superseded?: boolean };
 }>({
   queryKey: ["workspace-final-report", linkedReportId],
@@ -1051,6 +1052,26 @@ unsignedDraftRef.current = signedReport.state !== "signed";
  * exactly like a broken feature.
  */
 const printFormatLocked = signedReport.state === "signed";
+
+/**
+ * The way back from a signature, offered in the same chip that says the report
+ * is locked. Reads the row's own witnesses through `reopenControl`, and
+ * withdraws through the audited route — see `lib/signatureReopen.ts`.
+ */
+const signatureReopen = useSignatureReopen({
+  reportId: linkedReportId,
+  report: finalReport
+    ? {
+        status: finalReport.status ?? null,
+        signedAt: finalReport.signedAt ?? null,
+        signedByName: finalReport.signedByName ?? null,
+        structuredJson: finalReport.structuredJson ?? null,
+        structuredSigned: finalReport.lifecycle?.structuredSigned,
+      }
+    : null,
+  qc,
+  toast,
+});
 
 const verifyGate = useMemo(
   () => canVerifyReport(
@@ -1123,6 +1144,7 @@ verifyActionRef.current = () => {
     linkedReportIdRef,
     finalReport,
     signedReport,
+    signatureReopen,
     /**
      * E-10 — paper copies the SERVER has already recorded for this report
      * (report_shares rows with channel "print" — one is logged on every
