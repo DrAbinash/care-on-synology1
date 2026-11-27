@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import sharp from "sharp";
 import { chromium } from "playwright";
+import { pdfPageCount } from "./htmlToPdf";
 import {
   renderReportDocument,
   resolvePresentationTemplate,
@@ -96,14 +97,6 @@ function measureRailPlate(): RailPlate {
     headingBg: bg(".image-panel-side .image-panel-heading"),
     gridBg: bg(".image-panel-side .image-grid"),
   };
-}
-
-function pdfPageCount(buf: Buffer): number {
-  const text = buf.toString("latin1");
-  const counts = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,120}\/Count\s+(\d+)/g)]
-    .map((m) => Number(m[1]))
-    .filter((n) => Number.isFinite(n));
-  return counts.length ? Math.max(...counts) : 0;
 }
 
 async function brainJpeg(): Promise<string> {

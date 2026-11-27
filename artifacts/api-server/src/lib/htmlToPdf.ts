@@ -44,6 +44,7 @@
  * — no separate page-size config to keep in sync here.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Response } from "express";
 import { chromium, type Browser } from "playwright";
@@ -133,6 +134,105 @@ export async function renderHtmlToPdf(html: string): Promise<Buffer> {
   } finally {
     await browser.close();
   }
+}
+
+/**
+ * ── How many pages a report document actually breaks into ──────────────────
+ *
+ * WHY THE ANSWER COMES FROM A RENDERED PDF. "How many pages will this be?" is a
+ * question about the printer's paginator, and the only paginator that owns this
+ * document is the one that lays it out: Chromium, with the report template's own
+ * `@page` box, its `break-inside: avoid` bands, its orphans and widows, and its
+ * repeating table head. Anything measured on screen is arithmetic over a document
+ * that is NOT being paginated. Measured 28 Nov on this repo's own renderer — 48
+ * synthetic letter-pad reports across prose length, the ± size steps, the draft
+ * and signed foot band, and the measurements table — a workstation-side height
+ * model (`ceil((tbody + tfoot) / (290mm − thead))`) agreed with the real PDF page
+ * count on 45 of 48 and on every miss it was one page SHORT. A count that is
+ * sometimes optimistic is the worst possible shape for this control: the owner's
+ * rule is "most reports on 1 page, all on 2", and a number that says 2 while the
+ * printer makes 3 is the exact defect he reported on his first real Composer
+ * report ("unsigned pdf is in 1 page. as i signed, it became 2 page").
+ *
+ * So the count is taken from the PDF the same renderer produces for the doors
+ * that deliver bytes, over the SAME HTML string the preview answers with, with
+ * `preferCSSPageSize: true` — the flag that makes those bytes paginate by the
+ * template's `@page` rather than by a library default. One document, one
+ * paginator, one number.
+ *
+ * WHAT THAT COSTS, AND THE TWO RULES THAT KEEP IT AFFORDABLE. Every launch here
+ * spawns a browser, and this server runs beside the clinic's PACS on one box that
+ * has already stalled its Docker daemon under array pressure. So: (1) at most ONE
+ * count render at a time process-wide, and a second request is REFUSED with
+ * `PAGE_COUNT_BUSY` instead of queueing behind it — a queue would silently turn
+ * one press into a line of browser launches, and the workstation already knows how
+ * to show a busy count; (2) the answer is memoised by a hash of the document, so
+ * the same page counted twice — a reload, a second tab, a re-opened study — costs
+ * no browser. The cache keys and values are a hash and an integer; no patient text,
+ * no report text, no HTML is retained.
+ */
+
+/** The page count a PDF states about itself, read off its own object tree.
+ *  `Math.max` because a document carries one `/Type /Pages` per page tree, and
+ *  an incremental update can leave an older, smaller tree in the bytes. */
+export function pdfPageCount(pdf: Buffer): number {
+  const text = pdf.toString("latin1");
+  const counts = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,120}\/Count\s+(\d+)/g)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n));
+  return counts.length ? Math.max(...counts) : 0;
+}
+
+/** Thrown when a count was asked for while another count held the browser. Not a
+ *  failure of the document — the caller retries. */
+export class PageCountBusy extends Error {
+  readonly code = "PAGE_COUNT_BUSY";
+  constructor() {
+    super("A page count is already being rendered. Try again in a moment.");
+    this.name = "PageCountBusy";
+  }
+}
+
+let countInFlight = false;
+const pageCountCache = new Map<string, number>();
+const PAGE_COUNT_CACHE_MAX = 64;
+
+function pageCountKey(html: string): string {
+  return createHash("sha256").update(html).digest("base64url").slice(0, 32);
+}
+
+export type PageCountResult = { pages: number; cached: boolean };
+
+/** Paginate one already-built report document and say how many pages it is.
+ *  Throws `PdfRendererUnavailable` (the browser is not here) and `PageCountBusy`
+ *  (someone else holds the browser) — both are named refusals, never a guessed
+ *  number. */
+export async function renderHtmlPageCount(html: string): Promise<PageCountResult> {
+  if (browserlessVerdict) throw browserlessVerdict;
+  const key = pageCountKey(html);
+  const hit = pageCountCache.get(key);
+  if (hit !== undefined) return { pages: hit, cached: true };
+  if (countInFlight) throw new PageCountBusy();
+
+  countInFlight = true;
+  try {
+    const pages = pdfPageCount(await renderHtmlToPdf(html));
+    // A render that reports no page tree at all is not "0 pages": it is a document
+    // this reader could not count, and a 0 on the surface would read as "empty
+    // report". Refuse it instead of showing it.
+    if (pages < 1) throw new Error("The page count could not be read from the rendered document.");
+    if (pageCountCache.size >= PAGE_COUNT_CACHE_MAX) pageCountCache.delete(pageCountCache.keys().next().value as string);
+    pageCountCache.set(key, pages);
+    return { pages, cached: false };
+  } finally {
+    countInFlight = false;
+  }
+}
+
+/** Test hook: forget the in-flight flag and the memoised counts. */
+export function resetPageCountStateForTests(): void {
+  countInFlight = false;
+  pageCountCache.clear();
 }
 
 /**

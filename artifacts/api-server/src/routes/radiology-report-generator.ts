@@ -154,6 +154,11 @@ import {
 // neither app owns (`lib/report-quality/src/reportingScope.ts`).
 import { reportedScopeNote } from "@workspace/report-quality";
 import {
+  PageCountBusy,
+  renderHtmlPageCount,
+  respondPdfRendererUnavailable,
+} from "../lib/htmlToPdf";
+import {
   checkDraftStructuredJsonDrift,
   scanDraftsForStructuredJsonDrift,
 } from "../lib/radiologyStructuredJsonDrift";
@@ -2893,9 +2898,46 @@ radiologyReportGeneratorRouter.get("/drafts/:id/print-preview", async (req: Requ
     customCss += buildReportSurfaceCss(template, instStyle, undefined, parseReportFormatNudge(req.query));
   }
 
+  const html = renderReportDocument(model, template, { customCss });
+
+  // The page-count door — the same URL the panel already paints its preview
+  // from, with `pageCount=1` on it, so the number answers about THIS document:
+  // the same prose, the same template, the same Style row, the same frozen ±
+  // steps, the same key images the renderer resolved for this draft. Counting a
+  // second copy built from separately-read settings would put the readout and
+  // the page on different documents and the number would be a coincidence.
+  //
+  // A draft is counted as a draft. The signature block is not on a draft page
+  // (and a draft may not be rendered "as if signed" to guess at one: see
+  // `draftPreviewNamesNoSigner.request.test.ts`), so the surface says plainly
+  // that this is the draft's own length rather than a prediction of the signed
+  // copy's.
+  if (req.query.pageCount === "1") {
+    try {
+      const { pages, cached } = await renderHtmlPageCount(html);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        pages,
+        cached,
+        // The workstation may be showing more images than this render could
+        // resolve; the surface names that difference instead of printing a
+        // number for a document that is not the one on screen.
+        keyImageCount: keyImages.length,
+      });
+    } catch (err) {
+      if (respondPdfRendererUnavailable(res, err)) return;
+      if (err instanceof PageCountBusy) {
+        res.status(409).json({ error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
-  res.send(renderReportDocument(model, template, { customCss }));
+  res.send(html);
 });
 
 // POST /key-images — multipart upload (VIEWPORT_CAPTURE | UPLOAD | …)
