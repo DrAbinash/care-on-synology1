@@ -35,7 +35,12 @@ import { sendReportEmail } from "../email";
 import { requireStaffAuth, FULL_ACCESS_ROLES, type StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { hookConsumeOnReportVerified } from "../lib/inventoryConsumption";
 import { nextDocumentCounter } from "../lib/documentNumberCounters";
-import { renderHtmlToPdf, respondPdfRendererUnavailable } from "../lib/htmlToPdf";
+import {
+  PageCountBusy,
+  renderHtmlPageCount,
+  renderHtmlToPdf,
+  respondPdfRendererUnavailable,
+} from "../lib/htmlToPdf";
 import { convertPdfToPdfA, ghostscriptBin } from "../lib/pdfArchive";
 import {
   buildSpinalCanalApTableHtml,
@@ -4410,6 +4415,22 @@ patientReportsRouter.get("/:id/print", async (req, res) => {
   // WITHOUT delivery bookkeeping (no share log, no delivered stamp, no
   // delivery audit) and without the auto-print script. Presentation only.
   const previewOnly = req.query.preview === "true";
+  // The page-count door. The panel asks the SAME URL it just painted, so the
+  // number below is of the document on screen — not of a second copy assembled
+  // here with its own choices about size and images.
+  //
+  // Refused BEFORE the artifact is built unless this is a preview: a count is a
+  // question, and a caller that asks it of the real print door would otherwise
+  // get JSON back from a request that was supposed to print, share and mark the
+  // report delivered. Saying so is the only honest answer there is.
+  const pageCountAsked = req.query.pageCount === "1";
+  if (pageCountAsked && !previewOnly) {
+    res.status(400).json({
+      error: "A page count never prints, shares or delivers a report. Ask it of the preview (preview=true).",
+      code: "PAGE_COUNT_PREVIEW_ONLY",
+    });
+    return;
+  }
   const artifact = await buildReportArtifact(id, {
     autoPrint: !previewOnly, useUpdatedStyle, surface: previewOnly ? "print_preview" : "print", versionMode: explicitVersionParam(req),
     templateId: explicitTemplateParam(req),
@@ -4417,6 +4438,25 @@ patientReportsRouter.get("/:id/print", async (req, res) => {
   });
   if (!artifact) {
     res.status(404).send("Report not found");
+    return;
+  }
+  if (pageCountAsked) {
+    // Nothing after this point runs: no share row, no delivered stamp, no
+    // delivery audit, no auto-print script. The count renders bytes into a
+    // browser and throws the bytes away; the report's delivery state is exactly
+    // what it was before the question was asked.
+    try {
+      const { pages, cached } = await renderHtmlPageCount(artifact.html);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ pages, cached });
+    } catch (err) {
+      if (respondPdfRendererUnavailable(res, err)) return;
+      if (err instanceof PageCountBusy) {
+        res.status(409).json({ error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
     return;
   }
   const servedId = artifact.version.resolvedReportId;

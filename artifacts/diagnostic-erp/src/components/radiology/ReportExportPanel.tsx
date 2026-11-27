@@ -34,6 +34,14 @@ import {
   type PrintFormatAdjustment,
 } from "@/lib/reportPrintFormat";
 import { loadPrintSettings } from "@/lib/reportPdfGenerator";
+import {
+  countPaintedKeyImages,
+  describePageCount,
+  pageCountQueryUrl,
+  type PageCountAnswer,
+  type PageCountReadout,
+  type PageCountTone,
+} from "@/lib/reportPageCount";
 import { readWordPaper, writeWordPaper, type WordPaper } from "@/lib/wordPaperPreference";
 
 /**
@@ -336,6 +344,39 @@ export function FormatSizePicker({
   );
 }
 
+/**
+ * The pages this document will print on, beside the control that changes it.
+ *
+ * The words come from `describePageCount`, the only place allowed to decide what
+ * the number means; this is the colour and the tooltip. One page in green is the
+ * clinic's goal, two in amber is inside its rule, three or more in red is the rule
+ * broken, and a refusal says so in the server's own named reason instead of
+ * leaving the field blank next to a stepper he would then have to press blind.
+ */
+const PAGE_COUNT_TONE_CLASS: Record<PageCountTone, string> = {
+  fits: "border-emerald-300 bg-emerald-50 text-emerald-800",
+  tight: "border-amber-300 bg-amber-50 text-amber-900",
+  over: "border-rose-300 bg-rose-50 text-rose-900 font-semibold",
+  pending: "border-slate-200 bg-slate-50 text-slate-500",
+  refused: "border-slate-300 bg-slate-100 text-slate-700",
+};
+
+export function PageCountChip({ readout }: { readout: PageCountReadout | null }) {
+  if (!readout) return null;
+  return (
+    <span
+      role="status"
+      aria-live="polite"
+      title={readout.detail}
+      data-testid="report-page-count"
+      data-tone={readout.tone}
+      className={`inline-flex h-6 items-center rounded border px-1.5 text-[10px] leading-none tabular-nums ${PAGE_COUNT_TONE_CLASS[readout.tone]}`}
+    >
+      {readout.label}
+    </span>
+  );
+}
+
 export default function ReportExportPanel({
   draftId,
   linkedReportId,
@@ -553,6 +594,53 @@ export default function ReportExportPanel({
 
   const showServerLayout = !!serverPreviewUrl;
   const displayHtml = showServerLayout && serverHtml ? serverHtml : previewHtml;
+
+  // The page-count readout beside `Font`. It is the preview URL the pane just
+  // painted from with `pageCount=1` on it, so the number and the page are the
+  // same document — same prose, same Style row, same frozen ± steps, same images
+  // the server could resolve.
+  //
+  // Only while the layout drawer is open, and `retry: 0`: every answer costs the
+  // server a Chromium render beside the clinic's PACS on one box, so a shut
+  // drawer asks nothing and a refused count is reported rather than replayed.
+  // The keys are the preview's own, so the count re-measures exactly when the
+  // page it describes changes and not on every keystroke.
+  const pageCountUrl = useMemo(() => pageCountQueryUrl(serverPreviewUrl), [serverPreviewUrl]);
+  const {
+    data: pageCountAnswer,
+    isFetching: pageCountFetching,
+    error: pageCountError,
+  } = useQuery<PageCountAnswer>({
+    queryKey: [
+      "report-export-page-count",
+      pageCountUrl,
+      previewRefresh,
+      imageRefs,
+      linkedReportId ? null : frozenKeyImages,
+      debouncedLivePrintBodyHtml,
+      debouncedFindingsText,
+      debouncedImpressionText,
+      debouncedDemographyKey,
+    ],
+    queryFn: async () => {
+      // Same order as the preview: save first, then measure, so the server is
+      // counting the words on the screen rather than the last saved copy.
+      await onEnsureDraftSaved?.();
+      return await api.get<PageCountAnswer>(pageCountUrl!);
+    },
+    enabled: open && !!pageCountUrl,
+    staleTime: 15_000,
+    retry: 0,
+  });
+
+  const pageCountReadout = describePageCount({
+    answer: pageCountAnswer ?? null,
+    subject: linkedReportSigned === true ? "signed" : "draft",
+    serverBacked: showServerLayout,
+    counting: pageCountFetching || (!pageCountAnswer && !pageCountError),
+    error: pageCountError,
+    visibleKeyImageCount: countPaintedKeyImages(displayHtml),
+  });
 
   useEffect(() => {
     setDocHeightPx(MIN_PREVIEW_PAGE_PX);
@@ -823,6 +911,9 @@ export default function ReportExportPanel({
                 onChoose={(value) => onPrintFormatSet?.("fontSize", value)}
                 testId="report-print-format-font"
               />
+              {/* The number that decides whether the step above was worth taking,
+                  measured by the server over the document this pane is showing. */}
+              <PageCountChip readout={pageCountReadout} />
               <FormatStepper
                 label="Spacing"
                 hint="Line and section spacing for this report only, stepped from the clinic's Style setting."

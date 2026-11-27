@@ -22,6 +22,7 @@
 import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { chromium } from "playwright";
+import { pdfPageCount } from "./htmlToPdf";
 import {
   renderReportDocument,
   resolvePresentationTemplate,
@@ -94,14 +95,6 @@ function surfaceCss({ frozen, live, signed }: {
     TEMPLATE, STYLE, {},
     effectiveFormatNudge({ frozenFormat: frozen ?? null, isSigned: signed, liveFormat: live ?? null }),
   );
-}
-
-function pdfPageCount(buf: Buffer): number {
-  const text = buf.toString("latin1");
-  const counts = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,120}\/Count\s+(\d+)/g)]
-    .map((m) => Number(m[1]))
-    .filter((n) => Number.isFinite(n));
-  return counts.length ? Math.max(...counts) : 0;
 }
 
 describe("the size a signature carries with it", () => {

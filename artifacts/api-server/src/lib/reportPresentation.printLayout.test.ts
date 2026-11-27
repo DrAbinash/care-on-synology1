@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import sharp from "sharp";
 import { chromium } from "playwright";
+import { pdfPageCount } from "./htmlToPdf";
 import { detectContentBoundingBox, suggestFramingFromBox } from "./imageFraming";
 import {
   renderReportDocument,
@@ -97,14 +98,6 @@ function measureCaptions(): CaptionRow[] {
     out.push({ text: el.innerText.trim(), height: el.getBoundingClientRect().height });
   }
   return out;
-}
-
-function pdfPageCount(buf: Buffer): number {
-  const text = buf.toString("latin1");
-  const counts = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,120}\/Count\s+(\d+)/g)]
-    .map((m) => Number(m[1]))
-    .filter((n) => Number.isFinite(n));
-  return counts.length ? Math.max(...counts) : 0;
 }
 
 async function mriLikeJpeg(): Promise<string> {

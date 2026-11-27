@@ -23,6 +23,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { chromium } from "playwright";
+import { pdfPageCount } from "./htmlToPdf";
 import {
   renderReportDocument,
   resolvePresentationTemplate,
@@ -201,14 +202,6 @@ function addStructuralNewlines(): number {
     n++;
   }
   return n;
-}
-
-function pdfPageCount(buf: Buffer): number {
-  const text = buf.toString("latin1");
-  const counts = [...text.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,120}\/Count\s+(\d+)/g)]
-    .map((m) => Number(m[1]))
-    .filter((n) => Number.isFinite(n));
-  return counts.length ? Math.max(...counts) : 0;
 }
 
 /** A body long enough that the saved paper has to show up as a page: eighteen
