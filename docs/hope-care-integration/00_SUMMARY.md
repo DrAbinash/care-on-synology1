@@ -41,9 +41,13 @@ A `feature_flags` row `ff_hope_care_referrals` (default OFF) gates the backend w
 
 ## 3. API / event contracts
 
-Versioned v1.0 — full detail in `03_API_CONTRACT.md`. Inbound
+Versioned v1.1 — full detail in `03_API_CONTRACT.md`. Inbound
 `/api/integration/v1/diagnostic-referrals` (create/read/update/cancel/acknowledge,
-partner-key auth, idempotent). Outbound signed callbacks: `diagnostic_referral.received`,
+partner-key auth, idempotent). Since 1.1 the sender may declare
+`source.orderedItemCount`; CARE records it, and when the received item rows do not
+agree it writes `referral.item_count_mismatch` and flags the ack — **it never rejects
+the referral for this**, because a missing test is a patient-safety problem that a
+refusal makes worse. Outbound signed callbacks: `diagnostic_referral.received`,
 `diagnostic_order.created`, `diagnostic_referral.cancelled`,
 `diagnostic_report.finalised`, `diagnostic_result.critical` (more reserved). Every
 event carries id, version, idempotency key, timestamp, source/destination org,
@@ -189,10 +193,25 @@ curl -XPOST $CARE/api/integration/v1/diagnostic-referrals -H "Authorization: Bea
   (event types reserved) but Phase 2.
 * End-to-end DB integration tests require a provisioned Postgres (not available in this
   sandbox); the logic is covered by 50 unit tests + the manual sequence above.
-* The inbox `map-test` action persists mappings but a dedicated bulk mapping-admin UI
-  is minimal (API is complete).
+* The inbox `map-test` action and the admin "names CARE could not price" panel now
+  map the referral in front of the staff member **and** seed the catalogue in one
+  press, so the next referral with that wording resolves by itself. What is still
+  missing is bulk import (a CSV of source-name → CARE-test pairs).
 
-## 11. Shipped clinical follow-ons (finance still separate)
+## 11. Staff-admin surfaces (behind `requireStaffAuth`; `/api/hope-referrals/*` adds
+`requireStaffPermission("/hope-referrals")` and the `/api/integration/admin/*` rows add
+`requireAdminRole`, per `routes/index.ts:420,424` — none take a partner key)
+
+| Route | Where it is used | What it settles |
+| --- | --- | --- |
+| `GET /api/hope-referrals/catalogue?q=` | inbox picker + connection screen | one search over ACTIVE CARE tests **and** packages, shared by both screens so they cannot drift; packages carry `testCount` over active members, which is what the order actually gets |
+| `POST /api/hope-referrals/:id/map-test` | inbox | maps this referral's line; with `persistMapping: true` it also seeds the catalogue, idempotently, and answers `persisted` so the desk knows whether the next referral will resolve by itself |
+| `GET /api/integration/admin/unmapped-items` | connection screen | the names CARE could not price, grouped, with counts and any ACTIVE/draft mapping that already exists for them — the panel that used to read "Nothing pending" |
+| `POST /api/integration/admin/unmapped-items/resolve` | connection screen | confirm a target once and backfill it onto every still-unmapped **open** line; CANCELLED/EXPIRED/DELIVERED referrals are never rewritten |
+| `GET /api/integration/admin/callback-probe[?partnerId=]` | "Test connection to Hope" | asks the address CARE really delivers to (via `deliveryConfigFor`, so an env override is probed, not the stale column). Unsigned GET with no URL argument: a 404/405 means REACHABLE, and nothing here can ever be reported as "Hope accepted the report" |
+| `POST /api/integration/admin/outbox/:id/retry` | dead-letter rows | re-queues and returns the previous failure classified (`errorHelp`), so the toast can say whether pressing it could possibly help |
+
+## 12. Shipped clinical follow-ons (finance still separate)
 
 Later work (still **no** shared books / PAN / roles SSO):
 
@@ -207,7 +226,7 @@ Later work (still **no** shared books / PAN / roles SSO):
 cross-entity finance/MIS merges (never — Hope Hospital, Hope Medicals, Care
 remain three separate PANs).
 
-## 12. Event compatibility, as measured (I12-F)
+## 13. Event compatibility, as measured (I12-F)
 
 `07_EVENT_COMPATIBILITY_VERIFICATION.md` is the operational counterpart to this delivery
 summary: what CARE emits today (11 types, 7 files), what the merged HOPE build can interpret
