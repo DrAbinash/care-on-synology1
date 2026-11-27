@@ -28,6 +28,15 @@
 #   3. The database is never part of a deploy. This script never names the `db`
 #      service, never passes `-v` or `down`, and proves afterwards that care-db is
 #      the same container on the same volume it started with.
+#   3b. The pins it declares are checked against the addresses the running
+#      containers actually hold, before the checkout moves. An outage recovery that
+#      recreates a container without compose never applies those pins: measured
+#      2026-11-26, care-db and care-redis came back on each other's addresses while
+#      every container reported healthy, so the api was dialling Redis on 5432 and
+#      Postgres on 6379. This script still never starts the `db` service — it asks
+#      what address each one holds, and stops the deploy when a peer is dialling a
+#      different one, because recreating api and web (the only two this script
+#      touches) can never move them back.
 #   4. Whether migrations are pending is answered by the migration script itself
 #      (`care-db-patch-v2 --check`), not by a second guess in bash: same journal,
 #      same directory, same two ledgers, same verdict. When nothing is pending the
@@ -109,6 +118,10 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 API_CONTAINER="care-api"
 WEB_CONTAINER="care-web"
 DB_CONTAINER="care-db"
+# care-redis is named here because the pin check below has to ask it what address
+# it holds, and because its absence from this list is part of why the 26 Nov
+# drift went unseen: nothing in this script ever referenced the cache container.
+REDIS_CONTAINER="care-redis"
 MIGRATE_CONTAINER="care-db-patch-v2"
 
 # Time the ERP gets, after the containers are recreated, to answer for real.
@@ -842,6 +855,115 @@ static_addressing_preflight() {
   return 0
 }
 
+# ── Pinned-address drift ────────────────────────────────────────────────────
+# The gate above asks whether the engine is WILLING to hand out a pinned address.
+# This one asks whether the address that was handed out is still the one its peer
+# is dialling. Those are different failures, and only one of them is silent.
+#
+# Measured on the clinic's box in the small hours of 2026-11-26. care-db and
+# care-redis had come back from an outage through a path that bypassed
+# `docker compose`, so the pins declared in docker-compose.override.yml never
+# reached them (their .NetworkSettings.Networks.IPAMConfig read `null`) and the
+# allocator handed them the reverse of what the override declares: the database
+# sitting on the cache's address and the cache on the database's. care-api had
+# been created WITH the override, so its /etc/hosts still named the pins — which
+# left it dialling Redis on 5432 and Postgres on 6379.
+#
+# What that state looks like on every instrument the clinic already watches:
+# `docker ps` reports all four containers Up (healthy), /erp/ answers 200 because
+# it is a static nginx page, and only /api/healthz says 503 {"db":"unreachable"}.
+# So the first thing a deploy notices was the migration pre-flight failing with
+# "PostgreSQL did not become ready after 60s" — naming a container that had been
+# healthy and ready for 40 minutes, through a probe loop that hides why — and the
+# advice printed under it ("the usual cause is care-db not being healthy yet")
+# pointed at nothing. Naming the real cause took three inspect commands at
+# 03:00 IST. This gate reads the same two facts and prints them side by side.
+#
+# It fails closed on the one thing that can be certain: a name in a container's
+# /etc/hosts whose address the peer does not hold. A hosts file that cannot be
+# read, an entry that is not there (a box with no override has nothing pinned and
+# therefore nothing to drift), a container that does not exist, or an engine that
+# will not answer is a warning and the deploy continues, because "cannot see" is
+# not "unsafe to deploy".
+#
+# And unlike the schema gates a refusal here costs nothing to obey, because no
+# number of deploys fixes it: this script recreates only api and web, so a drifted
+# db/redis pair stays drifted until someone recreates those two. Finding that out
+# before the cutover is the whole point — finding it after costs the clinic its
+# ERP plus a rollback.
+pinned_address_drift() {
+  local drifted="" outside="" name peer hoster hosts="" last_hoster="" want="" have="" ipam
+
+  # name / the container that must hold it / the container that dials it. The
+  # dialler's own hosts file is the expectation rather than this script's opinion:
+  # compose wrote it from `extra_hosts` when that container was created, which is
+  # exactly the half of the promise that a recreate-bypassing recovery cannot move.
+  while read -r name peer hoster; do
+    [ -n "$name" ] || continue
+    if [ "$hoster" != "$last_hoster" ]; then
+      hosts="$(docker exec "$hoster" cat /etc/hosts 2>/dev/null || true)"
+      last_hoster="$hoster"
+    fi
+    if [ -z "$hosts" ]; then
+      warn "Could not read ${hoster}'s /etc/hosts, so the pin check could not ask what it dials \"${name}\"."
+      continue
+    fi
+    want="$(printf '%s\n' "$hosts" | awk -v n="$name" \
+      '{ for (i = 2; i <= NF; i++) if ($i == n) { print $1; exit } }')"
+    if [ -z "$want" ]; then
+      # Not a failure of any kind: with no extra_hosts entry the name resolves
+      # through Docker's DNS, which is how this stack worked before the override.
+      warn "${hoster}'s /etc/hosts has no \"${name}\" entry — nothing is pinned there, so there is nothing to drift."
+      continue
+    fi
+    have="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$peer" 2>/dev/null | head -1 || true)"
+    if [ -z "$have" ]; then
+      warn "Could not read ${peer}'s address, so the pin check could not compare \"${name}\"."
+      continue
+    fi
+    if [ "$want" = "$have" ]; then
+      ok "${name} pinned to ${want} by ${hoster}, and ${peer} holds it"
+      continue
+    fi
+    drifted="${drifted:+${drifted}; }${name}: ${hoster} dials ${want}, ${peer} answers on ${have}"
+    # The tell for WHY: a container compose created with a pin carries that pin in
+    # IPAMConfig. Null means the engine allocated the address, so whatever wrote
+    # these two containers did not read the override.
+    ipam="$(docker inspect -f '{{json .NetworkSettings.Networks}}' "$peer" 2>/dev/null || true)"
+    case "$ipam" in
+      *'"IPAMConfig":null'*|*'"IPAMConfig": null'*) outside="${outside:+$outside, }${peer}" ;;
+    esac
+  done <<EOF
+db    ${DB_CONTAINER}    ${API_CONTAINER}
+redis ${REDIS_CONTAINER} ${API_CONTAINER}
+EOF
+
+  [ -n "$drifted" ] || return 0
+
+  local cause=""
+  if [ -n "$outside" ]; then
+    cause="${outside} carry no IPAMConfig entry, which means docker compose did not create them, so the pin in docker-compose.override.yml never reached them."
+  fi
+  if [ "$REHEARSE" = 1 ]; then
+    warn "A real run would STOP right here: a pinned address has drifted, so the ERP is dialling the wrong container."
+    printf '     %s\n' "$drifted"
+    [ -z "$cause" ] || printf '     %s\n' "$cause"
+    return 0
+  fi
+  die "A pinned address has drifted, so ${API_CONTAINER} is dialling the wrong container." \
+    "$drifted" \
+    "$cause" \
+    "Deploying cannot fix this: this script recreates only ${API_CONTAINER} and ${WEB_CONTAINER}, so no run of it — however many times — moves the other two back onto their pins." \
+    "Nothing has been deployed: the clinic still runs ${RUNNING_DESC}." \
+    "To heal it (measured on this box 2026-11-26: under a minute, and the api recovers without a restart):" \
+    "  mkdir -p /tmp/care-deploy.lock" \
+    "  docker stop -t 20 ${DB_CONTAINER} ${REDIS_CONTAINER} && docker rm ${DB_CONTAINER} ${REDIS_CONTAINER}" \
+    "  docker compose -p ${PROJECT_NAME} up -d --no-deps db" \
+    "  docker compose -p ${PROJECT_NAME} up -d --no-deps redis" \
+    "  rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock" \
+    "Stop BOTH before starting either: recreating one alone asks the engine to give the database the address the cache still holds, and that is refused. Then run this again — the line above turns green."
+}
+
 # Stamp the commit being deployed into .env, so the build that follows bakes the
 # right value. GIT_COMMIT is a *build* argument (compose `args:` → Dockerfile
 # `ARG GIT_COMMIT`), copied into the image while it is built — after `dc build`
@@ -1109,6 +1231,17 @@ main() {
     ok "Build stamp version.json set aside (copy in the log dir) so it cannot block the fast-forward"
   fi
   ok "Working tree clean (the generated schema report is set aside in the log dir)"
+
+  # ── 2b/6 Pinned addressing ────────────────────────────────────────────────
+  # Before the checkout moves, and long before anything is built. A drifted pin
+  # leaves the ERP dialling the wrong container — data-dead while every tile says
+  # healthy — and the instrument that used to notice first was the migration
+  # pre-flight below, which reports a database that "did not become ready" and
+  # names the wrong thing entirely. Measured 2026-11-26, 03:00 IST.
+  # See pinned_address_drift() for why this one is allowed to stop a deploy.
+  echo ""
+  info "2b/6  Pinned addressing"
+  pinned_address_drift
 
   # ── 3/6 What would this deploy apply? ──────────────────────────────────────
   info "3/6  Code and migrations to apply"

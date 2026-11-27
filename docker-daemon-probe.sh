@@ -47,6 +47,21 @@
 #   Container Manager package upgrade that rewrites dockerd.json only shows up
 #   here once the daemon has restarted with the new file, and this script
 #   detects that restart as its own event.
+#   2026-11-26, same account, still NO root:
+#   /sys/fs/cgroup/memory/docker/<64-hex container id>/memory.usage_in_bytes,
+#   memory.max_usage_in_bytes, memory.limit_in_bytes and memory.failcnt are all
+#   world-readable on this DSM (cgroup v1). That directory is the ONLY way to see a
+#   container's ALL-TIME peak: `docker stats` prints one instant, so it could not
+#   have shown the 4,178 MiB care-api reached during the Form F incident — by the
+#   time anyone looked it was back to 833 MiB, and a later "no leak" reading would
+#   have been unfalsifiable. The 64-hex ids come from the same
+#   /containers/<name>/json bodies the stamps already come from, so this adds no
+#   daemon call. Unlimited prints 9223372036854771712 (measured at the cgroup root,
+#   where MemTotal is 16351524 kB); the script calls that 0, the same word
+#   `docker inspect` uses.
+#   cgroup v2 hosts — a developer's laptop, current CI — have no such path, and
+#   PROBE_MEM_DIR exists so they point at a directory that is ABSENT rather than at
+#   one whose empty contents would read as "using no memory".
 #
 # WHAT IT DOES NOT DO
 #   Nothing. No restart, no write outside $GUARD_DIR, no lock, no database, no
@@ -84,6 +99,56 @@
 #                   CANNOT tell a daemon kill from the recovery script's own
 #                   restart or a deploy's recreate, so the light reports that the
 #                   stamps changed and never names a cause it did not witness.
+#   mem_avail_mb / mem_total_mb / swap_used_mb / load1
+#                   host pressure, read from /proc on EVERY tick — including the
+#                   ticks where the daemon is down, because memory and array pressure
+#                   are the class of event that wedges dockerd here (the 21–22 Nov
+#                   storm ran `docker ps` at 3,673,900 ms — 61 minutes against a
+#                   20–40 ms baseline — with the daemon's threads blocked inside the
+#                   kernel). A sample that exists only when the daemon answers is
+#                   blind during the event the light is for.
+#   reclaim_scans / reclaim_delta
+#                   pgscan_direct_normal, and what it moved since the last tick.
+#                   The counter alone is not a fact: it is cumulative and resets at
+#                   boot, so a new sample after a reboot reads as "pressure fell to
+#                   zero". The delta is the signal, and a counter that went
+#                   BACKWARDS is reported as unknown, never as a negative rate.
+#                   Measured reason to keep it: two host samples on 2026-11-26 that
+#                   sit 5 min 44 s apart — one tick interval — at load1 4.25 with the
+#                   ERP otherwise quiet, moved pgscan_direct_normal +38,336 pages and
+#                   pgsteal_direct_normal +34,552 (≈150 MB scanned, ≈135 MB reclaimed
+#                   by DIRECT reclaim, which is the kernel stealing memory inside an
+#                   allocating process rather than in kswapd) and compact_stall +367.
+#                   Over the 92 min from the first sample the same pair rose
+#                   +161,064 / +150,013. That is the mechanism a stall is made of, and
+#                   every other field in this file is blind to it. Five-minute
+#                   granularity still means a spike inside one tick is missed; nothing
+#                   here pretends otherwise.
+#   mem_now / mem_peak
+#                   per-container MiB, in the same `name:value` shape as `stamps`.
+#                   `peak` is the all-time high for that container's CURRENT LIFE —
+#                   a recreate resets the cgroup, so the number is not cumulative
+#                   across a deploy. When NO container yielded a number these become
+#                   the single word `unknown` rather than four `name:unknown` entries,
+#                   because anything that splits the field would read four
+#                   measurements of a host that gave none; a gap among containers that
+#                   DID answer keeps its own `unknown`, which is a fact about that one.
+#   mem_highest_mb  the largest peak among them, which is the single figure a memory
+#                   limit has to sit above. `unknown`, not 0, when no cgroup could be
+#                   read: a page that printed "0 MB" would be claiming an idle stack.
+#   container_ids   the ids those numbers were read for. Carried through dark ticks
+#                   for the same reason stamps are, and a container with no id (a
+#                   body without one, or an unreadable tick with no history) reads
+#                   `unknown` in both maps rather than inheriting a stranger's cgroup.
+#
+#   $MEM_LOG is the fourth file, one line per tick, capped at $MEM_KEEP (14 days at
+#   5 minutes). The state file answers "what is it doing now"; only the log answers
+#   "how close to its ceiling did it get, and how many times did the kernel refuse
+#   it" — `failcnt`, which is the number that turns a limit from a guess into a
+#   measurement. That question is a rate over days, so it cannot live in a file that
+#   holds one tick. The 4,178 MiB care-api peak and duplicati's 176,520 refused
+#   allocations (both 2026-11-26) came from reading these by hand once; this makes
+#   them a series, which is what the clinic's memory bound has to be designed from.
 #
 #   Honest limit: a daemon stall that begins and ends inside one 5-minute tick is
 #   not observable by a 5-minute poll. Nothing here pretends to catch that.
@@ -100,6 +165,17 @@
 #     tail -3 /volume1/docker/care-deploy-logs/docker-daemon-events
 #
 #   For a developer box: GUARD_DIR=/tmp/care-probe sh docker-daemon-probe.sh
+#
+#   Everything tunable has a PROBE_ / *_KEEP name, and the memory read is no
+#   exception: PROBE_MEM_DIR and PROBE_PROC_DIR redirect the cgroup and /proc reads
+#   (a harness points them at fixtures; a cgroup-v2 host leaves them absent and the
+#   probe prints unknown). PROBE_CONTAINERS decides which containers get a memory
+#   line — the ERP's four by default, and one crontab edit widens it to the
+#   neighbours that were actually pinned at their ceiling on 2026-11-26:
+#     PROBE_CONTAINERS="care-db care-redis care-api care-web erp-backup-runner erp-backup-duplicati"
+#   That is a documentation note, not a default: widening the list widens the
+#   daemon calls the probe makes every 5 minutes, and it should be a deliberate
+#   change on the box rather than a surprise inside a deploy.
 # =============================================================================
 
 set -u
@@ -107,6 +183,18 @@ set -u
 GUARD_DIR="${GUARD_DIR:-/volume1/docker/care-deploy-logs}"
 STATE="${STATE:-${GUARD_DIR}/docker-daemon-state}"
 EVENTS="${EVENTS:-${GUARD_DIR}/docker-daemon-events}"
+# One compact memory sample per tick, kept beside the two files above. Section 6b
+# writes it; the header says why it is a LOG and not one more state field.
+MEM_LOG="${MEM_LOG:-${GUARD_DIR}/docker-mem-samples.log}"
+MEM_KEEP="${MEM_KEEP:-4032}"   # 4032 ticks x 5 min = 14 days
+# cgroup v1 on this DSM exposes each container's ALL-TIME peak here, and it is
+# readable WITHOUT root (measured 2026-11-26 as abinash). Overridable so a
+# developer box, or a cgroup-v2 host, points at something that does not exist
+# rather than at a directory whose absence would look like "no memory used".
+MEM_DIR="${PROBE_MEM_DIR:-/sys/fs/cgroup/memory/docker}"
+# One knob for the three /proc files the pressure read uses, so a harness can point
+# the whole host at a directory of fixtures instead of one path per file.
+PROC_DIR="${PROBE_PROC_DIR:-/proc}"
 SOCK="${DOCKER_SOCK:-/var/run/docker.sock}"
 PID_FILE="${DOCKER_PID_FILE:-/var/run/docker.pid}"
 UPTIME_FILE="${UPTIME_FILE:-/proc/uptime}"
@@ -135,6 +223,46 @@ is_int() {
 
 iso_of() {
   date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf 'unknown\n'
+}
+
+# ── memory helpers: read-only, and none of them needs the daemon ──────────────
+# One field out of a space-separated /proc file. meminfo prints `MemAvailable:`
+# WITH a colon and vmstat prints `pgscan_direct_normal` without one, so both forms
+# match here rather than the caller having to remember which file it is reading.
+proc_value() {
+  [ -r "$1" ] || return 0
+  awk -v k="$2" '($1 == k || $1 == k ":") { print $2; exit }' "$1" 2>/dev/null
+}
+
+# kB — the unit both /proc files print — to whole MB. Anything that is not a number
+# becomes the word `unknown` rather than an empty string, because `mem_avail_mb=`
+# with nothing after the equals sign is what a reader calls zero.
+to_mb() {
+  is_int "${1:-}" || { printf 'unknown\n'; return; }
+  awk -v kb="$1" 'BEGIN { printf "%d", (kb + 512) / 1024 }'
+}
+
+# The same rounding for a cgroup file, which prints BYTES, not the kB that /proc
+# prints. It is a separate helper because reusing the one above is silently wrong by
+# a factor of 1024: care-api's 4,178 MiB peak would be written as 4,277,184 and every
+# number in the file would still look like a number.
+bytes_to_mb() {
+  is_int "${1:-}" || { printf 'unknown\n'; return; }
+  awk -v b="$1" 'BEGIN { printf "%d", (b + 524288) / 1048576 }'
+}
+
+# One cgroup counter for ONE container. Both arguments are used, which is worth
+# saying out loud: a helper that fixed either one would still print plausible
+# numbers — it would just print one container's numbers for all four, and every
+# total in the file would look self-consistent. Prints "" when the directory, the
+# file or the value is unusable; the caller decides what that means.
+cg_raw() {
+  [ -n "${1:-}" ] || return 0
+  file="${MEM_DIR}/${1}/${2}"
+  [ -r "$file" ] || return 0
+  value="$(head -1 "$file" 2>/dev/null | tr -d '[:space:]')"
+  is_int "$value" || return 0
+  printf '%s\n' "$value"
 }
 
 # GET on the daemon socket. Prints the body; $? is curl's own verdict, which is
@@ -187,6 +315,50 @@ is_int "$DAEMON_START" || DAEMON_START=unknown
 UPTIME_S="$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null | head -1)"
 if is_int "$UPTIME_S"; then HOST_BOOT=$((NOW - UPTIME_S)); else HOST_BOOT=unknown; fi
 
+# ── 2b. host memory pressure, read on EVERY tick ──────────────────────────────
+# Not inside the `[ "$PING" = ok ]` guard, on purpose. Memory and array pressure are
+# the class of event that wedges dockerd on this box: the 21–22 Nov storm ran `docker
+# ps` at 3,673,900 ms (61 minutes, against a 20–40 ms baseline) with the daemon's own
+# threads blocked inside the kernel. A sample taken only while the daemon is happy is
+# blind during exactly the event it was built to describe. These reads touch /proc
+# and nothing else — no socket, no daemon, no `docker` binary — so they cost the same
+# when it is dead, which is when they are worth most.
+MEM_TOTAL_MB=unknown
+MEM_AVAIL_MB=unknown
+SWAP_USED_MB=unknown
+LOAD1=unknown
+RECLAIM=unknown
+RECLAIM_DELTA=unknown
+MEMINFO="${PROC_DIR}/meminfo"
+MEM_TOTAL_MB="$(to_mb "$(proc_value "$MEMINFO" MemTotal)")"
+MEM_AVAIL_MB="$(to_mb "$(proc_value "$MEMINFO" MemAvailable)")"
+SWAP_TOTAL_MB="$(to_mb "$(proc_value "$MEMINFO" SwapTotal)")"
+SWAP_FREE_MB="$(to_mb "$(proc_value "$MEMINFO" SwapFree)")"
+# Used, not free: the figure that means something at 08:30 is how much swap the box
+# has already committed to, which is what a stall looks like from the outside.
+if is_int "$SWAP_TOTAL_MB" && is_int "$SWAP_FREE_MB"; then
+  SWAP_USED_MB=$((SWAP_TOTAL_MB - SWAP_FREE_MB))
+fi
+if [ -r "${PROC_DIR}/loadavg" ]; then
+  LOAD1="$(cut -d' ' -f1 "${PROC_DIR}/loadavg" 2>/dev/null | head -1)"
+  # A load average is a decimal; keep it as printed, and treat anything else — a
+  # truncated read, a kernel without the file — as not knowing.
+  case "$LOAD1" in
+    '' | *[!0-9.]* | *. | .*) LOAD1=unknown ;;
+  esac
+fi
+RECLAIM="$(proc_value "${PROC_DIR}/vmstat" pgscan_direct_normal)"
+is_int "$RECLAIM" || RECLAIM=unknown
+
+# Did this host give up ANYTHING? Section 6b uses it to decide whether to write a
+# line, so a box with no readable /proc and no cgroup-v1 tree gets no log file at
+# all rather than 4,032 lines of the word unknown — a file that looks like data and
+# answers nothing. One readable field is enough to keep writing.
+MEM_ANY=0
+for v in "$MEM_TOTAL_MB" "$MEM_AVAIL_MB" "$SWAP_USED_MB" "$LOAD1" "$RECLAIM"; do
+  [ "$v" = unknown ] || MEM_ANY=1
+done
+
 # ── 3. live-restore and engine version, from the daemon's own mouth ──────────
 LIVE_RESTORE=unknown
 LIVE_RESTORE_SRC=none
@@ -210,6 +382,7 @@ if [ "$PING" = ok ]; then
   RUNC=0
   SEENC=0
   NOW_STAMPS=""
+  NOW_IDS=""
   for c in $CONTAINERS; do
     CBODY="$(api_get "/containers/$c/json")"
     if [ $? -ne 0 ] || [ -z "$CBODY" ]; then
@@ -220,6 +393,13 @@ if [ "$PING" = ok ]; then
       | sed -n 's/.*"Status":"\([a-z]*\)".*/\1/p' | head -1)"
     CSA="$(printf '%s' "$CBODY" | tr ',' '\n' \
       | sed -n 's/.*"StartedAt":"\([^"]*\)".*/\1/p' | head -1)"
+    # The same body already fetched for the stamp, so the memory read below costs
+    # no extra daemon call. 12 hex is what a short id prints and 64 what a long one
+    # is; anything else is not an id. "Id" is quoted because the JSON has other keys
+    # ending in Id (EndpointID), and the leading quote is what excludes them.
+    CID="$(printf '%s' "$CBODY" | tr ',' '\n' \
+      | sed -n "s/.*\"Id\":\"\([0-9a-f]\{12,64\}\)\".*/\1/p" | head -1)"
+    if [ -n "$CID" ]; then NOW_IDS="$NOW_IDS $c:$CID"; fi
     SEENC=$((SEENC + 1))
     [ "$CST" = "running" ] && RUNC=$((RUNC + 1))
     # Docker writes nanoseconds; a second-resolution stamp is what both the
@@ -236,6 +416,8 @@ P_DS="$(prev_val daemon_start)"
 P_DOWN="$(prev_val down_since)"
 is_int "$P_DOWN" || P_DOWN=0
 P_STAMPS="$(prev_val stamps)"
+P_IDS="$(prev_val container_ids)"
+P_RECLAIM="$(prev_val reclaim_scans)"
 P_EV_AT="$(prev_val ev_at)"
 is_int "$P_EV_AT" || P_EV_AT=0
 P_EV_KIND="$(prev_val ev_kind)"
@@ -256,6 +438,83 @@ else
   STAMPS="$P_STAMPS"
   STAMPS_READ=0
 fi
+
+# Same rule for the container ids, and for the same reason: a cgroup directory is
+# named by an id, so an unreadable tick that lost the ids would report "using no
+# memory" for a stack that is merely not answering the socket right now. Carrying
+# them means the memory line survives a daemon outage — which is the point of 2b.
+# A state file written before this field existed carries nothing, so the first
+# dark tick after an upgrade prints unknown instead of a guess.
+if [ "$PING" = ok ]; then
+  IDS="$(printf '%s' "$NOW_IDS" | sed 's/^ //')"
+else
+  IDS="$P_IDS"
+fi
+
+# pgscan_direct_normal is cumulative and resets at boot, so only a forward move is
+# a rate. A counter that went backwards means the host rebooted (or the previous
+# sample never read it), which is unknown — never a negative number on a page, and
+# never a confident zero.
+if [ "$RECLAIM" != unknown ] && [ -n "$P_RECLAIM" ] && is_int "$P_RECLAIM" \
+   && [ "$RECLAIM" -ge "$P_RECLAIM" ]; then
+  RECLAIM_DELTA=$((RECLAIM - P_RECLAIM))
+fi
+
+# ── 5b. what each ERP container has actually reached, from its cgroup ──────────
+# Current, all-time peak, declared limit, and the number of times the kernel
+# refused it. Only the ids decide this, not the daemon, which is why it runs after
+# the carry-forward above rather than inside section 4: during an outage the cgroup
+# directory is still there and still the most useful thing on the box.
+#
+# `limit` and `failcnt` go in the LOG only, not the state: a limit barely changes
+# and a failcnt is meaningless without the one before it, so they are trend data.
+# `now` and `peak` are state, because the light may one day print them.
+MEM_NOW=""
+MEM_PEAK=""
+MEM_COMPACT=""
+MEM_HIGH=""
+# Did the cgroup tree yield ANY per-container number? This is NOT MEM_ANY, which also
+# counts the host fields: when only /proc is readable the pressure series must still be
+# written, but mem_now/mem_peak must not become `care-db:unknown care-api:unknown …` —
+# a consumer that splits those fields would read four measurements of nothing. One
+# unreadable container among readable ones DOES keep its own `unknown` entry, because
+# there the absence is a fact about that container.
+CG_ANY=0
+for c in $CONTAINERS; do
+  cid="$(printf '%s\n' "$IDS" | tr ' ' '\n' | sed -n "s|^$c:||p" | head -1)"
+  use="$(bytes_to_mb "$(cg_raw "$cid" memory.usage_in_bytes)")"
+  peak="$(bytes_to_mb "$(cg_raw "$cid" memory.max_usage_in_bytes)")"
+  lim="$(bytes_to_mb "$(cg_raw "$cid" memory.limit_in_bytes)")"
+  fails="$(cg_raw "$cid" memory.failcnt)"
+  [ -n "$fails" ] || fails=unknown
+  # cgroup v1 prints 9223372036854771712 for "no limit" (measured at this box's
+  # cgroup root on 2026-11-26, against a 16 GB MemTotal). Ten or more digits in a
+  # MiB figure is that sentinel and not a ceiling, so it becomes 0 — the same word
+  # `docker inspect` uses for an unpinned container. A real limit on this box
+  # measures 3 digits (768 MB) or 4 (3 GB), nowhere near the cutoff.
+  if is_int "$lim" && [ "${#lim}" -ge 10 ]; then lim=0; fi
+  if [ "$use" != unknown ] || [ "$peak" != unknown ]; then CG_ANY=1; MEM_ANY=1; fi
+  # Empty, not 0, until a peak has actually been read: "the largest container
+  # peaked at 0 MB" is a confident lie about a host whose cgroup tree is unreadable.
+  if is_int "$peak" && { [ -z "$MEM_HIGH" ] || [ "$peak" -gt "$MEM_HIGH" ]; }; then
+    MEM_HIGH="$peak"
+  fi
+  MEM_NOW="$MEM_NOW $c:$use"
+  MEM_PEAK="$MEM_PEAK $c:$peak"
+  MEM_COMPACT="$MEM_COMPACT $c=$use/$peak/$lim/$fails"
+done
+MEM_NOW="$(printf '%s' "$MEM_NOW" | sed 's/^ //')"
+MEM_PEAK="$(printf '%s' "$MEM_PEAK" | sed 's/^ //')"
+MEM_COMPACT="$(printf '%s' "$MEM_COMPACT" | sed 's/^ //')"
+# NOTHING read is not the same as four unknowns. The list form is kept whenever at
+# least one container answered, so a per-container gap stays visible.
+if [ "$CG_ANY" -ne 1 ]; then
+  MEM_NOW=unknown
+  MEM_PEAK=unknown
+  MEM_COMPACT=none
+fi
+[ -n "$MEM_HIGH" ] || MEM_HIGH=unknown
+[ -n "$IDS" ] || IDS=unknown
 
 DOWN_SINCE="$P_DOWN"
 EV_AT="$P_EV_AT"
@@ -380,13 +639,37 @@ if [ "$PING" = down ] && [ "$P_PING" != "down" ]; then NEW_EVENT=1; fi
 if [ "$PING" = ok ] && [ "$P_DOWN" -gt 0 ] && [ "$DAEMON_MOVED" -eq 0 ]; then NEW_EVENT=1; fi
 
 if [ "$NEW_EVENT" -eq 1 ]; then
-  printf '%s kind=%s open=%s dark_s=%s live_restore=%s engine=%s stamps=%s ping_rc=%s\n' \
+  # The pressure numbers ride on the incident line because that is the row anyone
+  # reads after the fact, and the question they get asked about it is "what was the
+  # box doing when this happened?" — which on 2026-11-26 was answerable only by
+  # hand, four SSH probes deep, while the ERP was down.
+  printf '%s kind=%s open=%s dark_s=%s live_restore=%s engine=%s stamps=%s ping_rc=%s avail=%s swap=%s load=%s reclaim_delta=%s\n' \
     "$(date '+%Y-%m-%d %H:%M:%S')" "${EV_KIND:-none}" "$EV_OPEN" "${EV_DARK:-unknown}" \
     "${EV_LR:-unknown}" "${EV_ENGINE:-unknown}" "${EV_STAMPS:-unknown}" "$PING_RC" \
+    "$MEM_AVAIL_MB" "$SWAP_USED_MB" "$LOAD1" "$RECLAIM_DELTA" \
     >> "$EVENTS" 2>/dev/null || log "WARN — could not append to $EVENTS"
   tail -n "$EVENTS_KEEP" "$EVENTS" > "${EVENTS}.tmp.$$" 2>/dev/null \
     && mv -f "${EVENTS}.tmp.$$" "$EVENTS" 2>/dev/null \
     || rm -f "${EVENTS}.tmp.$$" 2>/dev/null
+fi
+
+# ── 6b. the memory sample: one line per tick, capped, newest last ────────────
+# A LOG and not one more state field, because the question a memory bound has to be
+# designed from is a rate over days — how close did it get, how often did the kernel
+# refuse it — and $STATE only ever holds the last tick. Format:
+#   <utc iso> avail=<MB> swap=<MB> load=<1min> scan=<pgscan_direct_normal> \
+#     <name>=<currentMB>/<peakMB>/<limitMB>/<failcnt>   … one per container, or the
+#     single word `none` when the cgroup tree gave nothing while /proc did
+# Peak and failcnt are per container LIFE, so the line where they step DOWN to zero
+# is the recreate itself: that is how the before/after of a deploy gets read without
+# anyone standing in front of the box.
+if [ "$MEM_ANY" -eq 1 ]; then
+  printf '%s avail=%s swap=%s load=%s scan=%s %s\n' \
+    "$(iso_of "$NOW")" "$MEM_AVAIL_MB" "$SWAP_USED_MB" "$LOAD1" "$RECLAIM" "$MEM_COMPACT" \
+    >> "$MEM_LOG" 2>/dev/null || log "WARN — could not append to $MEM_LOG"
+  tail -n "$MEM_KEEP" "$MEM_LOG" > "${MEM_LOG}.tmp.$$" 2>/dev/null \
+    && mv -f "${MEM_LOG}.tmp.$$" "$MEM_LOG" 2>/dev/null \
+    || rm -f "${MEM_LOG}.tmp.$$" 2>/dev/null
 fi
 
 # ── 7. write the sample, atomically ──────────────────────────────────────────
@@ -413,6 +696,16 @@ TMP_STATE="${STATE}.tmp.$$"
   printf 'containers_seen=%s\n' "$SEEN"
   printf 'containers_running=%s\n' "$RUNNING"
   printf 'stamps=%s\n' "$STAMPS"
+  printf 'container_ids=%s\n' "$IDS"
+  printf 'mem_avail_mb=%s\n' "$MEM_AVAIL_MB"
+  printf 'mem_total_mb=%s\n' "$MEM_TOTAL_MB"
+  printf 'swap_used_mb=%s\n' "$SWAP_USED_MB"
+  printf 'load1=%s\n' "$LOAD1"
+  printf 'reclaim_scans=%s\n' "$RECLAIM"
+  printf 'reclaim_delta=%s\n' "$RECLAIM_DELTA"
+  printf 'mem_now=%s\n' "$MEM_NOW"
+  printf 'mem_peak=%s\n' "$MEM_PEAK"
+  printf 'mem_highest_mb=%s\n' "$MEM_HIGH"
   printf 'ev_at=%s\n' "$EV_AT"
   printf 'ev_at_iso=%s\n' "$EV_AT_ISO"
   printf 'ev_kind=%s\n' "${EV_KIND:-none}"
@@ -431,7 +724,7 @@ else
   exit 1
 fi
 
-log "ping=$PING rc=$PING_RC ${PING_MS}ms daemon=$(iso_of "$DAEMON_START") live_restore=$LIVE_RESTORE down_since=$DOWN_SINCE ev=${EV_KIND:-none}/open=$EV_OPEN/dark=${EV_DARK:-unknown}/stamps=${EV_STAMPS:-unknown} containers=${RUNNING}/${SEEN} — $EVENT_NOTE"
+log "ping=$PING rc=$PING_RC ${PING_MS}ms daemon=$(iso_of "$DAEMON_START") live_restore=$LIVE_RESTORE down_since=$DOWN_SINCE ev=${EV_KIND:-none}/open=$EV_OPEN/dark=${EV_DARK:-unknown}/stamps=${EV_STAMPS:-unknown} containers=${RUNNING}/${SEEN} mem=avail${MEM_AVAIL_MB}/swap${SWAP_USED_MB}/load${LOAD1}/peak${MEM_HIGH} — $EVENT_NOTE"
 
 # Zero on a healthy tick AND on a daemon outage: cron mails a non-zero exit, and
 # a dead daemon is not this script's failure. Non-zero here means the probe

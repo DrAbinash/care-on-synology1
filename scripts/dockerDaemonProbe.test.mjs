@@ -31,11 +31,28 @@
 // found in the script while it was being written, so their anchors double as
 // regression pins: revert either fix and the named scenario goes red again.
 //
+// Since 2026-11-26 the sandbox also carries a fake `/proc` (meminfo, loadavg,
+// vmstat) and a fake cgroup-v1 tree with one 64-hex directory per container, and
+// `tick()` points `PROBE_PROC_DIR`/`PROBE_MEM_DIR` at them ALWAYS. Without that,
+// the memory fields would describe whatever machine ran the test — real numbers on
+// Linux CI, Git Bash's emulated `/proc` here — and no assertion about them could
+// mean anything. The fixtures are this box's own measurements, so S19 reads as the
+// clinic's server: care-api at 833 MiB now against a 4,178 MiB peak, the ERP tier
+// with no limit declared, and one container whose counter reads "max" instead of a
+// number. M19 is the factor-of-1024 bug (cgroup bytes through the kB helper) that
+// this file caught during authoring, and M15 the one where a helper ignores its
+// container argument and prints one container's memory four times. M23–M25 are the
+// two-flags rule: "the host could not be read" and "this box has no cgroup-v1 tree"
+// are different facts, so the container fields collapse to `unknown`/`none` on the
+// container flag alone (S21 = both absent, S24 = only /proc present) and never when at
+// least one container answered (S19, where care-redis keeps its own `unknown`).
+//
 // Nothing here touches Docker, the NAS, a socket, or a patient row. Run serially:
 //   node node_modules/vitest/vitest.mjs run scripts/dockerDaemonProbe.test.mjs --no-file-parallelism
-// (pnpm's own dependency check dies on Windows before vitest starts.) Measured on
-// this box 2026-11-13: 59 s for the file — 18 scenarios at ~1.6 s per tick and a
-// 13-mutant battery that re-runs those scenarios against each mutant.
+// (pnpm's own dependency check dies on Windows before vitest starts.) Measured on this box
+// 2026-11-26: 532.91 s for 24 scenarios + the 25-mutant battery, of which the battery is
+// 291.83 s — it re-runs the named scenarios once per mutant, so adding a scenario is cheap and
+// adding a mutant is not.
 // ============================================================================
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -67,6 +84,50 @@ const CONTAINERS = "care-db care-redis care-api care-web";
 const KILL_MS = 20_000;
 const TEST_TIMEOUT_MS = 90_000;
 const BATTERY_TIMEOUT_MS = 600_000;
+
+// ── the fake box's memory ────────────────────────────────────────────────────
+// The numbers are this clinic's, measured 2026-11-26 without root, so a scenario
+// reads as the box rather than as a toy: care-api peaked at 4,178 MiB during the
+// Form F incident, care-db at 3,115 MiB, and the ERP tier has NO limit declared
+// anywhere — which cgroup v1 prints as the sentinel below, not as a blank.
+const MiB = (n) => String(n * 1024 * 1024);
+const UNLIMITED = "9223372036854771712";
+// A container's cgroup directory is named by its 64-hex id. Four DISTINCT ids,
+// because the failure this is here to catch is a helper that ignores the argument
+// and reads one container's numbers for all four — which is invisible if every
+// container shares an id or shares a number.
+const hex64 = (tag) => tag.repeat(32).slice(0, 64);
+const CID = {
+  "care-db": hex64("0d"),
+  "care-redis": hex64("1e"),
+  "care-api": hex64("2f"),
+  "care-web": hex64("3a"),
+};
+/** What `container_ids` must read as: the four ids, in $PROBE_CONTAINERS order. */
+const idString = () => CONTAINERS.split(" ").map((c) => `${c}:${CID[c]}`).join(" ");
+// `now` for care-redis is deliberately NOT a number: cgroup files can read "max",
+// and a probe that turns an unparseable counter into 0 is claiming an idle
+// container it never measured.
+const MEM_CELLS = {
+  "care-db": { now: MiB(1460), peak: MiB(3115), limit: UNLIMITED, fail: "0" },
+  "care-redis": { now: "max", peak: MiB(22), limit: UNLIMITED, fail: "0" },
+  "care-api": { now: MiB(833), peak: MiB(4178), limit: UNLIMITED, fail: "0" },
+  "care-web": { now: MiB(27), peak: MiB(41), limit: MiB(768), fail: "4242" },
+};
+const PROC_FILES = {
+  // Verbatim field names and kB units from the box's own /proc/meminfo. meminfo
+  // prints the key WITH a colon, vmstat without, which is what proc_value models.
+  meminfo: "MemTotal:       16351524 kB\nMemFree:         1207428 kB\n"
+    + "MemAvailable:    9493164 kB\nSwapCached:       246784 kB\n"
+    + "SwapTotal:      11909044 kB\nSwapFree:        9662700 kB\n",
+  loadavg: "4.25 4.82 4.93 1/2045 26772\n",
+  vmstat: "pgpgin 96768635\npgpgout 324831649\npswpin 2517205\n"
+    + "pgsteal_direct_normal 345535\npgscan_direct_normal 462792\ncompact_stall 6452\n",
+};
+// What those fixtures must come out as, in the units the state file uses. Written
+// out rather than recomputed in the assertions: if the script's kB→MB rounding
+// changes, a test that recomputes it the same way would follow it into the bug.
+const HOST = { mem_total_mb: "15968", mem_avail_mb: "9271", swap_used_mb: "2194", load1: "4.25" };
 
 let ROOT;
 let BIN;
@@ -115,15 +176,35 @@ function sandbox() {
   const world = join(root, "world");
   const guard = join(root, "guard");
   const tmp = join(root, "tmp");
+  const proc = join(root, "proc");
+  const cgroup = join(root, "cgroup");
   mkdirSync(world);
   mkdirSync(guard);
   mkdirSync(tmp);
+  mkdirSync(proc);
+  mkdirSync(cgroup);
+  // Every scenario gets the same readable box unless it asks for one that is not:
+  // otherwise these fields would carry this machine's real memory on Linux CI and
+  // Git Bash's emulated /proc on this box, and no assertion about them could mean
+  // anything on either.
+  for (const [name, body] of Object.entries(PROC_FILES)) writeFileSync(join(proc, name), body);
+  for (const [name, cell] of Object.entries(MEM_CELLS)) {
+    const dir = join(cgroup, CID[name]);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "memory.usage_in_bytes"), `${cell.now}\n`);
+    writeFileSync(join(dir, "memory.max_usage_in_bytes"), `${cell.peak}\n`);
+    writeFileSync(join(dir, "memory.limit_in_bytes"), `${cell.limit}\n`);
+    writeFileSync(join(dir, "memory.failcnt"), `${cell.fail}\n`);
+    // The daemon's own answer for that container, so the probe can find the cgroup.
+    writeFileSync(join(world, `id.${name}`), `${CID[name]}\n`);
+  }
   return {
-    root, world, guard, tmp,
+    root, world, guard, tmp, proc, cgroup,
     t0: Math.floor(Date.now() / 1000),
     calls: join(root, "calls.log"),
     state: join(guard, "docker-daemon-state"),
     events: join(guard, "docker-daemon-events"),
+    memLog: join(guard, "docker-mem-samples.log"),
     uptime: join(root, "uptime"),
     pid: join(world, "docker.pid"),
   };
@@ -249,6 +330,11 @@ function tick(s, { prev = null, world = {}, bootedAt = null, env = {}, guardDir 
       PROBE_CONTAINERS: CONTAINERS,
       PROBE_CURL_TIMEOUT: "2",
       PROBE_INFO_TIMEOUT: "2",
+      // Pointed at the sandbox every time, so no scenario can be reading THIS
+      // machine's memory instead of the fixtures. Before `...env` so a scenario
+      // that wants an unreadable box can redirect either one.
+      PROBE_PROC_DIR: s.proc,
+      PROBE_MEM_DIR: s.cgroup,
       ...env,
     },
   });
@@ -269,6 +355,16 @@ function tick(s, { prev = null, world = {}, bootedAt = null, env = {}, guardDir 
 //    reuse a scenario and ask it to FAIL ──────────────────────────────────────
 const eq = (p, what, got, want) => {
   if (got !== want) p.push(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+};
+// A nonzero exit is reported WITH the script's own last words. This harness once
+// spent a debug cycle on `exit: got 2, want 0` plus stale state fields — which read
+// as "S12 forgot to seed /info" and was in fact the script file being edited while
+// the run was in flight (bash exits 2 on a syntax error, and the state file was then
+// still the previous tick's). The script's stderr is what tells those apart.
+const exitOk = (p, r, want = 0) => {
+  if (r.rc === want) return;
+  const said = (r.out || "").split("\n").filter(Boolean).slice(-4).join(" / ");
+  p.push(`exit: got ${r.rc}, want ${want}${said ? ` — the script said: ${said}` : " — the script said nothing"}`);
 };
 const match = (p, what, got, re) => {
   if (!re.test(got || "")) p.push(`${what}: ${JSON.stringify(got)} does not match ${re}`);
@@ -333,7 +429,7 @@ const SCENARIOS = [
       const p = [];
       const s = sandbox();
       const r = tick(s, { world: healthyWorld(s) });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       stubRan(p, r);
       eq(p, "ping", r.f.ping, "ok");
       eq(p, "ping_rc", r.f.ping_rc, "0");
@@ -359,9 +455,12 @@ const SCENARIOS = [
       // Containment: the ping body is deleted and the rename leaves nothing behind.
       const stray = readdirSync(s.tmp);
       if (stray.length) p.push(`left files behind in TMPDIR: ${stray.join(", ")}`);
-      const inGuard = readdirSync(s.guard);
-      if (inGuard.length !== 1 || inGuard[0] !== "docker-daemon-state") {
-        p.push(`wrote more than the sample into the log dir: ${inGuard.join(", ")}`);
+      // Two files are allowed, and only these two: the sample, and the memory
+      // series that replaced the hand-taken `docker stats` samples. Anything else
+      // in here is a temp file, a stray curl body, or a scenario's own leak.
+      const inGuard = readdirSync(s.guard).sort();
+      if (inGuard.join(" ") !== "docker-daemon-state docker-mem-samples.log") {
+        p.push(`the log dir holds more than the sample and the memory series: ${inGuard.join(", ")}`);
       }
       await lightIs(p, r, "PASS", /live-restore on, 4\/4 ERP containers running, no daemon incident recorded yet/);
       return p;
@@ -374,7 +473,7 @@ const SCENARIOS = [
       const p = [];
       const s = sandbox();
       const r = tick(s, { prev: healthyPrev(s), world: healthyWorld(s) });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       stubRan(p, r);
       near(p, "at advanced", r.f.at, r.now, 5);
       eq(p, "ping", r.f.ping, "ok");
@@ -395,7 +494,7 @@ const SCENARIOS = [
         prev: healthyPrev(s, { stamps: stampString(RECREATED) }),
         world: healthyWorld(s, { "pid.mtime": ago(s, 3600) }),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "daemon_start", r.f.daemon_start, String(ago(s, 3600)));
       eq(p, "ev_at is the new daemon's start", r.f.ev_at, String(ago(s, 3600)));
       eq(p, "ev_kind", r.f.ev_kind, "daemon");
@@ -427,7 +526,7 @@ const SCENARIOS = [
         world: healthyWorld(booted, { "pid.mtime": ago(booted, 600) }),
         bootedAt: ago(booted, 605),
       });
-      eq(p, "exit", rb.rc, 0);
+      exitOk(p, rb);
       eq(p, "boot: daemon_start", rb.f.daemon_start, String(ago(booted, 600)));
       eq(p, "boot: ev_kind", rb.f.ev_kind, "boot");
       eq(p, "boot: ev_at", rb.f.ev_at, String(ago(booted, 600)));
@@ -495,7 +594,7 @@ const SCENARIOS = [
       // The first dark tick IS the transition, so it earns the ledger line.
       const first = tick(s, { prev: healthyPrev(s), world });
       const r = tick(s, { prev: fields(first.state), world });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "down");
       eq(p, "first tick logged the transition", lines(first.events).length, 1);
       // The window still dates from the tick that first saw it, not from now.
@@ -522,7 +621,7 @@ const SCENARIOS = [
         }),
         world: healthyWorld(s),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "ok");
       near(p, "ev_dark_s is the measured window", r.f.ev_dark_s, 420, 12);
       eq(p, "ev_open", r.f.ev_open, "0");
@@ -549,7 +648,7 @@ const SCENARIOS = [
         prev: healthyPrev(s),
         world: healthyWorld(s, { "pid.mtime": ago(s, 60), "ping.rc": 7, "ping.code": "000" }),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "down");
       eq(p, "ev_at is the new daemon's start", r.f.ev_at, String(ago(s, 60)));
       eq(p, "ev_kind", r.f.ev_kind, "daemon");
@@ -581,7 +680,7 @@ const SCENARIOS = [
         // shell does: nothing at all on stdout, no body file, exit 127.
         world: healthyWorld(s, { "ping.rc": 127, "ping.code": "000" }),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "unknown");
       eq(p, "ping_rc", r.f.ping_rc, "127");
       // Neither the http code nor the latency was ever reported, and the script
@@ -613,7 +712,7 @@ const SCENARIOS = [
       const sentinel = asText(healthyPrev(s, { ping: "down", down_since: ago(s, 900) }));
       writeFileSync(s.state, sentinel);
       const r = tick(s, { world: healthyWorld(s, { "mv.rc": 1 }) });
-      eq(p, "exit", r.rc, 1);
+      exitOk(p, r, 1);
       eq(p, "previous sample preserved", readText(s.state), sentinel);
       match(p, "log line", r.out, /REFUSED — cannot write /);
       const stray = readdirSync(s.guard).filter((n) => n.includes(".tmp."));
@@ -631,7 +730,7 @@ const SCENARIOS = [
       const s = sandbox();
       writeFileSync(join(s.root, "blocker"), "not a directory");
       const r = tick(s, { world: healthyWorld(s), guardDir: join(s.root, "blocker", "sub") });
-      eq(p, "exit", r.rc, 1);
+      exitOk(p, r, 1);
       match(p, "log line", r.out, /REFUSED — cannot create /);
       return p;
     },
@@ -643,7 +742,7 @@ const SCENARIOS = [
       const p = [];
       const s = sandbox();
       const r = tick(s, { prev: healthyPrev(s), world: healthyWorld(s, { "info.body": INFO_OFF }) });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "live_restore", r.f.live_restore, "off");
       eq(p, "live_restore_src", r.f.live_restore_src, "daemon");
       const v = await lightIs(p, r, "FAIL", /live-restore is OFF in the running daemon/);
@@ -664,7 +763,7 @@ const SCENARIOS = [
         prev: healthyPrev(s),
         world: healthyWorld(s, { "missing.care-web": "1" }),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "ok");
       eq(p, "containers_running", r.f.containers_running, "3");
       eq(p, "containers_seen", r.f.containers_seen, "4");
@@ -680,7 +779,7 @@ const SCENARIOS = [
       const p = [];
       const s = sandbox();
       const r = tick(s, { world: healthyWorld(s) });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       // No second tick: this is what cron looks like when the crontab line is
       // gone — the file simply stops changing, and still says ping=ok inside it.
       const v = await lightIs(p, r, "FAIL", /has not written a sample in 30 min/, r.now + 1800);
@@ -704,7 +803,7 @@ const SCENARIOS = [
         }),
         world: healthyWorld(s),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ev_at carried", r.f.ev_at, String(ago(s, 30 * 3600)));
       eq(p, "ev_kind carried", r.f.ev_kind, "daemon");
       eq(p, "ev_dark_s carried", r.f.ev_dark_s, "900");
@@ -727,7 +826,7 @@ const SCENARIOS = [
         prev: healthyPrev(s),
         world: healthyWorld(s, { "info.rc": 28 }),
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "ok");
       eq(p, "live_restore", r.f.live_restore, "unknown");
       eq(p, "live_restore_src", r.f.live_restore_src, "none");
@@ -752,7 +851,7 @@ const SCENARIOS = [
       const world = healthyWorld(s);
       for (const c of CONTAINERS.split(" ")) world[`rc.${c}`] = 7;
       const r = tick(s, { prev: healthyPrev(s), world });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       eq(p, "ping", r.f.ping, "ok");
       eq(p, "containers_running", r.f.containers_running, "0");
       eq(p, "containers_seen", r.f.containers_seen, "0");
@@ -775,13 +874,216 @@ const SCENARIOS = [
         world: healthyWorld(s, { "pid.mtime": ago(s, 600) }),
         env: { EVENTS_KEEP: "3" },
       });
-      eq(p, "exit", r.rc, 0);
+      exitOk(p, r);
       const kept = lines(r.events);
       eq(p, "ledger length", kept.length, 3);
       match(p, "newest line is last", kept[2] || "", /kind=daemon /);
       match(p, "the two older survivors are the newest of the old", kept[0] || "", /kind=old /);
       eq(p, "no temp file left beside the ledger",
         readdirSync(s.guard).filter((n) => n.includes(".tmp.")).length, 0);
+      return p;
+    },
+  },
+  {
+    id: "S19",
+    name: "a healthy tick records what each container is using and what it has ever reached",
+    async fn() {
+      const p = [];
+      const s = sandbox();
+      const r = tick(s, { prev: healthyPrev(s), world: healthyWorld(s) });
+      exitOk(p, r);
+      stubRan(p, r);
+      // The host, from the /proc fixtures — kB in, MB out, and every figure the
+      // literal numbers below were derived from by hand.
+      eq(p, "mem_total_mb", r.f.mem_total_mb, HOST.mem_total_mb);
+      eq(p, "mem_avail_mb", r.f.mem_avail_mb, HOST.mem_avail_mb);
+      eq(p, "swap_used_mb", r.f.swap_used_mb, HOST.swap_used_mb);
+      eq(p, "load1", r.f.load1, HOST.load1);
+      eq(p, "reclaim_scans", r.f.reclaim_scans, "462792");
+      // No previous sample carried a scan counter, so there is no rate yet. A zero
+      // here would be the script inventing a quiet five minutes.
+      eq(p, "reclaim_delta", r.f.reclaim_delta, "unknown");
+      // The cgroup tree is addressed by container id, and the ids come from the
+      // bodies section 4 already fetched. DISTINCT per container: if every one
+      // read the same container the numbers below would still look sane.
+      eq(p, "container_ids", r.f.container_ids, idString());
+      eq(p, "mem_now", r.f.mem_now, "care-db:1460 care-redis:unknown care-api:833 care-web:27");
+      eq(p, "mem_peak", r.f.mem_peak, "care-db:3115 care-redis:22 care-api:4178 care-web:41");
+      eq(p, "mem_highest_mb", r.f.mem_highest_mb, "4178");
+      // The log line is the series: per container current/peak/limit/failcnt.
+      // care-web is the only one with a declared limit, and care-redis shows the
+      // unparseable counter as the word rather than as an idle container.
+      const log = readText(s.memLog);
+      eq(p, "memory log lines", lines(log).length, 1);
+      match(p, "memory log line", lines(log)[0] || "", /^2026-\d\d-\d\dT\d\d:\d\d:\d\dZ avail=9271 swap=2194 load=4\.25 scan=462792 /);
+      match(p, "no limit printed as the sentinel", lines(log)[0] || "", /care-api=833\/4178\/0\/0/);
+      match(p, "a real limit kept", lines(log)[0] || "", /care-web=27\/41\/768\/4242/);
+      match(p, "an unreadable counter kept as unknown", lines(log)[0] || "", /care-redis=unknown\/22\/0\/0/);
+      // And the memory fields must not move the street light's mind: this is an
+      // instrument, not an alarm, and a PASS that turns WARN because a container
+      // is using memory would train everyone to ignore it.
+      await lightIs(p, r, "PASS", /live-restore on, 4\/4 ERP containers running/);
+      return p;
+    },
+  },
+  {
+    id: "S20",
+    name: "a dead daemon is still a memory sample, because the pressure is the reason it died",
+    async fn() {
+      const p = [];
+      const s = sandbox();
+      // Two ticks from one sandbox, the second chained onto the FIRST TICK'S OWN
+      // BYTES rather than a hand-written sample: the ids this scenario depends on
+      // only exist because the healthy tick wrote them.
+      const first = tick(s, { world: healthyWorld(s) });
+      eq(p, "healthy tick ids", first.f.container_ids, idString());
+      const r = tick(s, {
+        prev: first.f,
+        world: healthyWorld(s, { "ping.rc": 7, "ping.code": "000" }),
+      });
+      exitOk(p, r);
+      eq(p, "ping", r.f.ping, "down");
+      // The socket is dead and none of this is on the socket: /proc and the
+      // cgroup tree answer regardless, which is the entire reason section 2b sits
+      // outside the `[ "$PING" = ok ]` guard.
+      eq(p, "mem_avail_mb during the outage", r.f.mem_avail_mb, HOST.mem_avail_mb);
+      eq(p, "load1 during the outage", r.f.load1, HOST.load1);
+      eq(p, "container_ids carried through", r.f.container_ids, first.f.container_ids);
+      eq(p, "mem_now still per container", r.f.mem_now, "care-db:1460 care-redis:unknown care-api:833 care-web:27");
+      eq(p, "mem_highest_mb still the peak", r.f.mem_highest_mb, "4178");
+      // Equal counters between two ticks IS a measurement (no direct reclaim
+      // happened), so the delta is 0 here and not unknown.
+      eq(p, "reclaim_delta", r.f.reclaim_delta, "0");
+      // The series keeps growing through the outage — a gap exactly where the
+      // incident is would make the file useless for the one question it exists to
+      // answer.
+      const log = lines(readText(s.memLog));
+      eq(p, "memory log lines", log.length, 2);
+      match(p, "the outage tick wrote its own line", log[1] || "", /care-api=833\/4178\/0\/0/);
+      // Pressure also rides on the incident row, which is the line anyone reads
+      // afterwards.
+      const ev = lines(r.events);
+      eq(p, "ledger lines", ev.length, 1);
+      match(p, "incident row carries the box", ev[0] || "", / avail=9271 swap=2194 load=4\.25 reclaim_delta=0$/);
+      await lightIs(p, r, "FAIL", /dockerd is not answering/);
+      return p;
+    },
+  },
+  {
+    id: "S21",
+    name: "a host that cannot be read reports unknown and writes no memory line at all",
+    async fn() {
+      const p = [];
+      const s = sandbox();
+      // The realistic version of this is a cgroup-v2 box (or a developer machine):
+      // the path exists in principle and is absent in fact. Absence must never be
+      // rendered as a measurement of zero.
+      const r = tick(s, {
+        prev: healthyPrev(s),
+        world: healthyWorld(s),
+        env: {
+          PROBE_PROC_DIR: join(s.root, "no-proc"),
+          PROBE_MEM_DIR: join(s.root, "no-cgroup"),
+        },
+      });
+      exitOk(p, r);
+      stubRan(p, r);
+      for (const k of ["mem_total_mb", "mem_avail_mb", "swap_used_mb", "load1",
+        "reclaim_scans", "reclaim_delta", "mem_now", "mem_peak", "mem_highest_mb"]) {
+        eq(p, k, r.f[k], "unknown");
+      }
+      // Nothing readable means nothing to store: 4,032 lines of the word unknown
+      // would look like a series and answer nothing.
+      if (readText(s.memLog) !== null) p.push("an unreadable box wrote a memory log");
+      // The ids are NOT unknown: they came from the daemon, which answered. This is
+      // the distinction the whole section rests on — what was read versus what was
+      // not there to read.
+      eq(p, "container_ids from the daemon", r.f.container_ids, idString());
+      match(p, "log line", r.out, /mem=availunknown\/swapunknown\/loadunknown\/peakunknown/);
+      await lightIs(p, r, "PASS", /no daemon incident recorded yet/);
+      return p;
+    },
+  },
+  {
+    id: "S22",
+    name: "the memory series stays bounded and keeps the newest line last",
+    fn() {
+      const p = [];
+      const s = sandbox();
+      const old = Array.from({ length: 10 }, (_, i) =>
+        `2026-11-2${i % 5}T0${i % 6}:0${i % 6}:0${i % 6}Z avail=1 swap=2 load=3.0 scan=4 care-db=1/2/0/0`);
+      writeFileSync(s.memLog, old.join("\n") + "\n");
+      const r = tick(s, { prev: healthyPrev(s), world: healthyWorld(s), env: { MEM_KEEP: "3" } });
+      exitOk(p, r);
+      const kept = lines(readText(s.memLog));
+      eq(p, "memory log length", kept.length, 3);
+      match(p, "newest line is last", kept[2] || "", / avail=9271 swap=2194/);
+      match(p, "the two survivors are the newest of the old", kept[1] || "", / avail=1 swap=2 load=3\.0/);
+      nomatch(p, "no old line beyond the cap", kept.join("\n"), /2026-11-20T00/);
+      eq(p, "no temp file left beside the series",
+        readdirSync(s.guard).filter((n) => n.includes(".tmp.")).length, 0);
+      return p;
+    },
+  },
+  {
+    id: "S23",
+    name: "a reclaim counter that resets is unknown, and a forward move is the difference",
+    fn() {
+      const p = [];
+      const s = sandbox();
+      const vmstat = (scan) => writeFileSync(
+        join(s.proc, "vmstat"),
+        PROC_FILES.vmstat.replace("pgscan_direct_normal 462792", `pgscan_direct_normal ${scan}\n`),
+      );
+      vmstat(400000);
+      const first = tick(s, { world: healthyWorld(s) });
+      eq(p, "first scan counter", first.f.reclaim_scans, "400000");
+      eq(p, "no rate without a previous counter", first.f.reclaim_delta, "unknown");
+      // The real 26 Nov shape: +38,336 pages of DIRECT reclaim in one tick
+      // interval. The counter is cumulative since boot, so the rate is a
+      // subtraction and nothing else.
+      vmstat(462792);
+      const second = tick(s, { prev: first.f, world: healthyWorld(s) });
+      eq(p, "second scan counter", second.f.reclaim_scans, "462792");
+      eq(p, "reclaim_delta over one tick", second.f.reclaim_delta, "62792");
+      // Boot resets the counter. A negative rate on a page is worse than no rate,
+      // because it reads as an idle box.
+      vmstat(100);
+      const third = tick(s, { prev: second.f, world: healthyWorld(s) });
+      eq(p, "reset counter reported as read", third.f.reclaim_scans, "100");
+      eq(p, "reclaim_delta after a reset", third.f.reclaim_delta, "unknown");
+      nomatch(p, "a negative rate never reaches the sample", third.state, /reclaim_delta=-/);
+      return p;
+    },
+  },
+  {
+    id: "S24",
+    name: "a readable /proc beside an unreadable cgroup tree keeps the pressure series without faking four containers",
+    fn() {
+      const p = [];
+      const s = sandbox();
+      // The common real shape: rootless or cgroup-v2, where /proc always answers and
+      // /sys/fs/cgroup/memory/docker is simply not there. Collapsing on the host flag
+      // instead would throw the whole sample away, and leaving the list would print
+      // four containers that were never measured.
+      const r = tick(s, {
+        prev: healthyPrev(s),
+        world: healthyWorld(s),
+        env: { PROBE_MEM_DIR: join(s.root, "no-cgroup") },
+      });
+      exitOk(p, r);
+      stubRan(p, r);
+      for (const k of ["mem_now", "mem_peak", "mem_highest_mb"]) {
+        eq(p, k, r.f[k], "unknown");
+      }
+      nomatch(p, "no four-entry unknown list in the sample", r.state, /mem_now=care-/);
+      eq(p, "mem_avail_mb read anyway", r.f.mem_avail_mb, HOST.mem_avail_mb);
+      eq(p, "reclaim_scans read anyway", r.f.reclaim_scans, "462792");
+      const log = lines(readText(s.memLog));
+      eq(p, "memory log lines", log.length, 1);
+      match(p, "the line carries the host and says none for the containers",
+        log[0] || "", / avail=9271 swap=2194 load=4\.25 scan=462792 none$/);
+      eq(p, "container_ids from the daemon", r.f.container_ids, idString());
       return p;
     },
   },
@@ -887,6 +1189,81 @@ fi`,
     to: `  log "WARN — cannot create $GUARD_DIR"`,
     caughtBy: ["S11"],
   },
+  {
+    id: "M14", protection: "pressure is sampled during the outage, not only while the daemon answers",
+    from: `if [ "$MEM_ANY" -eq 1 ]; then`,
+    to: `if [ "$MEM_ANY" -eq 1 ] && [ "$PING" = ok ]; then`,
+    caughtBy: ["S20"],
+  },
+  {
+    id: "M15", protection: "each container's counters come from that container's cgroup",
+    from: `  cid="$(printf '%s\\n' "$IDS" | tr ' ' '\\n' | sed -n "s|^$c:||p" | head -1)"`,
+    to: `  cid="$(printf '%s\\n' "$IDS" | tr ' ' '\\n' | sed -n "s|^care-db:||p" | head -1)"`,
+    caughtBy: ["S19"],
+  },
+  {
+    id: "M16", protection: "the cgroup 'no limit' sentinel is cut off by length, not by size",
+    from: `if is_int "$lim" && [ "\${#lim}" -ge 10 ]; then lim=0; fi`,
+    to: `if is_int "$lim" && [ "\${#lim}" -ge 2 ]; then lim=0; fi`,
+    caughtBy: ["S19"],
+  },
+  {
+    id: "M17", protection: "the memory series is bounded",
+    from: `  tail -n "$MEM_KEEP" "$MEM_LOG" > "\${MEM_LOG}.tmp.$$" 2>/dev/null \\`,
+    to: `  cat "$MEM_LOG" > "\${MEM_LOG}.tmp.$$" 2>/dev/null \\`,
+    caughtBy: ["S22"],
+  },
+  {
+    id: "M18", protection: "a line is written only when something was readable",
+    from: `if [ "$MEM_ANY" -eq 1 ]; then`,
+    to: `if [ "$MEM_ANY" -eq 0 ]; then`,
+    caughtBy: ["S19", "S21"],
+  },
+  {
+    id: "M19", protection: "cgroup counters are converted from BYTES, not from the kB /proc uses",
+    from: `awk -v b="$1" 'BEGIN { printf "%d", (b + 524288) / 1048576 }'`,
+    to: `awk -v b="$1" 'BEGIN { printf "%d", (b + 512) / 1024 }'`,
+    caughtBy: ["S19"],
+  },
+  {
+    id: "M20", protection: "a cumulative counter that went backwards yields no rate",
+    from: `   && [ "$RECLAIM" -ge "$P_RECLAIM" ]; then`,
+    to: `   && [ "$RECLAIM" -le "$P_RECLAIM" ]; then`,
+    caughtBy: ["S23"],
+  },
+  {
+    id: "M21", protection: "an unreadable tick keeps the container ids the next comparison needs",
+    from: `  IDS="$P_IDS"`,
+    to: `  IDS=""`,
+    caughtBy: ["S20"],
+  },
+  {
+    id: "M22", protection: "an unreadable peak is 'unknown', never a confident 0 MB",
+    from: `[ -n "$MEM_HIGH" ] || MEM_HIGH=unknown`,
+    to: `[ -n "$MEM_HIGH" ] || MEM_HIGH=0`,
+    caughtBy: ["S21"],
+  },
+  {
+    // The two unreadability flags are different facts, and this mutant conflates
+    // them: with /proc readable and the cgroup tree absent, MEM_ANY is 1, so the
+    // collapse never runs and the sample claims four measured containers.
+    id: "M23", protection: "the container fields collapse on the CONTAINER flag, not the host one",
+    from: `if [ "$CG_ANY" -ne 1 ]; then`,
+    to: `if [ "$MEM_ANY" -ne 1 ]; then`,
+    caughtBy: ["S24"],
+  },
+  {
+    id: "M24", protection: "an unreadable cgroup tree logs 'none', not four redundant unknown columns",
+    from: `  MEM_COMPACT=none`,
+    to: `  :`,
+    caughtBy: ["S24"],
+  },
+  {
+    id: "M25", protection: "a container that DID answer keeps its entry when another one has no directory",
+    from: `then CG_ANY=1; MEM_ANY=1; fi`,
+    to: `then MEM_ANY=1; fi`,
+    caughtBy: ["S19", "S20"],
+  },
 ];
 
 const byId = new Map(SCENARIOS.map((sc) => [sc.id, sc]));
@@ -957,6 +1334,6 @@ describe("mutation battery: every named protection can actually fail", { timeout
 
     expect(unprovable, "mutants this battery could not prove it applied").toEqual([]);
     expect(survivors, "mutants no scenario caught").toEqual([]);
-    expect(MUTANTS.length).toBeGreaterThanOrEqual(13);
+    expect(MUTANTS.length).toBeGreaterThanOrEqual(25);
   }, BATTERY_TIMEOUT_MS);
 });

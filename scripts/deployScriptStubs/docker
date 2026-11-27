@@ -6,6 +6,12 @@ printf 'docker %s\n' "$*" >> "$CALLS"
 val() { if [ -f "$STATE/$1" ]; then cat "$STATE/$1"; fi; }
 num() { if [ -s "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s' "$2"; fi; }
 txt() { if [ -s "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s\n' "$2"; fi; }
+# Like `txt`, except that an existing-but-empty file is the ANSWER rather than an
+# absent one. The pin-drift arms need that distinction: "the gate could not read
+# this" and "the fixture says nothing about this" are different states, and with
+# `txt` an empty file would silently fall back to the healthy default — which is
+# how an arm dies while looking alive.
+body() { if [ -f "$STATE/$1" ]; then cat "$STATE/$1"; else printf '%s\n' "$2"; fi; }
 
 case "$1" in
   compose)
@@ -110,6 +116,15 @@ case "$1" in
   exec)
     sql="${@: -1}"
     case "$sql" in
+      # The pin-drift gate asks a running container what address it dials, and the
+      # answer is a line of its /etc/hosts. The default below is the shipped
+      # docker-compose.override.yml `extra_hosts`, because a scenario that says
+      # nothing about pinning describes the clinic's healthy stack, not a void.
+      # An EXISTING-but-empty `hosts-file` is a different answer — the gate could
+      # not read it — which is why this uses `body` and not `txt`.
+      */etc/hosts*) body hosts-file "127.0.0.1 localhost
+192.168.112.3 db
+192.168.112.2 redis" ;;
       *EXTRACT*) val backup-age ;;
       *to_char*) val backup-when ;;
     esac
@@ -117,6 +132,23 @@ case "$1" in
   inspect)
     fmt="${3:-}"
     case "$fmt" in
+      # What address a container ACTUALLY holds, keyed to the container named in
+      # the call (`inspect -f FMT NAME`, so the name is $4). The defaults are the
+      # pins from docker-compose.override.yml, because the healthy clinic is what
+      # an unstated scenario describes; swapping them is how the 26 Nov drift is
+      # put on the table. `ipam-*` is the companion tell: a container compose
+      # created with a pin carries that pin in IPAMConfig, so a scenario says
+      # "recreated outside compose" by handing back `"IPAMConfig":null`.
+      *IPAddress*)
+        case "${4:-}" in
+          care-db)    body ip-care-db    "192.168.112.3" ;;
+          care-redis) body ip-care-redis "192.168.112.2" ;;
+          care-api)   body ip-care-api   "192.168.112.5" ;;
+          care-web)   body ip-care-web   "192.168.112.4" ;;
+          *)          body "ip-${4:-}"   "" ;;
+        esac ;;
+      *NetworkSettings*)
+        body "ipam-${4:-}" '{"net":{"IPAMConfig":{"IPv4Address":"192.168.112.1"}}}' ;;
       *".Image"*)        txt api-image   "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" ;;
       *".Mounts"*)
         # The script reads care-db's identity before and after the cutover. With
