@@ -986,10 +986,72 @@ Honest limit: a stall that begins and ends inside one 5-minute tick is not obser
 recovery script's own restart and a deploy's recreate all look the same, so the light reports
 the change and names no cause.
 
+### 16a. The memory series (since 2026-11-26)
+
+The probe now also samples memory in the same tick, with **no extra daemon call** and no root.
+It writes one more file beside the other two:
+
+```
+/volume1/docker/care-deploy-logs/docker-mem-samples.log
+```
+
+One line per 5-minute tick, newest last, capped at `MEM_KEEP` lines (default 4,032 = 14 days):
+
+```
+<utc iso> avail=<MB> swap=<MB> load=<1min> scan=<pgscan_direct_normal> \
+  care-api=<nowMB>/<peakMB>/<limitMB>/<failcnt>  … one per care container
+```
+
+The same readings, minus the per-container trend columns, are added to `docker-daemon-state`
+(`mem_avail_mb`, `mem_total_mb`, `swap_used_mb`, `load1`, `reclaim_scans`, `reclaim_delta`,
+`mem_now`, `mem_peak`, `mem_highest_mb`, `container_ids`). **The light ignores all of them** —
+`parseDaemonState` skips keys it does not model — so this ships with no page change, and the
+daily summary cannot start lying about memory before anyone has read it.
+
+Why it exists: a memory ceiling for `care-api` can only be chosen from **peaks across real
+clinic days**, and `docker stats` is one instant that nobody is standing in front of. Measured
+26 Nov on this box: `care-api` at 833 MiB *now* against a 4,178 MiB *all-time peak* for its
+current life, with no limit declared. A ceiling set from the first number alone would have cut
+the ERP over at a busy hour.
+
+What the columns are, because three of them are not what they look like:
+
+- `peak` is `memory.max_usage_in_bytes` — the high-water mark **for the container's current
+  life**, so the line where it steps down to ~0 *is* the recreate. That is how a deploy's
+  before/after gets read without anyone at the box, and it is why tonight's deploy doubles as
+  the 4,178 MiB baseline's replacement.
+- `failcnt` counts the times the kernel refused this container. Unbounded is not the same as
+  safe: the two ERP backup containers on this box carry **176,520** and **58,591** refusals
+  against their 3,072 MB / 512 MB limits (measured 26 Nov), while every unlimited container
+  reads 0. That is the evidence for the other side of the capacity question — the relief is in
+  those two jobs, not in clipping the API.
+- `scan` is `pgscan_direct_normal` from `/proc/vmstat`, **cumulative since boot**, so only the
+  difference between two ticks means anything (`reclaim_delta`; `unknown` after a reset, never a
+  negative rate). Direct reclaim is the kernel making a allocating process wait for memory,
+  which is the mechanism the 26 Nov storm ran through.
+- `limit` prints `0` for "no limit", because cgroup v1's sentinel
+  (`9223372036854771712`) is 19 digits and would otherwise read as a petabyte ceiling. Same
+  word `docker inspect` uses for an unpinned container.
+
+The pressure reads deliberately sit **outside** the `ping=ok` guard: during an outage `/proc` and
+the cgroup tree still answer, and the memory pressure is the reason the daemon went dark. So the
+series keeps growing through the incident it exists to explain, and the incident row in
+`docker-daemon-events` carries `avail=/swap=/load=/reclaim_delta=` on the same line as the event.
+
+Nothing is invented where a number is missing. A container with no cgroup directory reads
+`unknown`, not `0`; when no container yielded a number at all the state fields say `unknown` and
+the log's container columns collapse to `none`; and when neither `/proc` nor the cgroup tree can
+be read the probe writes **no line at all**, because 4,032 lines of the word `unknown` look like a
+series and answer nothing. On a cgroup-v2 or rootless host this is the normal state: the log's
+host fields still fill and the container columns say `none`.
+
 `scripts/dockerDaemonProbe.test.mjs` runs the real script against stub `curl`/`stat`/`mv`
-(18 scenarios), feeds each resulting file through the real `parseDaemonState` + the
-`ops.docker_daemon` check, and then breaks one protection at a time (13 mutants) to prove the
-scenarios notice. ~60 s:
+(24 scenarios), feeds each resulting file through the real `parseDaemonState` + the
+`ops.docker_daemon` check, and then breaks one protection at a time (25 mutants) to prove the
+scenarios notice. Measured 2026-11-26 on a Windows workstation: **25/25 pass in 532.91 s**
+(the battery alone is 291.83 s), and that same run is what caught the one defect this section
+documents — a host with no cgroup tree used to print `care-db:unknown care-api:unknown …`, which
+is four entries where nothing was measured (S21/S24, mutant M23):
 
 ```sh
 node node_modules/vitest/vitest.mjs run scripts/dockerDaemonProbe.test.mjs --no-file-parallelism
