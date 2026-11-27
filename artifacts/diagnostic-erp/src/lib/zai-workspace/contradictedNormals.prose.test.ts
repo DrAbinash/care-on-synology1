@@ -30,14 +30,18 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_QUICK_SELECT_TILES } from "./quick-select-library";
 import { DEFAULT_REPORT_FORMATS } from "./report-formats-library";
-import { quickSelectTilePatch } from "./quickSelectTileFixture";
+import { clinicalBoxForTile, quickSelectTilePatch } from "./quickSelectTileFixture";
+import { quickFindingPatch, type ClinicalQuickFindingBox } from "./quickSelectTilePayload";
+import type { QuickSelectTile } from "./types";
+import type { QuickSelectParameterValues } from "./quickSelectParameterContract";
 import { useWorkspace } from "./store";
 import { MRI_BRAIN_STANDARD_NORMAL_MANIFEST } from "./baselines/mriBrainStandardNormal";
 import { MRI_CERVICAL_STANDARD_NORMAL_MANIFEST } from "./baselines/mriCervicalStandardNormal";
 import { MRI_KNEE_STANDARD_NORMAL_MANIFEST } from "./baselines/mriKneeStandardNormal";
 import {
-  proseContradictedBaselines, unreconcilableNormalSentences,
+  proseContradictedBaselines, unreconcilableNormalSentences, pressKeptContradictedNormals,
 } from "./withdrawSupersededNormals";
+import { CONTRADICTED_NORMAL_RETAINED_HINT, UNOWNED_SIBLING_HINT } from "@/lib/observationLedger";
 import { buildReportingStudyContext } from "@/lib/reportingStudyContext";
 
 const ctx = buildReportingStudyContext({
@@ -387,5 +391,222 @@ describe("unreconcilableNormalSentences — what the engine may not remove, it n
     clickFazekas2();
     useWorkspace.getState().generateProfessionalReport(ctx);
     expect(page().warnings).toEqual([]);
+  });
+});
+
+/**
+ * The click door's half of the same ruling — and the half the owner's report
+ * needed.
+ *
+ * "Midline shift is noted." landed beside "No midline shift is seen." and nothing
+ * on the screen said so. The Generate door had already been held to
+ * "what this engine could not remove, it names"; the click door armed its banner
+ * only for unowned *sibling* conflicts, so a box that cannot retire a normal was
+ * silent about it. It is silent because it has nothing to say — the retirement
+ * and the naming read two different rules, and when the first one short-circuits
+ * (no `concept`, so `hasStructuredOwnership` is false and the patch takes the
+ * legacy append path) the second never fires either.
+ *
+ * The narrower question is the only defensible one for a door that writes one
+ * sentence: `unreconcilableNormalSentences` judges the WHOLE finished page, which
+ * is right for a report generator and would arm this banner for a clash two
+ * earlier presses left behind — on every click, forever. So `pressKeptContradictedNormals`
+ * intersects two rules that are already shipped and already measured: what THIS
+ * press's prose falsifies, and what the page still prints afterwards. Both fences
+ * below are that intersection doing work the page-wide rule cannot.
+ */
+const SUBDURAL = "Crescentic extra-axial collection over the right cerebral convexity, maximum thickness 7 mm, consistent with subdural hematoma.";
+
+describe("pressKeptContradictedNormals — the click door names only the contradiction it made", () => {
+  it("a press that falsifies an approved normal the page still prints names that normal", () => {
+    // The failure this closes, stated as a pure decision: the judge said the
+    // sentence is contradicted, the removal step had nothing to remove, and the
+    // page kept both statements.
+    const kept = pressKeptContradictedNormals(
+      MANIFEST, TYPED_SVD, `${PARENCHYMA_NORMAL}\n${TYPED_SVD}`,
+    );
+    expect(kept.map((k) => k.sentence)).toEqual([PARENCHYMA_NORMAL]);
+    expect(kept[0].reason.length).toBeGreaterThan(0);
+  });
+
+  it("a press says nothing about a contradiction it did not make", () => {
+    // A parenchyma clash two earlier presses left on the page is not this box's
+    // news. Run page-wide, this click would also report the parenchyma normal, and
+    // the busiest door in the app would nag about a tile nobody touched — which is
+    // why the rule is an intersection and not a re-scan.
+    const pageText = [PARENCHYMA_NORMAL, TYPED_SVD, HEMORRHAGE_NORMAL, SUBDURAL].join("\n");
+    expect(unreconcilableNormalSentences(pageText, MANIFEST).map((w) => w.sentence).sort())
+      .toEqual([HEMORRHAGE_NORMAL, PARENCHYMA_NORMAL].sort());
+    const kept = pressKeptContradictedNormals(MANIFEST, SUBDURAL, pageText);
+    expect(kept.map((k) => k.sentence)).toEqual([HEMORRHAGE_NORMAL]);
+  });
+
+  it("a press that falsifies nothing names nothing, whatever the page looks like", () => {
+    // A limitation sentence retires no approved normal, so it cannot be blamed for
+    // a clash sitting on the page. The empty-set short-circuit is what keeps this
+    // door quiet.
+    const pageText = `${PARENCHYMA_NORMAL}\n${TYPED_SVD}\n${NON_SPECIFIC}`;
+    expect(pressKeptContradictedNormals(MANIFEST, NON_SPECIFIC, pageText)).toEqual([]);
+  });
+});
+
+/** The clinic's own Midline shift row: the factory's label, the wording its
+ *  radiologist typed, and NONE of the ownership the seed was locked out of
+ *  writing — which is the box the owner reported. Measured, the stripped Fazekas
+ *  box is NOT a stand-in for it: the legacy path's own `ANATOMY_ALIASES` know
+ *  "brain parenchyma", so that click replaces the normal by accident of
+ *  vocabulary. No "midline" entry exists, and that is the defect. */
+const CLINIC_MIDLINE_SENTENCE = "Midline shift is noted.";
+const MIDLINE_NORMAL = TEXT_OF("midline");
+
+function midlineTile(): QuickSelectTile {
+  const tile = DEFAULT_QUICK_SELECT_TILES.find((t) => t.label === "Midline shift");
+  if (!tile) throw new Error("Midline shift is not in the catalogue");
+  return tile;
+}
+
+function clickClinicMidlineBox() {
+  // The clinic's row verbatim: `add_radiology_smart_reporting.sql:56` seeds
+  // ('Brain','Midline shift','Midline shift is noted.','Midline shift as
+  // described.',33) — five columns, no concept, no conflict group, no baseline.
+  // The factory seed later adopts that row for its identity and stamps
+  // `customized_at`, which is the lockout; the shipped tile's own sentence asks
+  // for a side ("Midline shift of ___ mm toward the {side}.") and this one does
+  // not, so the prose columns come from the clinic, not from the tile.
+  const stripped: ClinicalQuickFindingBox = {
+    ...clinicalBoxForTile(midlineTile(), "findings"),
+    findingText: CLINIC_MIDLINE_SENTENCE,
+    impressionText: "Midline shift as described.",
+    recommendationText: "",
+    concept: null,
+    conflictGroup: "",
+    baselineReplaces: "",
+    properties: "",
+  };
+  const outcome = useWorkspace.getState()
+    .applyPathologyOverlay(quickFindingPatch(stripped, { region: stripped.studyType }, {}));
+  if (outcome !== "applied") throw new Error(`the clinic's Midline shift box was refused: ${outcome}`);
+}
+
+/** The shipped Mass lesion sentence at the side this press selected — read off the
+ *  catalogue so the assertion cannot drift from the prose the clinic receives. */
+const MASS_SENTENCE = "Brain parenchyma contains a right mass lesion with surrounding edema and mass effect.";
+
+/** A shipped box driven in the ADOPTED shape: factory label, factory wording, and none of
+ *  the ownership columns the seed was locked out of writing. */
+function clickAdoptedBox(label: string, params: QuickSelectParameterValues = {}) {
+  const tile = DEFAULT_QUICK_SELECT_TILES.find((t) => t.label === label);
+  if (!tile) throw new Error(`${label} is not in the catalogue`);
+  const stripped: ClinicalQuickFindingBox = {
+    ...clinicalBoxForTile(tile, "findings"),
+    concept: null,
+    conflictGroup: "",
+    baselineReplaces: "",
+    properties: "",
+  };
+  const outcome = useWorkspace.getState()
+    .applyPathologyOverlay(quickFindingPatch(stripped, { region: stripped.studyType }, params));
+  if (outcome !== "applied") throw new Error(`the adopted ${label} box was refused: ${outcome}`);
+}
+
+/** The same box the clinic ships today — ownership columns intact — which is the control
+ *  side of every pair below. */
+function clickShippedBox(label: string, params: QuickSelectParameterValues = {}) {
+  const tile = DEFAULT_QUICK_SELECT_TILES.find((t) => t.label === label);
+  if (!tile) throw new Error(`${label} is not in the catalogue`);
+  const outcome = useWorkspace.getState()
+    .applyPathologyOverlay(quickSelectTilePatch(tile, "findings", params));
+  if (outcome !== "applied") throw new Error(`${label} was refused: ${outcome}`);
+}
+
+describe("the click door arms its own banner for a normal it could not retire", () => {
+  it("the reported click is named once, by the rule that already reached it", () => {
+    reset();
+    clickClinicMidlineBox();
+    const r = page();
+
+    // The defect, unprefixed: both statements on one page.
+    expect(r.findings).toContain(CLINIC_MIDLINE_SENTENCE);
+    expect(r.findings).toContain(MIDLINE_NORMAL);
+    // Measured before this rule existed, and why the overlap resolves the way it does:
+    // the ledger's sibling rule already names an explicitly negated normal whose refutation
+    // shares a distinctive word, so on the owner's own case the banner was not silent — it
+    // said "Another sentence in these Findings contradicts this finding." One sentence gets
+    // one line, and the older wording stays authoritative where it applies; this rule's
+    // reach is the normal phrased as a positive, which that matcher cannot see at all
+    // (pinned by the two tests below).
+    const named = r.warnings.filter((w) => w.sentence.includes(MIDLINE_NORMAL));
+    expect(named.length).toBe(1);
+    expect(named[0].hint).toBe(UNOWNED_SIBLING_HINT);
+    expect(r.warnings.length).toBe(1);
+  });
+
+  it("a normal phrased as a positive is named by this rule, because the sibling rule cannot see it", () => {
+    // Census over the whole shipped findings catalogue driven through the real store in the
+    // adopted shape (140 tiles, ownership columns blanked): 27 presses leave an approved
+    // normal they falsify printed on the page, and the one they leave most often is this
+    // sentence — under Glioma recurrence, Mass lesion, Cerebral edema, AVM, Contusion,
+    // Demyelinating lesion, Microbleeds, Lacunar infarcts and more. It carries no negation
+    // word, and the ledger's matcher only ever fires on a sentence that does
+    // (`SIBLING_DENIAL`, `observationLedger.ts:688`), so the banner stayed empty while the
+    // Findings said the parenchyma was normal in signal intensity and described a right mass
+    // with edema and mass effect. The midline case the owner reported IS covered by the
+    // sibling rule; this one was not, and it is the wider half of the same defect.
+    reset();
+    clickAdoptedBox("Mass lesion", { side: "right" });
+    const r = page();
+
+    expect(r.findings).toContain(MASS_SENTENCE);
+    expect(r.findings).toContain(PARENCHYMA_NORMAL);
+    // The blindness, stated as a fact about the shipped sentence rather than as a guess
+    // about why no warning appeared.
+    expect(PARENCHYMA_NORMAL).not.toMatch(
+      /\b(no|without|absence of|not identified|not seen|free of|no evidence|no definite|no obvious|no significant)\b/i,
+    );
+    const named = r.warnings.filter((w) => w.sentence.includes(PARENCHYMA_NORMAL));
+    expect(named.length).toBe(1);
+    expect(named[0].hint).toBe(CONTRADICTED_NORMAL_RETAINED_HINT);
+    expect(named[0].sentence).toContain("kept");
+    expect(r.warnings.length).toBe(1);
+  });
+
+  it("the same box with its shipped ownership retires the parenchyma normal and arms nothing", () => {
+    // Control for the test above, the same pair shape as the midline control: ownership
+    // intact, so the normal goes and there is nothing left to name.
+    reset();
+    clickShippedBox("Mass lesion", { side: "right" });
+    const r = page();
+    expect(r.findings).not.toContain(PARENCHYMA_NORMAL);
+    expect(r.warnings).toEqual([]);
+  });
+
+  it("pressing Generate after the click does not print the same line twice", () => {
+    // Measured while sizing this rule: the click armed one parenchyma line, pressing
+    // Generate armed the same line again, and the banner showed the clash twice. The
+    // duplication was in the shared arm helper, not in the new rule — its key compared the
+    // stored line, which carries this rule's own " — kept, …" tail, against the bare
+    // sentence, so no stored line ever matched a new one. One sentence, one line, now and
+    // across doors.
+    reset();
+    clickShippedBox("Aneurysm", { side: "right" });
+    clickShippedBox("Glioma recurrence");
+    expect(page().warnings.filter((w) => w.sentence.includes(PARENCHYMA_NORMAL)).length).toBe(1);
+    useWorkspace.getState().generateProfessionalReport(ctx);
+    const after = page().warnings.filter((w) => w.sentence.includes(PARENCHYMA_NORMAL));
+    expect(after.length).toBe(1);
+    expect(after[0].hint).toBe(CONTRADICTED_NORMAL_RETAINED_HINT);
+  });
+
+  it("the same box with its shipped ownership retires the normal and arms nothing", () => {
+    // The control, and the pair that makes the test above a measurement rather
+    // than a tautology: same label, same examination, ownership intact — the
+    // normal goes, so there is nothing left to name.
+    reset();
+    const outcome = useWorkspace.getState()
+      .applyPathologyOverlay(quickSelectTilePatch(midlineTile(), "findings", { side: "right" }));
+    if (outcome !== "applied") throw new Error(`Midline shift was refused: ${outcome}`);
+    const r = page();
+    expect(r.findings).not.toContain(MIDLINE_NORMAL);
+    expect(r.warnings).toEqual([]);
   });
 });

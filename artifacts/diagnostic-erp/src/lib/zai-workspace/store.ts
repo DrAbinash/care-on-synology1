@@ -241,7 +241,7 @@ import {
   claimRetiredBaselines, mergedFindingsWithdrawal, retainedNormalReviewWarnings, withdrawSupersededNormals,
   anchorContributionForWithheld, anchorAfterRetiredBaselineOwner, claimWithheldIncomingNormals,
   filterWithheldFromIncoming, withheldIncomingNormalSentences,
-  proseContradictedBaselines, unreconcilableNormalSentences,
+  proseContradictedBaselines, unreconcilableNormalSentences, pressKeptContradictedNormals,
 } from "./withdrawSupersededNormals";
 import { anchorsEqual } from "@/lib/observationAnchor";
 import type { CoverageMark } from "@/lib/coverageMarks";
@@ -4509,11 +4509,36 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       findings: result.narrative.findings,
       patches: nextPatches.map(toLedgerPatch),
     });
-    const ownershipReviewWarnings = siblingHits.map((w) => ({
-      sentence: w.sentence,
-      token: w.token,
-      hint: UNOWNED_SIBLING_HINT,
-    }));
+    // The click door's half of "what the engine could not remove, it names". The whole
+    // report generator runs `unreconcilableNormalSentences` over the finished page (above,
+    // at the Generate door); run on every click that would arm its banner for a
+    // contradiction two earlier presses left behind, so this door asks the narrower
+    // question — of the sentences THIS box just wrote, which falsify an approved normal
+    // the page still prints. The clinic's reported shape is a box with no `concept`: the
+    // legacy append path lets it write beside the approved normal instead of replacing it.
+    // Measured, that case was not entirely silent — the sibling rule below does name
+    // "No midline shift is seen." — but a normal phrased as a positive is invisible to it,
+    // which is the half this rule adds.
+    const pressedFormatName = (get().appliedFormatName ?? "").trim();
+    const pressedManifest = pressedFormatName
+      ? get().reportFormats.find((f: ReportFormat) => (f.name ?? "").trim() === pressedFormatName)?.baselineManifest
+      : null;
+    const contestedNormals = pressKeptContradictedNormals(
+      pressedManifest?.observations ?? [], incoming.findings ?? "", result.narrative.findings,
+    );
+    // Overlap with the sibling rule is resolved inside `retainedNormalReviewWarnings`:
+    // `SIBLING_DENIAL` matches a page sentence only when it carries an explicit negation,
+    // so the two rules agree on "No midline shift is seen." (the sibling line stays, this
+    // one is dropped — the older wording already says it) and diverge on a normal phrased
+    // as a positive, "…are normal in size and configuration.", which the sibling matcher
+    // cannot see whatever contradicts it. Measured: the Generate door already names the
+    // positive-phrased parenchyma clash for 27 of 140 catalogue presses; this door now
+    // says it when the press that makes it happens, instead of waiting for a report
+    // rebuild.
+    const ownershipReviewWarnings = retainedNormalReviewWarnings(
+      siblingHits.map((w) => ({ sentence: w.sentence, token: w.token, hint: UNOWNED_SIBLING_HINT })),
+      contestedNormals,
+    );
     // (The ask-first gate and the system-normal yield both live ABOVE, right
     // after the overlay probe — nothing between here and the commit writes.)
     set({

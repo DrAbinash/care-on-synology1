@@ -171,7 +171,7 @@ describe("two boxes that disagree about one anatomy", () => {
     expect(h.warnings.length).toBeGreaterThan(0);
   });
 
-  it("T9 no pair of the 33 shipped brain boxes produces a location-word warning", () => {
+  it("T9 no pair of the 33 shipped brain boxes warns beyond the three vetted classes", () => {
     // The whole-catalogue control, run as a test so a future box that renders a
     // new anatomical adjective into a normal sentence fails here rather than in
     // front of a radiologist. Both click orders, because retirement is
@@ -196,7 +196,7 @@ describe("two boxes that disagree about one anatomy", () => {
       }
     }
     const distinct = [...new Set(noise.map((n) => n.split(" -> ")[1]))].sort();
-    // Every one of these is a normal clause travelling INSIDE an abnormal tile's own
+    // The first two are a normal clause travelling INSIDE an abnormal tile's own
     // finding — the T1/T2 class, where the radiologist clicked the finding and the
     // clause is printed and named, never silently deleted. The three dedicated-normal
     // classes this list used to carry ("Normal brain parenchyma" beside the
@@ -205,9 +205,21 @@ describe("two boxes that disagree about one anatomy", () => {
     // the shared contradiction rule: a dedicated normal tile clicked after an
     // abnormal no longer reintroduces the sentence that abnormal owns, so the
     // contradiction — and its warning — never reaches the page.
+    //
+    // The third entry is not a location-word warning and was not added to excuse one.
+    // `build` clicks and reads the banner; it never presses Generate, and this pair of
+    // presses was measured to produce the identical line from the shipped whole-report
+    // door on the identical page (Aneurysm + Glioma recurrence: the Findings still print
+    // "Brain parenchyma shows normal signal intensity…" above an enhancing frontal mass
+    // with edema). What changed is that the click door now says what the report generator
+    // already said, at the press that makes it true, instead of waiting for a rebuild.
+    // No deletion rides on it: the sentence stays, the line names it once, and the
+    // sentence-keyed dedupe in `retainedNormalReviewWarnings` is what keeps these two
+    // doors from printing the same clash twice.
     expect(distinct, `unexpected warnings:\n${noise.join("\n")}`).toEqual([
       "confluent: No confluent lesions.",
       "midline: No midline shift.",
+      "this exam · brain_parenchyma: Brain parenchyma shows normal signal intensity with preserved grey-white differentiation. — kept, it is this examination's approved normal, and this door could not remove it.",
     ]);
   }, 60_000);
 });
