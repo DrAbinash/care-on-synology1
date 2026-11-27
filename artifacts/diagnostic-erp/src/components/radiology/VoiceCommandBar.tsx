@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { VoiceSession } from "@/hooks/useVoiceSession";
 import type { VoiceSafetyClass } from "@/lib/voiceSafetyPolicy";
+import { engineBadge } from "@/lib/voiceTranscription";
 import VoiceComposerPreviewPanel from "@/components/radiology/VoiceComposerPreview";
 
 const SAFETY_CHIP: Record<VoiceSafetyClass, { label: string; cls: string }> = {
@@ -54,6 +55,7 @@ export default function VoiceCommandBar({
   const [helpOpen, setHelpOpen] = useState(false);
 
   const statusText = voice.statusLabel;
+  const engine = engineBadge(voice.providerKind);
   const statusCls = !voice.enabled || voice.uiState === "unsupported" || voice.uiState === "error"
     ? "bg-red-50 text-red-800 border-red-300"
     : voice.uiState === "listening" || voice.uiState === "requesting-permission"
@@ -125,9 +127,20 @@ export default function VoiceCommandBar({
           {voice.phase === "processing" && <Loader2 size={9} className="animate-spin" />}
           {statusText}
         </span>
-        {!embedded && (
-          <span className="text-muted-foreground text-[10px]" data-testid="voice-provider">{voice.providerLabel}</span>
-        )}
+        {/* The engine is named in EVERY layout, embedded included: the workspace
+            renders this bar embedded only, so the old `!embedded` guard meant a
+            radiologist dictating through the cloud provider saw nothing on screen
+            saying so. The title carries the full provider name and where the audio
+            goes — the same facts the Settings screen discloses. */}
+        <span
+          data-testid="voice-engine"
+          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border text-[10px] font-semibold shrink-0 ${
+            engine.cloud ? "bg-amber-50 text-amber-800 border-amber-300" : "bg-slate-100 text-slate-700 border-slate-300"}`}
+          title={`${voice.providerLabel} — ${engine.privacy}`}
+        >
+          {engine.short}
+          {engine.cloud && <span data-testid="voice-engine-cloud">⚠ cloud</span>}
+        </span>
         {/* Command vs dictation mode + dictation target */}
         <select
           className="h-6 text-[10px] border rounded-md px-1 bg-background text-muted-foreground shrink-0"
