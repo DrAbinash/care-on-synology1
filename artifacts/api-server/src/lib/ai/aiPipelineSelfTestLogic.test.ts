@@ -121,6 +121,34 @@ describe("aiPipelineSelfTestLogic", () => {
     expect(r.summary).toMatch(/parser|final_shape/i);
   });
 
+  it("a stopped clean-runner leg cannot be hidden behind a PASS headline", () => {
+    // Measured 26 Nov: the matrix hard-stopped on its own unload wait, the 6-image
+    // provider probe was therefore skipped (pass=false), and the verdict was still PASS —
+    // because PASS is decided by the full-CARE probes, which had run. The headline stays
+    // PASS (the pipeline really did draft), but it must say what was not measured.
+    const inputs = {
+      noMri: false,
+      directGeneratePass: true,
+      directChatPass: true,
+      providerOnly1Pass: true,
+      providerOnly6Pass: false,
+      fullCare1Pass: true,
+      fullCare6Pass: true,
+    };
+    const stopped = deriveSelfTestFinal({ ...inputs, gpuContextHardStop: "runner_not_cleared" });
+    expect(stopped.final).toBe("PASS");
+    expect(stopped.summary).toContain("runner_not_cleared");
+    expect(stopped.summary).toMatch(/residency and per-ctx latency were NOT measured/);
+
+    const clean = deriveSelfTestFinal({ ...inputs, gpuContextHardStop: "none" });
+    expect(clean.final).toBe("PASS");
+    expect(clean.summary).not.toMatch(/NOT measured/);
+
+    // A run where the matrix never ran at all must not be blamed for it either.
+    const unrun = deriveSelfTestFinal({ ...inputs });
+    expect(unrun.summary).not.toMatch(/NOT measured/);
+  });
+
   it("empty output is never READY (shadow usability)", () => {
     const u = classifyShadowDraftUsability({
       acceptedFindings: [],

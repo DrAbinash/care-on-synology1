@@ -73,6 +73,10 @@ import {
   type OllamaPsSnapshot,
 } from "./ollamaRunnerDiagnostics";
 import {
+  isRunnerContamination,
+  type RunnerDisposition,
+} from "./runnerAbsenceWait";
+import {
   decideGpuContextProbeAction,
   formatGpuContextDiagnosticReport,
   GPU_CONTEXT_CLEAN_RUNNER_MATRIX,
@@ -794,6 +798,7 @@ async function runGenerateAiForTaskProbe(opts: {
   let runnersBefore: OllamaPsSnapshot | null = null;
   let runnersAfter: OllamaPsSnapshot | null = null;
   let runnerClearedBeforeRequest: boolean | null = null;
+  let runnerDisposition: RunnerDisposition | null = null;
   let unloadWaitDetail: string | null = null;
   if (opts.captureRunners || opts.unloadBefore) {
     runnersBefore = await fetchOllamaPs(opts.endpointUrl);
@@ -802,11 +807,13 @@ async function runGenerateAiForTaskProbe(opts: {
     const cleared = await unloadAndWaitUntilAbsent({
       endpointUrl: opts.endpointUrl,
       model: opts.model,
+      requestedNumCtx: opts.numCtx ?? null,
     });
-    runnerClearedBeforeRequest = cleared.ok;
+    runnerClearedBeforeRequest = cleared.disposition === "absent";
+    runnerDisposition = cleared.disposition;
     unloadWaitDetail = cleared.detail;
     runnersBefore = cleared.wait.lastPs;
-    if (!cleared.ok) {
+    if (isRunnerContamination(cleared.disposition)) {
       const probeCompletedAt = new Date().toISOString();
       return {
         label: opts.label,
@@ -821,13 +828,15 @@ async function runGenerateAiForTaskProbe(opts: {
         responseLength: 0,
         parserSuccess: null,
         candidateCount: null,
-        safeError: `STOP — runner not absent after unload (${cleared.detail})`,
+        safeError: `STOP — runner residency invalidates the probe (${cleared.detail})`,
         stages: [],
         configuredNumCtx: opts.configuredNumCtx ?? null,
         requestedNumCtx: opts.numCtx ?? null,
         estimatedRequestTokens,
         usableOutput: false,
         errorCode: "RUNNER_NOT_CLEARED",
+        runnerDisposition: cleared.disposition,
+        unloadWaitDetail,
         timing: {
           probeStartedAt,
           providerRequestStartedAt: null,
@@ -837,7 +846,6 @@ async function runGenerateAiForTaskProbe(opts: {
         runnersBefore: runnersBefore ?? undefined,
         runnersAfter: runnersBefore ?? undefined,
         runnerClearedBeforeRequest: false,
-        unloadWaitDetail,
       };
     }
   }
@@ -958,6 +966,7 @@ async function runGenerateAiForTaskProbe(opts: {
     runnersBefore: runnersBefore ?? undefined,
     runnersAfter: runnersAfter ?? undefined,
     runnerClearedBeforeRequest,
+    runnerDisposition,
     unloadWaitDetail,
   };
 
@@ -1111,6 +1120,7 @@ async function runGpuContextMatrixSection(opts: {
         psBefore: null,
         psAfter: null,
         runnerClearedBeforeRequest: null,
+        runnerDisposition: null,
       });
       continue;
     }
@@ -1170,6 +1180,7 @@ async function runGpuContextMatrixSection(opts: {
       psBefore: psSummaryOrNull(gp.runnersBefore as OllamaPsSnapshot | undefined),
       psAfter: psSummaryOrNull(gp.runnersAfter as OllamaPsSnapshot | undefined),
       runnerClearedBeforeRequest: gp.runnerClearedBeforeRequest ?? null,
+      runnerDisposition: gp.runnerDisposition ?? null,
     };
     gpuRows.push(row);
     if (gp.errorCode === "GPU_OUT_OF_MEMORY" || gp.errorCode === "RUNNER_NOT_CLEARED") {
@@ -2128,9 +2139,14 @@ async function executeSelfTest(
         responseLength: 0,
         parserSuccess: null,
         candidateCount: null,
-        safeError: "SKIPPED after GPU_OUT_OF_MEMORY — refused overlapping/enlarged residency risk",
+        safeError:
+          gpuHardStop === "runner_not_cleared"
+            ? "SKIPPED — the clean-runner leg never got an absent runner, so this probe was refused rather than run on top of a resident KV cache"
+            : "SKIPPED after GPU_OUT_OF_MEMORY — refused overlapping/enlarged residency risk",
         stages: [],
-        errorCode: "GPU_OUT_OF_MEMORY",
+        // The two stops are different faults with different fixes; printing the OOM label
+        // on a residency stop sent the operator to the VRAM settings for a scheduler problem.
+        errorCode: gpuHardStop === "runner_not_cleared" ? "RUNNER_NOT_CLEARED" : "GPU_OUT_OF_MEMORY",
         requestedNumCtx: prod6Ctx.requestedNumCtx,
         configuredNumCtx: runtime.ollamaNumCtx,
       };
@@ -2275,6 +2291,7 @@ async function executeSelfTest(
       contextProbe8192Pass: p68192?.pass ?? null,
       contextProbe16384Pass: p616384?.pass ?? null,
       contextBudgetExceeded,
+      gpuContextHardStop: gpuHardStop,
     });
     job.final = derived.final;
     job.summary = seq.ok

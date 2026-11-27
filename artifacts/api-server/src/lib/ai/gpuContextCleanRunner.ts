@@ -2,10 +2,13 @@
  * GPU / context clean-runner probe matrix for CARE UI self-test.
  * Diagnostic only — does not change production overnight/draft defaults.
  *
- * Probes unload qwen and wait until /api/ps shows the runner absent before each request.
+ * Probes unload the model, then wait for /api/ps to show the runner gone (or for the
+ * runner's own reported expiry, capped) before each request. A runner that is still
+ * resident at exactly the requested num_ctx is measured and recorded, not waited out.
  */
 import type { OllamaPsSnapshot } from "./ollamaRunnerDiagnostics";
 import { formatPsSummary } from "./ollamaRunnerDiagnostics";
+import { isRunnerContamination, type RunnerDisposition } from "./runnerAbsenceWait";
 
 export interface GpuContextProbeCell {
   id: string;
@@ -58,6 +61,11 @@ export interface GpuContextProbeRow {
   psBefore: string | null;
   psAfter: string | null;
   runnerClearedBeforeRequest: boolean | null;
+  /**
+   * How the unload wait ended for this cell; null only on a skipped cell, which never
+   * unloaded. `runnerClearedBeforeRequest` is the same fact reduced to a boolean.
+   */
+  runnerDisposition: RunnerDisposition | null;
 }
 
 export type GpuContextHardStop =
@@ -106,11 +114,13 @@ export function decideGpuContextProbeAction(opts: {
     };
   }
 
-  const uncleared = opts.prior.find((r) => r.runnerClearedBeforeRequest === false);
-  if (uncleared) {
+  const contaminated = opts.prior.find(
+    (r) => r.runnerDisposition !== null && isRunnerContamination(r.runnerDisposition),
+  );
+  if (contaminated) {
     return {
       action: "skip",
-      reason: `STOP — runner not absent after unload before ${uncleared.id}`,
+      reason: `STOP — ${contaminated.runnerDisposition} before ${contaminated.id}`,
       hardStop: "runner_not_cleared",
     };
   }
@@ -133,7 +143,11 @@ export function decideGpuContextProbeAction(opts: {
 
   if (opts.cell.optional) {
     const requiredFailedHard = opts.prior.some(
-      (r) => !r.optional && !r.skipped && (r.gpuOutOfMemory || r.runnerClearedBeforeRequest === false),
+      (r) =>
+        !r.optional
+        && !r.skipped
+        && (r.gpuOutOfMemory
+            || (r.runnerDisposition !== null && isRunnerContamination(r.runnerDisposition))),
     );
     if (requiredFailedHard) {
       return {
@@ -170,7 +184,7 @@ export function formatGpuContextDiagnosticReport(opts: {
     `hardStop: ${opts.hardStop}`,
     `productionDefaultsChanged: ${opts.productionDefaultsChanged === true}`,
     "",
-    "id | imgs | num_ctx | result | http | ms | estTok | reqTok | availCtx | err | respLen | parser | cands | psBefore | psAfter | note",
+    "id | imgs | num_ctx | result | http | ms | estTok | reqTok | availCtx | err | runner | respLen | parser | cands | psBefore | psAfter | note",
   ];
   for (const r of opts.rows) {
     const result = r.skipped
@@ -196,6 +210,7 @@ export function formatGpuContextDiagnosticReport(opts: {
         r.ollamaRequestTokens ?? "—",
         r.ollamaAvailableContext ?? "—",
         r.errorCode ?? "—",
+        r.runnerDisposition ?? "—",
         r.responseLength ?? "—",
         r.parserSuccess == null ? "—" : String(r.parserSuccess),
         r.candidateCount ?? "—",
@@ -207,8 +222,9 @@ export function formatGpuContextDiagnosticReport(opts: {
   }
   lines.push("");
   lines.push("Notes:");
-  lines.push("- Each probe: unload → wait /api/ps absent → request → capture /api/ps after.");
-  lines.push("- Stop on GPU_OUT_OF_MEMORY or uncleared runner; skip useless larger N@same ctx after CONTEXT_BUDGET_EXCEEDED.");
+  lines.push("- Each probe: unload → wait /api/ps absent (budget = the runner's own expires_at, capped) → request → capture /api/ps after.");
+  lines.push("- runner column: absent | resident-matching-ctx (proceeds, the KV cache is the requested size) | resident-other-ctx | resident-unknown-ctx | ps-unreadable.");
+  lines.push("- Stop on GPU_OUT_OF_MEMORY or a contaminating residency; skip useless larger N@same ctx after CONTEXT_BUDGET_EXCEEDED.");
   lines.push("- Minimal benchmark: 1@4096, 2@4096, 1@6144 (extended matrix available as GPU_CONTEXT_EXTENDED_MATRIX).");
   return lines.join("\n");
 }
