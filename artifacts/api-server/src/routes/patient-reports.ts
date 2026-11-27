@@ -133,6 +133,7 @@ import {
   applyInstitutionalTemplateOverrides,
   buildReportSurfaceCss,
   DEFAULT_INSTITUTIONAL_STYLE,
+  effectiveFormatNudge,
   parseReportFormatNudge,
   type ReportFormatNudge,
 } from "../lib/institutionalReportStyle";
@@ -2827,7 +2828,7 @@ patientReportsRouter.get("/:id/signing-readiness", async (req, res) => {
     return;
   }
   try {
-    const record = await freezeSignedReportPresentation(id, undefined, true);
+    const record = await freezeSignedReportPresentation(id, undefined, { certifyOnly: true });
     res.json({ ready: true, templateKey: record.templateKey, templateVersion: record.version });
   } catch (err) {
     if (err instanceof SignedPresentationCertificateError) {
@@ -3076,6 +3077,15 @@ patientReportsRouter.post("/:id/sign", async (req, res) => {
     return;
   }
   const signedAt = new Date();
+  // The size the radiologist proofed the document at, in the ± Font/Spacing
+  // steppers beside the Sign button. Those steps live in the browser's state, so
+  // until now pressing Sign threw them away and the signed PDF re-derived its
+  // page from the unfrozen default — which is exactly how a one-page draft became
+  // a two-page signed report. Read here, frozen with the signature below.
+  const approvedFormat = parseReportFormatNudge({
+    fontSizeSteps: b.fontSizeSteps,
+    spacingSteps: b.spacingSteps,
+  });
   // PR-1 (F1) — one transaction for the whole signing event: the status flip, the
   // presentation freeze and the audit entry. Before this they were three separate
   // auto-committing statements with no error handling between them, so the clinic
@@ -3095,7 +3105,7 @@ patientReportsRouter.post("/:id/sign", async (req, res) => {
         status: "pending_verification",
       }).where(eq(patientReportsTable.id, id)).returning();
       if (!updated) return undefined;
-      await freezeSignedReportPresentation(updated.id, tx);
+      await freezeSignedReportPresentation(updated.id, tx, { format: approvedFormat });
       await auditLifecycleEvent(
         "legacy_sign",
         { userId: session?.subjectId, userName: session?.subjectName, role: session?.role },
@@ -3878,7 +3888,7 @@ async function certifyPresentationCertificate(
 export async function freezeSignedReportPresentation(
   reportId: number,
   executor?: ReportsTx,
-  certifyOnly?: boolean,
+  opts?: { certifyOnly?: boolean; format?: ReportFormatNudge | null },
 ): Promise<TemplateVersionRecord> {
   // Freeze the STANDARD (clinical) identity WITH its full definition, so the
   // finalized report re-renders exactly even if the version row is later lost.
@@ -3923,8 +3933,10 @@ export async function freezeSignedReportPresentation(
   // name, registration number or timestamp from a document that already attests
   // them. Captured, not required — see the note above.
   const style = await resolveInstitutionalStyle(report);
-  if (certifyOnly) return record;
-  await freezeReportPresentation(reportId, record, frozenIdentity, captureSignerDisplay(style), executor);
+  if (opts?.certifyOnly) return record;
+  await freezeReportPresentation(
+    reportId, record, frozenIdentity, captureSignerDisplay(style), opts?.format ?? null, executor,
+  );
   return record;
 }
 
@@ -4099,15 +4111,24 @@ async function renderReportVersionHtml(reportId: number, autoPrint: boolean, use
     showDigitalSignature, showTimestamp, showQrVerification,
   } = signerFlags;
 
-  // A preview typography nudge is a request-scoped choice, and a signed report has
-  // already answered that question: it was authorized at a size. So the nudge is
-  // dropped here for anything signed, rather than applied and disclosed — two
-  // different PDFs of one signed document is the defect this path exists to prevent.
+  // A preview typography nudge is a request-scoped choice, and a signed report
+  // has already answered that question: it was authorized at a size. That size is
+  // the ± steps the radiologist had the steppers on when they pressed Sign, frozen
+  // in the same snapshot as the template, the identity and the signer flags, and it
+  // is what every reprint of the signed document must show — which is the whole
+  // reason a draft that fits one page no longer prints as two. A nudge arriving on
+  // a later request is a request to re-typeset a document that has already been
+  // attested, so it is dropped rather than applied and disclosed; two different
+  // PDFs of one signed document is the defect this path exists to prevent.
   // `isSignedArtifact` is the same three-witness test every other signed-report
   // guard in this repo uses, and the freeze row is checked beside it because that
   // read is best-effort (`.catch(() => null)`): direct evidence of a signing event
   // counts even when the row's own columns are mid-migration.
-  const formatNudge = frozenPresentation || isSignedArtifact(r) ? null : (format ?? null);
+  const formatNudge = effectiveFormatNudge({
+    frozenFormat: frozenPresentation?.format ?? null,
+    isSigned: !!frozenPresentation || isSignedArtifact(r),
+    liveFormat: format,
+  });
   const sigPrimary = r.signatureId ? (await db.select().from(signaturesTable).where(eq(signaturesTable.id, r.signatureId)))[0] : null;
   const sigVerifier = r.verifiedBySignatureId ? (await db.select().from(signaturesTable).where(eq(signaturesTable.id, r.verifiedBySignatureId)))[0] : null;
 

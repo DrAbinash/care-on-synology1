@@ -32,6 +32,7 @@ const OVERLAYS = "components/radiology/workspace/WorkspaceOverlays.tsx";
 const CANVAS = "components/radiology/workspace/ReportCanvas.tsx";
 const LINK_DIALOG = "components/radiology/LinkStudyDialog.tsx";
 const ALIGNER = "lib/impressionRecommendationWiring.ts";
+const LIFECYCLE = "lib/radiologyReportLifecycle.ts";
 
 /**
  * The text of one `useMemo` declaration, bounded by its own closing `}, [`
@@ -267,5 +268,40 @@ describe("composer audit 2 — DEMOGRAPHY/NAME OF TEST: the billed name reaches 
     // The billed name outranks the DICOM description (one rule, every door).
     expect(block.indexOf("testName")).toBeLessThan(block.indexOf("studyDescription"));
     expect(block).not.toMatch(/titleFallback:\s*\n?\s*worklistDetailQ\.data\?\.(studyDescription|testName)\s*\?\?/);
+  });
+});
+
+/**
+ * The size a report is signed at travels on THREE wires, and a break in any one
+ * of them reproduces the clinic's own complaint — one page unsigned, two signed —
+ * without failing any behavioural test, because each wire looks fine alone. The
+ * lifecycle test proves the POST body carries the steps; these pins prove the two
+ * hops that fill it, which is where the value used to die with the preview URL.
+ */
+describe("composer audit 2 — SIGN: the approved typography reaches the signing event", () => {
+  it("20. the finalize payload reads the steps at press time instead of remembering them", () => {
+    const src = read(FINALIZE);
+    expect(src).toContain("printFormat: getPrintFormat?.() ?? null");
+  });
+
+  it("21. the workspace hands that reader to the gate and feeds it the live value", () => {
+    const src = read(CLINICAL_UI);
+    // The ref exists because `useStudyFinalize` is constructed before the hook
+    // that owns the steps — a plain value here would be the render's, not the
+    // press's, and an un-written ref would be a reader of nothing.
+    expect(src).toContain("getPrintFormat,");
+    expect(src).toContain("printFormatForSignRef.current = printFormat;");
+    expect(src).toContain("() => printFormatForSignRef.current");
+  });
+
+  it("22. the sign POST carries the steps only when there is a size to record", () => {
+    const src = read(LIFECYCLE);
+    const at = src.indexOf("const approvedSize");
+    expect(at, "approvedSize is gone: the signing event stopped recording a size").toBeGreaterThan(-1);
+    expect(src.slice(at, at + 200)).toContain("hasPrintFormatAdjustment(printFormat)");
+    // Ordered rather than windowed: what matters is that the POST spreads the
+    // value the guard computed, and the block between them is prose.
+    const spread = src.indexOf("...(approvedSize ?? {})", at);
+    expect(spread, "the sign body no longer spreads the approved size").toBeGreaterThan(at);
   });
 });

@@ -127,6 +127,61 @@ describe("finalizeRadiologyReport — auto-sign identity safety", () => {
     expect(mockPost).toHaveBeenCalledWith("/api/patient-reports/99/sign", { signatureId: 1 });
   });
 
+  // The owner's two PDFs of 27 Nov: one page unsigned, two signed. The ± steps in
+  // the preview toolbar are how a radiologist makes a report fit, and their value
+  // reached only the preview URL — the signing event never heard about them, so
+  // the server re-typeset the signed document from the unfrozen default. The
+  // freeze now stores what arrives here, which is why it has to arrive.
+  it("carries the size the preview was showing into the signing event", async () => {
+    mockSignatures = [{ id: 1, name: "Dr. Asha Rao", role: "Radiologist", isActive: true }];
+    mockHappyReportCreation();
+    const result = await finalizeRadiologyReport(
+      { patientId: 2, studyId: 1, worklistId: 1 },
+      { ...CONTENT, printFormat: { fontSizeSteps: -2, spacingSteps: 0 } },
+    );
+    expect(result.signed).toBe(true);
+    expect(mockPost).toHaveBeenCalledWith("/api/patient-reports/99/sign", {
+      signatureId: 1,
+      fontSizeSteps: -2,
+      spacingSteps: 0,
+    });
+  });
+
+  it("posts exactly the body it always posted when neither stepper was touched", async () => {
+    // The zero case is the common one, and it must stay byte-identical: sending
+    // `0`/`0` would make every signed report claim an approved size it never had.
+    mockSignatures = [{ id: 1, name: "Dr. Asha Rao", role: "Radiologist", isActive: true }];
+    mockHappyReportCreation();
+    await finalizeRadiologyReport(
+      { patientId: 2, studyId: 1, worklistId: 1 },
+      { ...CONTENT, printFormat: { fontSizeSteps: 0, spacingSteps: 0 } },
+    );
+    expect(mockPost).toHaveBeenCalledWith("/api/patient-reports/99/sign", { signatureId: 1 });
+  });
+
+  it("sends the steps alongside a documented content override, not instead of it", async () => {
+    // Both are answers given at the same press, and the override carries the
+    // refusal the radiologist was replying to. Neither may displace the other.
+    mockSignatures = [{ id: 1, name: "Dr. Asha Rao", role: "Radiologist", isActive: true }];
+    mockHappyReportCreation();
+    await finalizeRadiologyReport(
+      { patientId: 2, studyId: 1, worklistId: 1 },
+      {
+        ...CONTENT,
+        contentOverride: true,
+        contentOverrideReason: "Findings verified against the outside films.",
+        printFormat: { fontSizeSteps: -1, spacingSteps: 1 },
+      },
+    );
+    expect(mockPost).toHaveBeenCalledWith("/api/patient-reports/99/sign", {
+      signatureId: 1,
+      contentOverride: true,
+      contentOverrideReason: "Findings verified against the outside films.",
+      fontSizeSteps: -1,
+      spacingSteps: 1,
+    });
+  });
+
   it("declines to auto-sign when 2+ active signatures exist and none is the clinic radiologist", async () => {
     mockSignatures = [
       { id: 1, name: "Dr. Asha Rao", isActive: true },

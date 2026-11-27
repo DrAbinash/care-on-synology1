@@ -6,6 +6,7 @@ import {
   coerceFontFamilyKey,
   coerceImagePlacement,
   coerceLogoPosition,
+  effectiveFormatNudge,
   KEY_IMAGE_ASPECTS,
   keyImageLayoutCss,
   parseReportFormatNudge,
@@ -380,6 +381,54 @@ describe("institutionalReportStyle", () => {
       expect(parseReportFormatNudge({ fontSizeSteps: "abc" })).toBeNull();
       expect(parseReportFormatNudge({ fontSizeSteps: "1&drop_table=1" })).toBeNull();
       expect(parseReportFormatNudge({ fontSizeSteps: Array(3).fill("1") })).toBeNull();
+    });
+  });
+
+  describe("effectiveFormatNudge", () => {
+    // The owner's measurement this rule exists for: the same report, same words,
+    // same template, one page as a draft and two as a signed document, because the
+    // size the radiologist stepped it down to was thrown away at signing.
+    it("a signed report prints at the size it was signed at", () => {
+      expect(effectiveFormatNudge({
+        frozenFormat: { fontSizeSteps: -2, spacingSteps: 0 },
+        isSigned: true,
+        liveFormat: null,
+      })).toEqual({ fontSizeSteps: -2, spacingSteps: 0 });
+    });
+
+    it("the frozen size beats a later request, so one signed document has one PDF", () => {
+      expect(effectiveFormatNudge({
+        frozenFormat: { fontSizeSteps: -2, spacingSteps: 0 },
+        isSigned: true,
+        liveFormat: { fontSizeSteps: 4, spacingSteps: 4 },
+      })).toEqual({ fontSizeSteps: -2, spacingSteps: 0 });
+    });
+
+    it("a signed report with nothing frozen keeps refusing the query, as it always did", () => {
+      // Historical rows: reports signed before the steps were captured must not
+      // start answering a size from the URL, or the freeze stops meaning anything.
+      expect(effectiveFormatNudge({ frozenFormat: null, isSigned: true, liveFormat: { fontSizeSteps: -3 } })).toBeNull();
+      expect(effectiveFormatNudge({ frozenFormat: undefined, isSigned: true, liveFormat: { spacingSteps: 2 } })).toBeNull();
+    });
+
+    it("a draft follows the request, because nothing has been attested yet", () => {
+      expect(effectiveFormatNudge({ isSigned: false, liveFormat: { fontSizeSteps: -1, spacingSteps: 2 } }))
+        .toEqual({ fontSizeSteps: -1, spacingSteps: 2 });
+      expect(effectiveFormatNudge({ frozenFormat: null, isSigned: false })).toBeNull();
+    });
+
+    it("a report signed with the steppers at zero prints as one signed before they were captured", () => {
+      // A `{0,0}` nudge emits no CSS at all (every consumer clamps and skips on
+      // zero), so a row that carries one prints exactly like a row that carries
+      // none — the fallback cannot split one signed report across two sizes.
+      const letterpad = (format: { fontSizeSteps?: number; spacingSteps?: number } | null) => buildReportSurfaceCss(
+        { id: "care-classic", letterhead: { kind: "care-letterpad" } },
+        { fontSize: "standard", spacing: "standard" },
+        undefined,
+        format,
+      );
+      expect(letterpad(effectiveFormatNudge({ frozenFormat: { fontSizeSteps: 0, spacingSteps: 0 }, isSigned: true })))
+        .toBe(letterpad(effectiveFormatNudge({ frozenFormat: null, isSigned: true })));
     });
   });
 });

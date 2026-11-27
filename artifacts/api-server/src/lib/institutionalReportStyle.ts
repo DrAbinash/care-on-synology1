@@ -486,9 +486,10 @@ function clampSteps(value: unknown): number {
   return Math.max(-MAX_FORMAT_STEPS, Math.min(MAX_FORMAT_STEPS, Math.round(n)));
 }
 
-/** Normalise whatever arrived on the query string. Absent or unparseable → no nudge. */
-export function parseReportFormatNudge(query: unknown): ReportFormatNudge | null {
-  const q = query as Record<string, unknown> | undefined;
+/** Normalise whatever arrived on a request — query string or JSON body. Absent,
+ *  unparseable, or zero in both directions → no nudge. */
+export function parseReportFormatNudge(request: unknown): ReportFormatNudge | null {
+  const q = request as Record<string, unknown> | undefined;
   if (!q) return null;
   const fontSizeSteps = clampSteps(q.fontSizeSteps);
   const spacingSteps = clampSteps(q.spacingSteps);
@@ -503,6 +504,35 @@ function px(css: string, fallback: number): number {
 
 export function hasFormatNudge(nudge: ReportFormatNudge | null | undefined): boolean {
   return !!nudge && ((nudge.fontSizeSteps ?? 0) !== 0 || (nudge.spacingSteps ?? 0) !== 0);
+}
+
+/**
+ * Which typography the document prints at — the frozen-or-live decision that
+ * `effectiveReportIdentity` and `effectiveSignerDisplay` already make for the
+ * patient half and the signer half of the same snapshot.
+ *
+ * A signed report answers this from its own signing event. The ± steps were the
+ * radiologist's last edit before they pressed Sign: they proofed the page, found
+ * it would not fit, and made it fit. Freezing them is what lets the signed PDF be
+ * THAT document; dropping them, which is what this path used to do, means the one
+ * page previewed on screen becomes two pages as soon as the signature lands.
+ *
+ * So: the frozen steps win when there are any; a signed document with no frozen
+ * steps prints as it did before the capture existed (no nudge — reprinting a
+ * signed report must never be re-typeset by whatever a caller happened to pass);
+ * and a draft follows the live request, unchanged.
+ */
+export function effectiveFormatNudge({
+  frozenFormat,
+  isSigned,
+  liveFormat,
+}: {
+  frozenFormat?: ReportFormatNudge | null;
+  isSigned: boolean;
+  liveFormat?: ReportFormatNudge | null;
+}): ReportFormatNudge | null {
+  if (frozenFormat) return frozenFormat;
+  return isSigned ? null : (liveFormat ?? null);
 }
 
 /**

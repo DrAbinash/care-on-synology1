@@ -35,6 +35,7 @@ import {
   type ContentRefusal,
 } from "@/lib/contentOverride";
 import type { StudyIdentity } from "@/lib/openStudyIdentity";
+import type { PrintFormatAdjustment } from "@/lib/reportPrintFormat";
 import { validateReport } from "@/lib/reportValidator";
 import { formatQualityAdvisoryForDialog } from "@/lib/reportQualityFinalize";
 import {
@@ -135,6 +136,14 @@ export type UseStudyFinalizeOptions = {
     useStructured: boolean;
     findingsMap: Record<string, PreviewFindingsItem>;
   };
+  /** The ± Font/Spacing steps the print preview is showing, read at sign-off.
+   *  A reader rather than a value for the same reason `getDemography` is one:
+   *  the size that gets frozen with the signature has to be the one the
+   *  radiologist had on screen when he pressed Finalize, and the toolbar can
+   *  move after this hook last rendered. The preview iframe asks for the steps
+   *  on the query string; the signing door asks for them in the body, and only
+   *  the body survives into every later copy of the signed document. */
+  getPrintFormat?: () => PrintFormatAdjustment | null;
   /** Last resort for the stored `patient_reports.title` when the queue row
    *  (and its DICOM description) is absent — a deep-linked or queue-filtered
    *  study. Fed by the caller from the by-id detail row, then the billed
@@ -172,7 +181,7 @@ export function useStudyFinalize(opts: UseStudyFinalizeOptions) {
     conflictLatchReason,
     draftBackup, qc, toast, isCritical, criticalNote, checklistComm,
     session, sessionFresh, reportComposer, workflow, goNextStudy, setReadingSession,
-    getDemography, getTemplateCompatibility, presentation,
+    getDemography, getTemplateCompatibility, getPrintFormat, presentation,
     openIdentity,
   } = opts;
 
@@ -913,6 +922,10 @@ const runFinalizeGauntlet = useCallback(async () => {
       createdBy: sessionFresh?.user?.name ?? undefined,
       actor: sessionFresh?.user?.name ?? undefined,
       signatureId: result.signatureId,
+      // The size the preview was showing, read at this instant: the server freezes
+      // it with the signature, so this is the last moment the answer to "will it
+      // fit on one page?" can still be recorded with the document it belongs to.
+      printFormat: getPrintFormat?.() ?? null,
       auditDetails: Object.keys(signingAuditDetails).length > 0 ? signingAuditDetails : undefined,
       // Present only on the attempt the radiologist documented after a refusal.
       ...(overrideReasonRef.current
@@ -1250,7 +1263,7 @@ const runFinalizeGauntlet = useCallback(async () => {
     printWindow?.close();
     toast({ title: "Finalize failed", description: err instanceof Error ? err.message : "Unknown error", variant: "destructive" });
   }
-}, [studyId, workflow, openIdentity, isOnline, studySetup.checklistPercent, saveDraft, finalizeFlow, draftBackup, qc, toast, isCritical, criticalNote, checklistComm, draftId, session, reportComposer, sessionFresh, goNextStudy, getDemography, getTemplateCompatibility, headingCase, impressionStyle, useStructured, findingsMap]);
+}, [studyId, workflow, openIdentity, isOnline, studySetup.checklistPercent, saveDraft, finalizeFlow, draftBackup, qc, toast, isCritical, criticalNote, checklistComm, draftId, session, reportComposer, sessionFresh, goNextStudy, getDemography, getTemplateCompatibility, getPrintFormat, headingCase, impressionStyle, useStructured, findingsMap]);
 
   // A-01 — the finalization lifecycle owner.
   //
