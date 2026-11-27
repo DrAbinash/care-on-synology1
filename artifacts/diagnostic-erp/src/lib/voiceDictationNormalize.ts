@@ -92,47 +92,53 @@ export function normalizeSpokenMeasurements(text: string): string {
   };
 
   const WORD = "twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|one|two|three|four|five|six|seven|eight|nine|zero";
-  const UNIT = "millimeters?|centimeters?|mm|cm|milliliters?|ml";
+  // Longest first: "hounsfield units" must win over "hu", "millimeters" over "mm".
+  const UNIT = "millimeters?|centimeters?|milliliters?|hounsfield units?|cubic ?centi(?:meter|metre)s?|mm|cm|ml|hu|cc";
+  const NUM = `(?:${WORD}|\\d+(?:\\.\\d+)?)`;
+  // CARE prints these units, and the spoken form of each is the same regardless
+  // of how the engine spelled what it heard. "cubic" is tested first: a volume
+  // that comes out as "40 cm" is a length the radiologist never dictated.
+  const unitLabel = (unit: string): string =>
+    /cubic|^cc$/i.test(unit) ? "cc"
+      : /milli?lit|^ml$/i.test(unit) ? "mL"
+        : /hounsfield|^hu$/i.test(unit) ? "HU"
+          : /centi|^cm$/i.test(unit) ? "cm"
+            : "mm";
 
   // Compound: twenty six point nine [unit]
   out = out.replace(
     new RegExp(
-      `\\b(${WORD})\\s+(${WORD})\\s+point\\s+(zero|one|two|three|four|five|six|seven|eight|nine|\\d)\\s*(${UNIT})?\\b`,
+      `\\b(${WORD})\\s+(${WORD})\\s+point\\s+(zero|one|two|three|four|five|six|seven|eight|nine|\\d)(?:\\s+(${UNIT}))?\\b`,
       "gi",
     ),
     (m, tens: string, ones: string, frac: string, unit?: string) => {
       const whole = tensOnes(tens, ones);
       if (!whole) return m;
       const f = wordToDigit(frac) ?? frac;
-      const u = unit
-        ? /centi/i.test(unit) || /^cm$/i.test(unit)
-          ? " cm"
-          : /milli?lit/i.test(unit) || /^ml$/i.test(unit)
-            ? " mL"
-            : " mm"
-        : "";
-      return `${whole}.${f}${u}`;
+      return unit ? `${whole}.${f} ${unitLabel(unit)}` : `${whole}.${f}`;
     },
   );
 
   // Simple: six point six [unit]
   out = out.replace(
     new RegExp(
-      `\\b(${WORD}|\\d+)\\s+point\\s+(zero|one|two|three|four|five|six|seven|eight|nine|\\d)\\s*(${UNIT})?\\b`,
+      `\\b(${WORD}|\\d+)\\s+point\\s+(zero|one|two|three|four|five|six|seven|eight|nine|\\d)(?:\\s+(${UNIT}))?\\b`,
       "gi",
     ),
     (_m, whole: string, frac: string, unit?: string) => {
       const w = wordToDigit(whole) ?? whole;
       const f = wordToDigit(frac) ?? frac;
-      const u = unit
-        ? /centi/i.test(unit) || /^cm$/i.test(unit)
-          ? "cm"
-          : /milli?lit/i.test(unit) || /^ml$/i.test(unit)
-            ? "mL"
-            : "mm"
-        : "";
-      return u ? `${w}.${f} ${u}` : `${w}.${f}`;
+      return unit ? `${w}.${f} ${unitLabel(unit)}` : `${w}.${f}`;
     },
+  );
+
+  // Two dimensions — "four by three millimeters" as spoken words or as digits.
+  // This must run before the single-number pass, which otherwise converts only
+  // the number it happens to sit next to and leaves "four by 3 mm" in the report.
+  out = out.replace(
+    new RegExp(`\\b(${NUM})\\s*(?:by|[x×])\\s*(${NUM})\\s+(${UNIT})\\b`, "gi"),
+    (_m, a: string, b: string, unit: string) =>
+      `${wordToDigit(a) ?? a} × ${wordToDigit(b) ?? b} ${unitLabel(unit)}`,
   );
 
   // Compound whole numbers with unit: twenty six millimeters
@@ -141,36 +147,23 @@ export function normalizeSpokenMeasurements(text: string): string {
     (m, tens: string, ones: string, unit: string) => {
       const whole = tensOnes(tens, ones);
       if (!whole) return m;
-      const u = /centi/i.test(unit) || /^cm$/i.test(unit)
-        ? "cm"
-        : /milli?lit/i.test(unit) || /^ml$/i.test(unit)
-          ? "mL"
-          : "mm";
-      return `${whole} ${u}`;
+      return `${whole} ${unitLabel(unit)}`;
     },
   );
 
-  // Numeric × dimensions: 26.9 by 24.0 millimeters
+  // eight millimeters / 8 millimeters / fifty hounsfield units / forty cc
   out = out.replace(
-    /\b(\d+(?:\.\d+)?)\s*(?:by|×|x)\s*(\d+(?:\.\d+)?)\s*(millimeters?|centimeters?|mm|cm)\b/gi,
-    (_m, a: string, b: string, unit: string) => {
-      const u = /centi/i.test(unit) || /^cm$/i.test(unit) ? "cm" : "mm";
-      return `${a} × ${b} ${u}`;
-    },
+    new RegExp(`\\b(\\d+(?:\\.\\d+)?|(?:${WORD}))\\s+(${UNIT})\\b`, "gi"),
+    (_m, n: string, unit: string) => `${wordToDigit(n) ?? n} ${unitLabel(unit)}`,
   );
 
-  // eight millimeters / 8 millimeters
-  out = out.replace(
-    new RegExp(`\\b(\\d+(?:\\.\\d+)?|(?:${WORD}))\\s+(millimeters?|centimeters?|milliliters?)\\b`, "gi"),
-    (_m, n: string, unit: string) => {
-      const num = wordToDigit(n) ?? n;
-      const u = /centi/i.test(unit) ? "cm" : /lit/i.test(unit) ? "mL" : "mm";
-      return `${num} ${u}`;
-    },
-  );
-
+  // A unit named with no number beside it still gets CARE's printed form.
+  // "cubic centimeters" goes first: the bare centimetre pass below would
+  // otherwise leave "cubic cm" behind and the cc rule would never see it.
+  out = out.replace(/\bcubic ?centi(?:meter|metre)s?\b/gi, "cc");
   out = out.replace(/\bmillimeters?\b/gi, "mm");
   out = out.replace(/\bcentimeters?\b/gi, "cm");
+  out = out.replace(/\bhounsfield units?\b/gi, "HU");
   return out;
 }
 
@@ -274,6 +267,50 @@ export function normalizeRadiologyVocabulary(text: string): string {
   return out;
 }
 
+/**
+ * CARE writes British spellings. A speech engine trained on American corpora
+ * prints the other half of each pair however the radiologist pronounces it —
+ * "oedema" and "edema" are the same sound — so the transcript, the AI prompt
+ * and the finished report drift apart on a letter nobody dictated.
+ *
+ * Deliberately narrow: only pairs that are unambiguously one word and are
+ * never a distinct clinic term in the other form. `hemisphere`, `hemoglobin`,
+ * `hemothorax` and `hepatic` stay exactly as spoken — converting them would
+ * be inventing, and "hemi" is CARE's house style for those anyway.
+ */
+export const BRITISH_SPELLINGS: Record<string, string> = {
+  edema: "oedema",
+  edemas: "oedemas",
+  edematous: "oedematous",
+  tumor: "tumour",
+  tumors: "tumours",
+  hemorrhage: "haemorrhage",
+  hemorrhages: "haemorrhages",
+  hemorrhagic: "haemorrhagic",
+  hematoma: "haematoma",
+  hematomas: "haematomas",
+  hematogenous: "haematogenous",
+  anemia: "anaemia",
+  anemic: "anaemic",
+  ischemia: "ischaemia",
+  ischemic: "ischaemic",
+};
+
+/**
+ * American → CARE house (British) spelling, case-preserving so a sentence-initial
+ * "Edema" becomes "Oedema", not "oedema". Word-boundary only: "hemoglobin" and
+ * "hemisphere" are not in the table, so they are untouched.
+ */
+export function normalizeHouseSpellings(text: string): string {
+  let out = text;
+  for (const [american, british] of Object.entries(BRITISH_SPELLINGS)) {
+    out = out.replace(new RegExp(`\\b${american}\\b`, "gi"), (matched) =>
+      matched[0] === matched[0].toUpperCase() ? british[0].toUpperCase() + british.slice(1) : british,
+    );
+  }
+  return out;
+}
+
 /** Negation phrases that must survive byte-stable through normalization. */
 export const NEGATION_GUARD_PHRASES = [
   "no diffusion restriction is seen",
@@ -310,6 +347,7 @@ export function normalizeRadiologyDictation(raw: string): DictationNormalizeResu
   t = applySpokenPunctuationCommands(t);
   t = normalizeRadiologyAbbreviations(t);
   t = normalizeRadiologyVocabulary(t);
+  t = normalizeHouseSpellings(t);
   t = tidyWhitespace(t);
   return { rawTranscript, normalizedTranscript: t };
 }

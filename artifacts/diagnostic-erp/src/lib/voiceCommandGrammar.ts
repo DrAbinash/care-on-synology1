@@ -272,6 +272,33 @@ export interface ParseOptions {
 
 export const LOW_CONFIDENCE_THRESHOLD = 0.5;
 
+/**
+ * Intents that are pure session/workspace control — the utterance is the command,
+ * not a sentence about the patient. A radiologist who says "save draft" with the
+ * field microphone open meant to save, so dictation mode must not type it into
+ * Findings.
+ *
+ * Deliberately excluded, because each of these can be the beginning of real
+ * report prose and losing a dictated finding is worse than a command that has to
+ * be repeated in command mode:
+ *  - `dictate` — that IS prose (and carries its own target).
+ *  - `quick-select` / `quick-modifier` / `combination` — they act on the
+ *    structured catalogue, which free-text dictation into a field does not.
+ *  - `viewer-unsupported` — its rules are `/^measure( .+)?$/` and `/^pan( .+)?$/`,
+ *    which swallow "measure the lesion at six millimeters".
+ */
+const VOICE_CONTROL_INTENTS: ReadonlySet<VoiceIntent["type"]> = new Set([
+  "workflow",
+  "viewer",
+  "cancel",
+  "confirm",
+  "handsfree",
+]);
+
+export function isVoiceControlCommand(intent: VoiceIntent | null | undefined): boolean {
+  return intent != null && VOICE_CONTROL_INTENTS.has(intent.type);
+}
+
 export function parseVoiceTranscript(raw: string, opts: ParseOptions = {}): ParsedVoiceCommand {
   const normalized = normalizeTranscript(raw);
   const base = {
