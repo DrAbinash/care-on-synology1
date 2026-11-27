@@ -36,6 +36,7 @@ import {
   markImpressionSectionHtml,
 } from "@workspace/report-quality";
 import {
+  CARE_LETTERPAD_PREPRINTED_FOOT_MM,
   CARE_LETTERPAD_PREPRINTED_HEADER_MM,
   letterPadErpPdfLockCss,
   resolveLetterheadChrome,
@@ -45,6 +46,7 @@ import {
 
 export {
   CARE_LETTERPAD,
+  CARE_LETTERPAD_PREPRINTED_FOOT_MM,
   CARE_LETTERPAD_PREPRINTED_HEADER_MM,
   letterPadErpPdfLockCss,
   resolveLetterheadChrome,
@@ -582,22 +584,47 @@ function parametersHtml(params: ReportParameterRow[] | undefined): string {
       </table>`;
 }
 
-function signaturesHtml(signatures: ReportSignatureModel[], showImage = true): string {
-  const blocks = signatures.filter((s) => s.name || s.imageDataUrl).map((sig) => `
-      <div class="sigbox">
-        <div class="sigimg">${sig.imageDataUrl && showImage ? `<img src="${sig.imageDataUrl}" alt="signature"/>` : ""}</div>
-        <div class="sigline"></div>
+function signaturesHtml(
+  signatures: ReportSignatureModel[],
+  showImage = true,
+  markOnly = false,
+): string {
+  // Pre-printed letterpad: the sheet carries the radiologist's name, her degree,
+  // the services bar and the disclaimer already, so the only thing the software
+  // may add to that foot is the mark she made. Everything typed below would
+  // print a second identity on top of the pad's own — the duplicate the owner
+  // asked to remove.
+  //
+  // So on pad paper a signature with no mark contributes nothing at all rather
+  // than falling back to its name: the identity is on the sheet already, and an
+  // empty box would only spend millimetres the body needs (the sheet is pinned
+  // to exactly the printable height, so a band that does not fit drags the
+  // un-splittable foot onto page 2). Plain A4 takes the whole list as it always
+  // did — there is no paper ink to stand in for a name there.
+  const visible = markOnly
+    ? signatures.filter((s) => showImage && s.imageDataUrl)
+    : signatures.filter((s) => s.name || s.imageDataUrl);
+  const blocks = visible.map((sig) => {
+    const mark = sig.imageDataUrl && showImage ? `<img src="${sig.imageDataUrl}" alt="signature"/>` : "";
+    const identity = markOnly ? "" : `
         <div class="signame">${escapeHtml(sig.name)}</div>
         <div class="sigmeta">${escapeHtml(sig.qualification ?? "")}${sig.qualification && sig.role ? " • " : ""}${escapeHtml(sig.role ?? "")}</div>
         <div class="sigmeta">${sig.registrationNo ? `Reg. No: ${escapeHtml(sig.registrationNo)}` : ""}</div>
-        <div class="sigmeta sigwhen">${escapeHtml(sig.label)}${escapeHtml(sig.whenLabel ?? "")}</div>
-      </div>`);
+        <div class="sigmeta sigwhen">${escapeHtml(sig.label)}${escapeHtml(sig.whenLabel ?? "")}</div>`;
+    return `
+      <div class="sigbox">
+        <div class="sigimg">${mark}</div>
+        <div class="sigline"></div>${identity}
+      </div>`;
+  });
   return blocks.join("");
 }
 
 /**
- * The signature slot, drawn the same way on the letter-pad footer and on the
- * plain page.
+ * The signature slot, drawn in the same place on the letter-pad footer and on
+ * the plain page — with one difference, `onLetterpad`: on pre-printed pad paper
+ * the band is the mark alone, because the sheet prints the name, the degree,
+ * the services bar and the disclaimer into that space already.
  *
  * Both doors had the same hole from opposite directions: the plain page drew
  * whatever list it was handed, and the letter-pad substituted the chrome's own
@@ -610,10 +637,11 @@ function signatureSlotHtml(
   model: ReportDocumentModel,
   signatures: ReportSignatureModel[],
   cfg: { show: boolean; showImage: boolean },
+  onLetterpad = false,
 ): string {
   if (!cfg.show) return "";
   if (model.signerUnsigned) return `<div class="sigs"><div class="signot">NOT SIGNED</div></div>`;
-  return `<div class="sigs">${signaturesHtml(signatures, cfg.showImage)}</div>`;
+  return `<div class="sigs">${signaturesHtml(signatures, cfg.showImage, onLetterpad)}</div>`;
 }
 
 function keyImagesHtml(
@@ -952,9 +980,25 @@ export function renderReportDocument(
   const classicFooterHtml = footerCfg.show ? `<div class="ftr">${escapeHtml(model.footerNote ?? "")} • ${escapeHtml(model.typeLabel)} • ${escapeHtml(model.statusLabel)} • Generated ${escapeHtml(model.generatedAtLabel)}</div>` : "";
   const letterPadSignatures = model.signatures.filter((s) => s.name || s.imageDataUrl).length > 0
     ? model.signatures
-    : [{ name: pad.radiologist, qualification: pad.credentials, label: "Signed:", whenLabel: "" }];
-  // Letter-pad: signature sits in the footer block, immediately above the blue bar.
-  const letterPadSigHtml = signatureSlotHtml(model, letterPadSignatures, signatureCfg);
+    // Pre-printed paper needs no stand-in: the sheet already names the
+    // radiologist who signs it, so an empty signature list contributes an empty
+    // band rather than a typed "Signed: <name>" laid over the printed one.
+    : headerCfg.blank === true
+      ? []
+      : [{ name: pad.radiologist, qualification: pad.credentials, label: "Signed:", whenLabel: "" }];
+  // Letter-pad: signature sits in the footer block, immediately above the blue
+  // bar. On pre-printed paper the band is the mark alone (see `signaturesHtml`).
+  // The paper switch decides it — `headerCfg.blank` is what `withLetterpadHeader`
+  // sets when the Header goes OFF — not the template: on plain A4 the same
+  // pad-styled template must still type the identity, because no name is
+  // pre-printed there to stand in for it.
+  const padPaper = headerCfg.blank === true;
+  const letterPadSigHtml = signatureSlotHtml(
+    model,
+    letterPadSignatures,
+    signatureCfg,
+    padPaper,
+  );
   // On the letter-pad the QR shares that footer band instead of following the
   // body. The sheet is pinned to exactly the printable height (290mm = A4 less
   // its 4mm/3mm page margins), so a block emitted after the body buys its own
@@ -965,11 +1009,37 @@ export function renderReportDocument(
   const letterPadSignRowHtml = qrVisible
     ? `<div class="letterpad-verify-row">${qrHtml}${letterPadSigHtml}</div>`
     : letterPadSigHtml;
-  const letterPadFooterHtml = footerCfg.show ? `<div class="letterpad-footer-block">
+  // What the pad's own foot leaves us is the strip ABOVE its printed name, and
+  // the band is bottom-anchored, so the ink it no longer duplicates has to be
+  // replaced by the same height of empty space — otherwise the mark simply
+  // slides down onto the printed services bar. The gap is emitted only when the
+  // band draws something of ours (a mark, or the QR that shares its line): a
+  // report with neither has an empty band, and 35 mm of empty band is body the
+  // last page loses for nothing.
+  const padBandHasInk = qrVisible
+    || model.signerUnsigned === true
+    || (signatureCfg.show && signatureCfg.showImage
+        && model.signatures.some((s) => Boolean(s.imageDataUrl)));
+  const padFootGapHtml = padPaper && padBandHasInk
+    ? `<div class="letterpad-foot-gap" aria-hidden="true"></div>`
+    : "";
+  // Pre-printed paper: the sheet prints the navy services bar at 275.7 and
+  // 281.2 – 283.3 mm and the disclaimer from 285.0 to 292.0 mm, so neither is
+  // drawn over them. Plain A4
+  // — and a template whose author simply switched the footer off — print exactly
+  // the bytes they printed before.
+  const letterPadFooterHtml = !footerCfg.show
+    ? `${letterPadSignRowHtml}${padFootGapHtml}`
+    : padPaper
+      ? `<div class="letterpad-footer-block">
+    ${letterPadSignRowHtml}
+    ${padFootGapHtml}
+  </div>`
+      : `<div class="letterpad-footer-block">
     ${letterPadSignRowHtml}
     <div class="letterpad-services">${escapeHtml(pad.servicesRow1)}<br/>${escapeHtml(pad.servicesRow2)}</div>
     <div class="letterpad-disclaimer">${escapeHtml(pad.disclaimer)}</div>
-  </div>` : letterPadSignRowHtml;
+  </div>`;
 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1341,7 +1411,14 @@ export function renderReportDocument(
     /* Header OFF on pre-printed paper: an empty band the pad's own chrome
        already fills. The height is the measured point where the pad's printed
        header stops, so the patient row lands below it instead of on it. */
-    .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }
+    .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }${headerCfg.blank === true ? `
+    /* The pad prints its own foot from its 260.5 mm first ink down (the printed
+       name's capitals; that line baselines at 264.3 mm) — this radiologist's
+       name, her degree, the services bar and the disclaimer — and this is what
+       keeps the mark out of it. Removing the duplicated ink is not enough on its
+       own: the band is bottom-anchored, so an emptied band slides the mark DOWN
+       onto the printed services bar. See CARE_LETTERPAD_PREPRINTED_FOOT_MM. */
+    .letterpad-foot-gap { height: ${CARE_LETTERPAD_PREPRINTED_FOOT_MM}mm; }` : ""}
     .letterpad-addr { color: #111; font-size: 9.5px; text-align: center; padding: 2px 12px 0; }
     .letterpad-contact { color: #111; font-size: 9px; text-align: center; padding: 2px 12px 6px; }
     /* The navy plate is painted on the two boxes the rail actually holds, NOT on
