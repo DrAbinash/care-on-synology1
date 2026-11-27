@@ -110,7 +110,11 @@ export const VOICE_SETTING_DEFAULTS: VoiceSettings = {
   defaultMode: "command",
   confirmationPolicy: "standard",
   inputDeviceId: null,
-  segmentSeconds: 0,
+  /** 3 s, not 0. With segmentation off the recorder providers stay silent until
+   *  the mic is released — measured in the audit as a capture that shows nothing
+   *  while speaking, which reads as a broken microphone. 3 s is the shortest
+   *  option the Settings screen offers. */
+  segmentSeconds: 3,
 };
 
 type SettingRow = { key: string; value: string | null; category?: string | null };
@@ -125,7 +129,16 @@ export function parseVoiceSettings(rows: SettingRow[] | undefined | null): Voice
   const mode = get("voice_default_mode");
   const policy = get("voice_confirmation_policy");
   const ptt = get("voice_ptt_key");
-  const seg = Number(get("voice_segment_seconds"));
+  const segRaw = get("voice_segment_seconds");
+  const seg = Number(segRaw);
+  // Never-configured takes the default (segmented, so speaking shows text);
+  // a stored value we cannot honour means OFF, because silently streaming
+  // audio every few seconds is not a safe reading of nonsense. "0" stays a
+  // deliberate opt-out.
+  const segmentSeconds =
+    segRaw == null || segRaw === "" ? VOICE_SETTING_DEFAULTS.segmentSeconds
+      : Number.isInteger(seg) && seg >= 2 && seg <= 30 ? seg
+      : 0;
   return {
     enabled: bool("voice_enabled", VOICE_SETTING_DEFAULTS.enabled),
     provider: provider === "server" || provider === "browser" || provider === "local" ? provider : "auto",
@@ -135,7 +148,7 @@ export function parseVoiceSettings(rows: SettingRow[] | undefined | null): Voice
     defaultMode: mode === "dictation" ? "dictation" : "command",
     confirmationPolicy: policy === "strict" ? "strict" : "standard",
     inputDeviceId: get("voice_input_device") || null,
-    segmentSeconds: Number.isInteger(seg) && seg >= 2 && seg <= 30 ? seg : 0,
+    segmentSeconds,
   };
 }
 
@@ -204,7 +217,10 @@ export interface ProviderEnvironment {
 }
 
 /** Preference order: the clinic's own STT server first, then the existing
- *  server-side provider, then browser Web Speech, then honestly unavailable.
+ *  server-side provider. Browser Web Speech is deliberately NOT in this chain:
+ *  it ships the audio to the browser vendor's speech service, so a clinic that
+ *  never configured an engine must not end up dictating into a third-party
+ *  cloud by default. It is still available as an explicit choice ("browser").
  *  An injected test queue overrides everything — it only exists in
  *  harness-controlled pages. */
 export function resolveProviderChoice(
@@ -217,8 +233,58 @@ export function resolveProviderChoice(
   if (setting === "browser") return env.webSpeechSupported ? "webspeech" : null;
   if (env.localAvailable) return "local";
   if (env.serverAvailable) return "server";
-  if (env.webSpeechSupported) return "webspeech";
   return null;
+}
+
+/** Why there is no engine, naming the switch that would provide one. "Voice
+ *  unavailable" on its own leaves the radiologist guessing; each sentence here
+ *  points at the setting that actually decides it. */
+export function providerUnavailableHint(setting: VoiceProviderSetting): string {
+  switch (setting) {
+    case "local":
+      return "The local STT server is not configured — set its URL in Voice settings, or choose another Transcription provider.";
+    case "server":
+      return "Server transcription is not configured — the clinic's AI-provider key is missing. Choose another Transcription provider in Voice settings.";
+    case "browser":
+      return "This browser has no speech recognition — Web Speech needs Chrome or Edge.";
+    default:
+      return "No clinic speech engine is configured. Auto uses only the local STT server or the clinic's server transcription; to transcribe in the browser instead, choose “Browser (Web Speech API)” as the Transcription provider — that audio goes to the browser vendor.";
+  }
+}
+
+/** What the workspace header says about the engine that is actually listening.
+ *  Derived from the kind the resolver CHOSE, never from what the clinic meant
+ *  to use: the point of the chip is that it cannot claim on-site capture while
+ *  the audio is going to a vendor. `cloud` is the privacy fact, not a warning
+ *  about quality — server transcription is a legitimate choice, it just has to
+ *  be a visible one. */
+export function engineBadge(kind: VoiceProviderKind | null): {
+  short: string; privacy: string; cloud: boolean;
+} {
+  switch (kind) {
+    case "local":
+      return {
+        short: "Local STT",
+        privacy: "Audio stays on the clinic network — the self-hosted STT server transcribes it.",
+        cloud: false,
+      };
+    case "server":
+      return {
+        short: "Server STT",
+        privacy: "Audio goes to the clinic API server and on to its configured AI provider (Gemini). It leaves the clinic.",
+        cloud: true,
+      };
+    case "webspeech":
+      return {
+        short: "Browser speech",
+        privacy: "Chrome/Edge sends the audio to the browser vendor's speech service. It leaves the clinic.",
+        cloud: true,
+      };
+    case "injected":
+      return { short: "Test STT", privacy: "Synthetic transcripts supplied by the test harness.", cloud: false };
+    default:
+      return { short: "No STT", privacy: "No speech engine is available, so voice capture is off.", cloud: false };
+  }
 }
 
 export function isWebSpeechSupported(): boolean {

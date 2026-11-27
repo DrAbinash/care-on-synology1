@@ -28,7 +28,7 @@ import type { UseMutationResult } from "@tanstack/react-query";
 // page) + per-radiologist overrides (radiologist_voice_preferences)
 import {
   parseVoiceSettings, parseVoiceUserPrefs, resolveProviderChoice, createVoiceProvider,
-  isWebSpeechSupported, fetchTranscribeCapabilities,
+  isWebSpeechSupported, fetchTranscribeCapabilities, engineBadge, providerUnavailableHint,
   type TranscriptionSession, type TranscribeCapabilities, type VoiceUserPrefs,
 } from "@/lib/voiceTranscription";
 import { readStaffSession, FULL_ACCESS_ROLES, normalizeRole, isOwnerRole } from "@/lib/staffSession";
@@ -1811,7 +1811,7 @@ function VoiceSettingsPanel({ settings, upsertSetting, isAdmin }: {
             <Label className="text-xs">Transcription provider</Label>
             <select className="w-full h-9 text-sm border rounded-md px-2 bg-background" disabled={!isAdmin}
               value={voice.provider} onChange={(e) => set("voice_provider", e.target.value)}>
-              <option value="auto">Auto (local → server → browser)</option>
+              <option value="auto">Auto (local → server, clinic engines only)</option>
               <option value="local">Local STT server (clinic network)</option>
               <option value="server">Server (clinic AI provider)</option>
               <option value="browser">Browser (Web Speech API)</option>
@@ -1820,7 +1820,16 @@ function VoiceSettingsPanel({ settings, upsertSetting, isAdmin }: {
               Local STT: {capabilities.local ? "configured ✓" : "not configured"} ·
               Server transcription: {capabilities.server ? "configured ✓" : "not configured (AI provider key missing)"} ·
               Browser Web Speech: {webSpeech ? "supported ✓" : "not supported"} ·
-              Effective: <strong>{effectiveProvider ?? "none — voice will show as unavailable"}</strong>
+              Effective: <strong>{engineBadge(effectiveProvider).short}</strong>
+            </p>
+            <p className="text-[11px] text-muted-foreground">
+              {effectiveProvider
+                ? engineBadge(effectiveProvider).privacy
+                : providerUnavailableHint(voice.provider)}
+            </p>
+            <p className="text-[11px] text-muted-foreground">
+              Auto never uses the browser: its audio goes to the browser vendor's speech service, so “Browser
+              (Web Speech API)” must be chosen explicitly above.
             </p>
           </div>
 

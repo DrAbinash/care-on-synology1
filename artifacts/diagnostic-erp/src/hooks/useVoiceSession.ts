@@ -25,6 +25,7 @@ import {
 import { isStaleVoiceResult, deriveVoiceUiState, voiceUiStatusLabel, type VoiceCaptureBinding } from "@/lib/voiceSessionState";
 import {
   createVoiceProvider, resolveProviderChoice, isWebSpeechSupported, isInjectedProviderPresent,
+  providerUnavailableHint,
   type TranscriptionSession, type VoiceProviderKind, type VoiceSettings, type TranscribeCapabilities,
 } from "@/lib/voiceTranscription";
 import { normalizeRadiologyDictation } from "@/lib/voiceDictationNormalize";
@@ -510,7 +511,7 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
   return {
     enabled,
     providerKind,
-    providerLabel: providerKind ? createVoiceProvider(providerKind).label : "No provider available",
+    providerLabel: providerKind ? createVoiceProvider(providerKind).label : providerUnavailableHint(settings.provider),
     phase,
     uiState,
     statusLabel,
