@@ -147,16 +147,44 @@ describe("context gates (Phase 5)", () => {
   });
 });
 
-describe("non-CLEAR parses never execute (low-confidence rule)", () => {
-  it("ambiguous and unrecognized input is blocked outright", () => {
+describe("non-CLEAR parses (low-confidence rule)", () => {
+  it("ambiguous and unrecognized input with NO resolved reading is blocked outright", () => {
     expect(evaluate("finding pleural effusion").blocked).toMatch(/ambiguous/i);
     expect(evaluate("make me a sandwich").blocked).toMatch(/not recognized/i);
   });
 
-  it("a low-confidence CLEAR match arrives demoted and therefore blocked from silent execution", () => {
-    const parse = parseVoiceTranscript("finalize", { providerConfidence: 0.2 });
+  it("a low-confidence CLEAR match arrives demoted and stays UNBLOCKED but never silent", () => {
+    const parse = parseVoiceTranscript("save draft", { providerConfidence: 0.2 });
     expect(parse.confidenceBand).toBe("AMBIGUOUS");
-    expect(evaluateVoiceCommand(parse, ctx()).blocked).toMatch(/ambiguous/i);
+    expect(parse.parseErrors[0]).toMatch(/low speech-engine confidence/i);
+    const v = evaluateVoiceCommand(parse, ctx());
+    // The parse error tells the radiologist to confirm the reading; there must
+    // be a Confirm button to press, and it must state the class honestly.
+    expect(v.blocked).toBeNull();
+    expect(v.safetyClass).toBe("REVERSIBLE_EDIT");
+    expect(v.requiresConfirmation).toBe(true);
+    // Neither Enter nor a spoken "confirm" clears a reading the engine was
+    // unsure about — only the click on the named command does.
+    expect(v.confirmViaEnterAllowed).toBe(false);
+  });
+
+  it("a demoted finalize keeps HIGH_RISK: confirmable by click, never by Enter", () => {
+    const v = evaluateVoiceCommand(parseVoiceTranscript("finalize", { providerConfidence: 0.1 }), ctx());
+    expect(v.blocked).toBeNull();
+    expect(v.safetyClass).toBe("HIGH_RISK");
+    expect(v.requiresConfirmation).toBe(true);
+    expect(v.confirmViaEnterAllowed).toBe(false);
+  });
+
+  it("a demoted reading still obeys the context gates that block it", () => {
+    const locked = ctx({ isLocked: true, lockedByOther: true });
+    const v = evaluateVoiceCommand(parseVoiceTranscript("save draft", { providerConfidence: 0.2 }), locked);
+    expect(v.blocked).toMatch(/locked by another user/i);
+    expect(v.confirmViaEnterAllowed).toBe(false);
+    const structured = ctx({ structuredFindings: true });
+    expect(evaluateVoiceCommand(
+      parseVoiceTranscript("add finding x", { providerConfidence: 0.2 }), structured,
+    ).blocked).toMatch(/structured mode/i);
   });
 });
 

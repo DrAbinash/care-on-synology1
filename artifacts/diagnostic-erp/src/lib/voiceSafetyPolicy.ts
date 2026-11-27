@@ -156,10 +156,18 @@ function contextBlock(intent: VoiceIntent, ctx: VoiceContext): string | null {
   }
 }
 
-/** Classify a parsed command in context. Non-CLEAR parses are always blocked
- *  from execution (belt AND braces — the session never executes them either). */
+/** A parse with no resolved reading is blocked outright (belt AND braces — the
+ *  session never executes it). A parse that DID resolve a reading but was
+ *  demoted for low engine confidence is different: it names the command it
+ *  heard, so the radiologist can check that one line and confirm it. Blocking
+ *  that one too left the preview with only Cancel while its own message said
+ *  "confirm the interpreted command" — a dead end, not a guard. It is still
+ *  never silent: confirmation is forced, and Enter/spoken "confirm" stay
+ *  disallowed so a deliberate click on the named command is required. */
 export function evaluateVoiceCommand(parse: ParsedVoiceCommand, ctx: VoiceContext): VoiceSafetyVerdict {
-  if (!parse.intent || parse.confidenceBand !== "CLEAR") {
+  const intent = parse.intent;
+  const lowConfidenceReading = intent != null && parse.confidenceBand === "AMBIGUOUS";
+  if (!intent || (!lowConfidenceReading && parse.confidenceBand !== "CLEAR")) {
     return {
       safetyClass: "SAFE_IMMEDIATE",
       requiresConfirmation: false,
@@ -169,15 +177,16 @@ export function evaluateVoiceCommand(parse: ParsedVoiceCommand, ctx: VoiceContex
         : "Command not recognized",
     };
   }
-  const safetyClass = classify(parse.intent, ctx);
-  const blocked = contextBlock(parse.intent, ctx);
+  const safetyClass = classify(intent, ctx);
+  const blocked = contextBlock(intent, ctx);
   const requiresConfirmation =
+    lowConfidenceReading ||
     safetyClass === "CONFIRM_REQUIRED" || safetyClass === "HIGH_RISK" ||
     (ctx.confirmationPolicy === "strict" && safetyClass === "REVERSIBLE_EDIT");
   return {
     safetyClass,
     requiresConfirmation,
-    confirmViaEnterAllowed: requiresConfirmation && safetyClass !== "HIGH_RISK",
+    confirmViaEnterAllowed: requiresConfirmation && safetyClass !== "HIGH_RISK" && !lowConfidenceReading,
     blocked,
   };
 }
