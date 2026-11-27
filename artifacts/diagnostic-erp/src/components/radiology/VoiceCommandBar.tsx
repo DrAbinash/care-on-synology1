@@ -248,12 +248,22 @@ export default function VoiceCommandBar({
               Raw STT: “{voice.pending.rawTranscript}”
             </div>
           ) : null}
+          {/* Its own line, read before the buttons. Measured live at 1600x900:
+              inline after them this 428px sentence widened the panel to 863px and
+              ended at x=1647.69 — off-screen, so the one line saying what a click
+              does was unreadable, while the top-bar cluster carrying it reached
+              1515.8px against a 1392px header. Alone: panel 524px, nothing past
+              x=1320.77. */}
+          {voice.pending.verdict.safetyClass === "HIGH_RISK" && !voice.pending.verdict.blocked && (
+            <div className="text-[10px] text-red-700 font-semibold leading-snug" data-testid="voice-highrisk-note">
+              Voice alone never finalizes — click Confirm, then the standard finalize confirmation runs.
+            </div>
+          )}
           <div className="flex items-center gap-2">
             {!voice.pending.verdict.blocked && voice.pending.parse.intent && (
               <Button size="sm" className="h-6 text-[10px] gap-1" data-testid="voice-confirm"
                 onClick={() => voice.confirmPending("click")}>
-                <Check size={11} />
-                Confirm{voice.pending.verdict.safetyClass === "HIGH_RISK" ? " (existing finalize confirmation still follows)" : ""}
+                <Check size={11} /> Confirm
               </Button>
             )}
             <Button size="sm" variant="outline" className="h-6 text-[10px] gap-1" data-testid="voice-cancel"
@@ -262,9 +272,6 @@ export default function VoiceCommandBar({
             </Button>
             {voice.pending.verdict.confirmViaEnterAllowed && !voice.pending.verdict.blocked && (
               <span className="text-[10px] text-muted-foreground">Enter confirms</span>
-            )}
-            {voice.pending.verdict.safetyClass === "HIGH_RISK" && !voice.pending.verdict.blocked && (
-              <span className="text-[10px] text-red-700 font-semibold">Voice alone never finalizes — click Confirm, then the standard finalize confirmation runs.</span>
             )}
           </div>
         </div>
