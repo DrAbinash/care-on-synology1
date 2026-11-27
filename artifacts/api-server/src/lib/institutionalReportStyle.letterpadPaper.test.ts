@@ -6,9 +6,13 @@
  *
  * The switch has always had one effect: delete the header. Deleting it deletes its
  * height too, and the report moves up into the space the paper already carries.
- * Measured on the scan, the pad prints its own wordmark at 18.5 – 28.4 mm from the
- * top edge, its address line at 34.2 mm and its phone / e-mail lines at 40.6 mm,
- * so the last pre-printed ink is at 44.5 mm. Measured here, the collapsed header
+ * Measured on the scan — whose page is US Letter, 279.4 mm tall, so every
+ * position below is multiplied by 297 / 279.4 — the pad prints its wordmark down
+ * to a 28.4 mm baseline, its address line at 34.2 mm and its phone / e-mail line
+ * at 40.6 mm. `PAD_LAST_INK_MM` below is 44.5 mm: that last baseline plus its
+ * whole glyph box, a deliberately conservative figure, because a scan's
+ * invisible text layer only names the lines the OCR recognised. Measured here,
+ * the collapsed header
  * put the PATIENT ROW's first baseline at 15.3 mm — the patient's name printed
  * across the clinic's own logo, and the findings under it across the address.
  *
@@ -20,7 +24,7 @@
  * author designed a layout with no header band at all, and the studio exposes it
  * as a switch (PresentationTemplateStudio). One field, one meaning.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { chromium } from "playwright";
 import {
@@ -174,6 +178,16 @@ function signedMarkup(template: RenderableTemplate): string {
   return out.slice(out.indexOf("</style>"));
 }
 
+/** The signed document's markup with every inline data URL replaced by a token.
+ *  Used only against the committed pre-change bytes, where the picture a page
+ *  embeds is not the thing being compared. */
+function elidedMarkup(template: RenderableTemplate): string {
+  const out = signedHtml(template);
+  return out.slice(out.indexOf("</style>"))
+    .replace(/data:[^"'()\s]+/g, "<data-url>")
+    .replace(/\s+$/g, "\n");
+}
+
 /** A report that carries no signature record at all — an unsigned draft, or a
  *  signed one from before the mark was captured. This is the only shape where
  *  the renderer gets to choose a name for the band, so it is the shape the
@@ -253,6 +267,17 @@ describe("the pad's foot band is the sign alone", () => {
     // And the document is byte-for-byte what it was before this switch existed.
     expect(signedHtml(withLetterpadHeader(TEMPLATE, true))).toBe(signedHtml(TEMPLATE));
     expect(signedHtml(withLetterpadHeader(TEMPLATE, null))).toBe(signedHtml(TEMPLATE));
+  });
+
+  it("leaves the plain-paper document byte-for-byte the bytes main renders", () => {
+    // A within-run control cannot catch a change that moves BOTH arms of the
+    // paper switch, and a `before` read from a ref would move under the test.
+    // So the pre-change document is committed as bytes: produced by the renderer
+    // at `5b242cf05` for this exact model, with its inline data URLs elided
+    // because the letter-pad logo is a several-hundred-kilobyte blob and what
+    // matters here is the structure the page emits.
+    const before = readFileSync(new URL("./fixtures/letterpadPlainBefore.html", import.meta.url), "utf8");
+    expect(elidedMarkup(TEMPLATE)).toBe(before);
   });
 
   it("substitutes no name on pad paper when the report carries no mark", () => {

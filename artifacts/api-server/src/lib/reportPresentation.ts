@@ -1411,8 +1411,7 @@ export function renderReportDocument(
     /* Header OFF on pre-printed paper: an empty band the pad's own chrome
        already fills. The height is the measured point where the pad's printed
        header stops, so the patient row lands below it instead of on it. */
-    .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }
-    ${headerCfg.blank === true ? `
+    .hdr.hdr-blank { height: ${CARE_LETTERPAD_PREPRINTED_HEADER_MM}mm; }${headerCfg.blank === true ? `
     /* The pad prints its own foot from its 260.5 mm first ink down (the printed
        name's capitals; that line baselines at 264.3 mm) — this radiologist's
        name, her degree, the services bar and the disclaimer — and this is what
