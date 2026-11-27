@@ -668,7 +668,11 @@ export default function RadiologySettingsCenter() {
               <div>
                 <Label className="text-xs font-semibold">Lock report after Final sign-off</Label>
                 <p className="text-[11px] text-muted-foreground">
-                  OFF (trial default): you can keep editing after Finalize. ON: Final/Amended reports become read-only in the workspace.
+                  ON: a signed report is corrected only through Report Hub → Withdraw. OFF (trial default): the
+                  Reporting Workspace puts that same withdrawal on the signed-report chip as a one-press
+                  "Withdraw signature and edit" button, which is what unlocks the editors and the Font / Spacing
+                  steppers again. Neither setting edits a signed report in place: the signature comes off, the
+                  reason and the signer are audited, and the report has to be signed again.
                 </p>
               </div>
               <Switch checked={svOn("report_final_lock", false)} disabled={!isAdmin}

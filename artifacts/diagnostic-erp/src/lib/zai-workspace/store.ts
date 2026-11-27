@@ -1392,7 +1392,7 @@ export type WorkspaceStore = S & {
   acknowledgeCopilotItem: (id: string) => void; setActiveCopilotItem: (i: CopilotItem | null) => void; insertCopilotText: (i: CopilotItem) => void; recomputeCopilot: () => void;
   setRailStage: (s: RailStage) => void; toggleCommandPalette: () => void; setCommandPalette: (o: boolean) => void;
   toggleVoiceBar: () => void; setVoiceListening: (o: boolean) => void; setVoiceTranscript: (t: string) => void; setVoiceProvider: (p: string | null) => void;
-  parkStudy: () => void; startFinalize: () => void; completeFinalize: () => void; cancelFinalize: () => void; advanceToNextStudy: () => void;
+  parkStudy: () => void; startFinalize: () => void; completeFinalize: () => void; cancelFinalize: () => void; reopenAfterWithdrawal: () => void; advanceToNextStudy: () => void;
   dismissFatigueCard: () => void; pushNotification: (n: { kind: "interrupt" | "edge-glow" | "ledger"; text: string }) => void; clearNotification: () => void; openInterruptComms: () => void; setInterruptCommsOpen: (open: boolean) => void;
   startCriticalSla: () => void; clearCriticalSla: () => void; escalateCriticalSla: () => void; restoreCriticalSlaFor: (studyId: string | number | null | undefined) => void;
   toggleReportFormatPicker: () => void; setReportFormatPickerOpen: (o: boolean) => void; toggleFormatSelection: (id: string) => void; clearFormatSelection: () => void;
@@ -2434,6 +2434,13 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
   startFinalize: () => set({ isFinalizing: true }),
   completeFinalize: () => { const id = get().activeStudyId; if (!id) { set({ isFinalizing: false }); return; } const c = new Set(get().completedStudyIds); c.add(id); const starts = { ...get().criticalSlaStarts }; delete starts[id]; set({ isFinalizing: false, isFinalized: true, completedStudyIds: c, lastSignAt: Date.now(), criticalSlaStartedAt: null, criticalSlaEscalated: false, criticalSlaStarts: starts }); /* Navigation after finalize is handled by the workspace page (React Router navigate),  not here — the store has no router access. */ },
   cancelFinalize: () => set({ isFinalizing: false }),
+  // The mirror of `completeFinalize`'s flag, and it is only ever called after
+  // POST /:id/withdraw-signature has ANSWERED `{withdrawn: true}` — the server has
+  // already nulled the signature and reopened the worklist row by then. Without it
+  // the same-session witness `refuseSignedMutation` reads stays true and the desk
+  // keeps refusing edits to a report that is a draft again. `useSignatureReopen` is
+  // its only caller and does not call it on a refusal.
+  reopenAfterWithdrawal: () => set({ isFinalized: false }),
   advanceToNextStudy: () => { const { studies, completedStudyIds, activeStudyId, nextStudyId, nextStudyPreloaded } = get(); if (nextStudyId && nextStudyPreloaded) { get().selectStudy(nextStudyId); set({ nextStudyId: null, nextStudyPreloaded: false }); return; } const r = studies.filter(s => !completedStudyIds.has(s.id) && s.id !== activeStudyId); /* #1167 — the shared rank mirrors the server's triage doctrine (stat > emergency > urgent > vip > routine). The private map here had no emergency tier and tied vip with urgent. */ r.sort((a, b) => (studyPriorityRank(a.priority) - studyPriorityRank(b.priority)) || (a.tatMinutes - b.tatMinutes)); if (r[0]) { get().selectStudy(r[0].id); return; }
     // End of the queue — no study is open, so nothing clinical may remain. This
     // was a third hand-maintained reset list (4 of ~61 fields) and it left the

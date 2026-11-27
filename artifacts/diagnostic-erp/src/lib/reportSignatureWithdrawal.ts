@@ -22,7 +22,9 @@ import { api, isHttpError } from "./fetchApi";
 /** The subset of a Report Hub row the withdrawal gate needs. */
 export type WithdrawableReportRow = {
   status: string | null;
-  signedAt?: string | null;
+  /** `Date` is allowed because that is how the workspace's own report row type
+   *  declares it; the gate only asks whether a signature timestamp exists. */
+  signedAt?: string | Date | null;
   signedByName?: string | null;
   structuredJson?: { audit?: { signature?: { state?: string } } } | null;
   /**
@@ -45,23 +47,40 @@ export type WithdrawableReportRow = {
  * (:2932-2934).
  */
 export function canWithdrawSignature(row: WithdrawableReportRow): boolean {
+  return withdrawalBlockReason(row) === null;
+}
+
+/**
+ * Why this row would be refused, or null when it can be withdrawn.
+ *
+ * `canWithdrawSignature` used to answer yes/no only, which was enough for the
+ * one caller that hid its own button. The reporting workspace has to SAY why an
+ * offer is missing — a signed study with no shortcut looks like a missing
+ * feature — and two callers hand-rolling the branch table is how a gate and its
+ * explanation start disagreeing. One function decides both.
+ */
+export function withdrawalBlockReason(
+  row: WithdrawableReportRow,
+): "already_verified" | "structured_signed_report" | "not_signed" | null {
   // Verified and delivered are past the point the server will un-sign; those
   // rows are pointed at amendment instead (:2866-2874).
-  if (row.status === "verified" || row.status === "delivered") return false;
+  if (row.status === "verified" || row.status === "delivered") return "already_verified";
   // A row carrying a signed structured document is refused with
   // `structured_signed_report` and sent to POST /:id/amend (:2875-2881). The
   // server's gate also requires a string `document_id`, which the Report Hub
   // list row type does not carry, so signature state alone is the proxy here.
   // That is narrower than the server, which withholds the button rather than
   // showing one that 409s.
-  if (row.structuredSigned === true) return false;
-  if (row.structuredJson?.audit?.signature?.state === "final") return false;
+  if (row.structuredSigned === true) return "structured_signed_report";
+  if (row.structuredJson?.audit?.signature?.state === "final") return "structured_signed_report";
   // What remains must still actually be signed, or the route answers 409
   // `not_signed` (:2857-2860). isSignedArtifact counts a row as signed when
   // signedAt is set, or the status is one of pending_verification / verified /
   // delivered, or the structured document is final (signedArtifactGuard.ts:50-55);
   // the latter two are already excluded above, leaving pending_verification.
-  return row.signedAt != null || row.status === "pending_verification";
+  return row.signedAt != null || row.status === "pending_verification"
+    ? null
+    : "not_signed";
 }
 
 export type WithdrawalOutcome =

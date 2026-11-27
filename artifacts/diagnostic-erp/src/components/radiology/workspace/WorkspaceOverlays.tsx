@@ -252,6 +252,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
     linkedReportId,
     linkedReportIdRef,
     signedReport,
+    signatureReopen,
     linkedStudy,
     liveDictationText,
     livePrintBodyHtml,
@@ -766,22 +767,41 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
             <span className="text-sm font-semibold">
               {signatureBadge.label}
             </span>
-            {/* No "Edit report" button here. Unlocking the editors on a signed
-                study promised a trial mode in which the text could be edited,
-                saved and signed again, and the server refuses all three: the
-                draft write is rejected with REPORT_LOCKED, and re-finalize
-                returns the existing row untouched. The radiologist retyped the
-                report, saw the editors open, and signed again into a document
-                that never changed. A signed report's text is locked until a
-                real correction path exists; say that instead of offering one
-                that fails. */}
+            {/* The correction path. An "Edit report" button used to sit here; it
+                flipped allowEditSigned and the server refused everything it
+                promised — the draft write answered REPORT_LOCKED and re-finalize
+                returned the existing row untouched — so the radiologist retyped
+                the report and signed a document that never changed. This one does
+                the thing the server agrees to: it withdraws the signature through
+                the audited route in lib/reportSignatureWithdrawal.ts, with the
+                reason prefilled and the audit row attributed, and the editors are
+                open afterwards because the row really is a draft again.
+                `lib/signatureReopen.ts` decides whether the button appears and
+                what it says; the wording lives there so it is testable, and the
+                clinic's "Lock report after Final sign-off" switch withholds it. */}
             <span
               className="ml-1 rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white/90"
               data-testid="signed-report-lock"
-              title={signatureBadge.lockTitle}
+              title={signatureReopen.control.offer
+                ? signatureBadge.lockTitle
+                : `${signatureBadge.lockTitle} ${signatureReopen.control.note}`}
             >
               {signatureBadge.lock}
             </span>
+            {signatureReopen.control.offer && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="signed-report-reopen"
+                disabled={signatureReopen.busy}
+                title={signatureReopen.control.note}
+                onClick={() => void signatureReopen.withdraw()}
+                className="h-6 rounded-full border-white/40 bg-white/15 px-2 text-[10px] font-semibold text-white hover:bg-white/25 hover:text-white"
+              >
+                {signatureReopen.control.label}
+              </Button>
+            )}
             {readingSession.enabled && !allowEditSigned && (
               <><span className="text-[10px] opacity-80">· auto-advancing...</span>
               <ChevronRight className="h-4 w-4 animate-pulse" /></>
