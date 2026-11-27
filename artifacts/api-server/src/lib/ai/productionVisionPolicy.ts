@@ -52,19 +52,35 @@ export interface PreflightImageBudgetResult {
 }
 
 /**
+ * The answer ceiling an overnight draft request sends as `num_predict`, and Safe Mode's.
+ *
+ * Named because the image cap has to reserve exactly this much room: the cap and the
+ * request are two reads of one window, and when the cap reserved 1,024 against a 4,096
+ * request it certified 13 films that left the answer a quarter of what it asked for.
+ */
+export const OVERNIGHT_NUM_PREDICT_TOKENS = 4096;
+export const OVERNIGHT_SAFE_MODE_NUM_PREDICT_TOKENS = 1024;
+
+/**
  * Pure preflight: shrink N until estimated tokens fit num_ctx with reserves.
  * Prefer reducing images over sending a request that will HTTP 400.
+ *
+ * `outputReserveTokens` is required rather than defaulted. It used to fall back to 1,024,
+ * while every request this guard protects sends `num_predict=4096` — so the preflight could
+ * certify a film count that left the answer a quarter of the room it had asked for, and the
+ * draft came back HTTP 200 with nothing in it. A caller that has to name the reserve it is
+ * guarding cannot make that mistake again, and cannot make it silently.
  */
 export function preflightReduceImagesForContext(opts: {
   requestedImages: number;
   numCtx: number;
   promptLength?: number;
-  outputReserveTokens?: number;
+  outputReserveTokens: number;
   minImages?: number;
 }): PreflightImageBudgetResult {
   const minImages = Math.max(1, opts.minImages ?? 1);
   const requested = Math.max(0, Math.floor(opts.requestedImages));
-  const outputReserve = opts.outputReserveTokens ?? 1024;
+  const outputReserve = Math.max(0, Math.floor(opts.outputReserveTokens));
   const usable = Math.max(512, opts.numCtx - outputReserve);
 
   let n = requested;
@@ -127,7 +143,14 @@ export function buildProductionVisionPolicy(opts: {
     configuredNumCtx: opts.configuredNumCtx,
     visionCtx: ops.visionCtx,
   });
-  const budget = maxImagesForContextBudget({ numCtx, hardCap: 20 });
+  // Resolved before the image cap, because the cap has to reserve the answer room this
+  // same policy will ask for as num_predict. With a 1,024 reserve against a 4,096 request
+  // the cap was 13 films at num_ctx=16384 — 13 x 1,076 ≈ 14,000 of the 16,384 window — and
+  // the answer came back HTTP 200 with nothing in it. Reserving 4,096 caps it at 10.
+  const maxTokens = ops.safeMode
+    ? OVERNIGHT_SAFE_MODE_NUM_PREDICT_TOKENS
+    : OVERNIGHT_NUM_PREDICT_TOKENS;
+  const budget = maxImagesForContextBudget({ numCtx, hardCap: 20, outputReserveTokens: maxTokens });
   const cap = resolveOvernightImageCap({
     imageCap: ops.imageCap,
     safeMode: ops.safeMode,
@@ -147,7 +170,7 @@ export function buildProductionVisionPolicy(opts: {
     safeMode: ops.safeMode,
     overnightPaused: ops.paused,
     pauseReason: ops.pauseReason,
-    maxTokens: ops.safeMode ? 1024 : 4096,
+    maxTokens,
     timeoutMs: 10 * 60_000,
     ops,
     configuredNumCtx: opts.configuredNumCtx,

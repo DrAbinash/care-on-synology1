@@ -45,9 +45,11 @@ export const LOCAL_AI_MAX_NUM_CTX = 16_384;
 
 /**
  * Answer room added to a draft request's input cost when sizing its window.
- * `maxImagesForContextBudget` already reserves 1,024 output tokens when it caps
- * the overnight image count; a draft that sizes its own window must reserve the
- * same room or the two rules disagree about what fits.
+ *
+ * This is the INTERACTIVE lane's own reserve, and the overnight lane no longer reads a
+ * number from here: it reserves the num_predict its request actually sends
+ * (`productionVisionPolicy.OVERNIGHT_NUM_PREDICT_TOKENS`), because a fixed 1,024 there
+ * certified 13 films into a window that left the answer a quarter of its budget.
  */
 export const INTERACTIVE_DRAFT_OUTPUT_RESERVE_TOKENS = 1024;
 

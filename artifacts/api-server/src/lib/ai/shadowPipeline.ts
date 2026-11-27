@@ -241,7 +241,7 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
       requestedImages,
       numCtx: policy.numCtx,
       promptLength: 3500,
-      outputReserveTokens: 1024,
+      outputReserveTokens: policy.maxTokens,
       minImages: 1,
     });
     if (preflight.selectedImages < rendered.length) {

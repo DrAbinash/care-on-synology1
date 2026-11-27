@@ -61,6 +61,7 @@ import {
   parseOllamaContextExceeded,
   resolveInteractiveDraftNumCtx,
 } from "./contextBudget";
+import { OVERNIGHT_NUM_PREDICT_TOKENS } from "./productionVisionPolicy";
 import {
   classifyResourceFailure,
   parseGpuOutOfMemory,
@@ -1277,6 +1278,9 @@ async function executeSelfTest(
     const overnightBudget = maxImagesForContextBudget({
       numCtx: runtime.ollamaNumCtx,
       hardCap: 20,
+      // The same reserve the lane caps with, so this readout and the policy below cannot
+      // disagree about how many films overnight will send.
+      outputReserveTokens: OVERNIGHT_NUM_PREDICT_TOKENS,
     });
     technical.overnightImageBudget = {
       ...overnightBudget,
@@ -2024,6 +2028,7 @@ async function executeSelfTest(
         requestedImages: selected.length,
         numCtx: policy.numCtx,
         promptLength: 3500,
+        outputReserveTokens: policy.maxTokens,
       });
       selected = selected.slice(0, pre.selectedImages);
       const anchors = selected.map((img, idx) => ({

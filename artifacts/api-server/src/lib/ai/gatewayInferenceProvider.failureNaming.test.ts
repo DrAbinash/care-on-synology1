@@ -221,10 +221,34 @@ describe("gateway inference failure naming", () => {
     expect(out.provenance.failureCode).toBe("CONTEXT_BUDGET_EXCEEDED");
     expect(out.provenance.failureDetail).toContain("prompt_eval=7900");
     expect(out.provenance.failureDetail).toContain("num_ctx=8192");
-    // Scope of this change: naming only. resourceFailureCode is what drives the pipeline's
-    // halve-the-images recovery and the overnight pause streak, and widening it to a 200
-    // response is a separate decision, not a side effect of a rename.
-    expect(out.provenance.resourceFailureCode).toBeNull();
+    // The widening PR #1458 refused to make on its own: a window that closed before the
+    // answer could start is not a draft, it is the box being asked for more than it can
+    // hold. Naming it here is what hands it to the pipeline's halve-the-images recovery and
+    // the streak that pauses the lane after three, instead of filing HTTP 200 with no
+    // content as a success — which is what 709 of the clinic's own overnight rows were.
+    expect(out.provenance.resourceFailureCode).toBe("CONTEXT_BUDGET_EXCEEDED");
+  });
+
+  it("keeps the other 200-empty causes out of the resource lane", async () => {
+    // The widening is exactly one code. A spent ANSWER budget, a model that returned
+    // nothing, and text that will not parse are not resource failures: nothing about the
+    // box failed, and halving the films would not have helped any of them. Half the
+    // clinic's scoreboard groups on these names, so moving them would move the numbers.
+    const shapes: Array<Record<string, unknown>> = [
+      { finishReason: "length" },                       // OUTPUT_BUDGET_EXHAUSTED
+      { ollamaEvalCount: 12 },                          // EMPTY_MODEL_OUTPUT
+      { ollamaEvalCount: 7_900 },                      // budget spent, no input counter
+    ];
+    for (const extra of shapes) {
+      h.generateAiResponse.mockResolvedValue(providerEmpty(extra));
+      const out = await gatewayInferenceProvider.infer(input);
+      expect(out.provenance.failureCode).not.toBe("CONTEXT_BUDGET_EXCEEDED");
+      expect(out.provenance.resourceFailureCode).toBeNull();
+    }
+    h.generateAiResponse.mockResolvedValue(providerText("Sorry, I cannot produce JSON."));
+    const parsed = await gatewayInferenceProvider.infer(input);
+    expect(parsed.provenance.failureCode).toBe("PARSE_FAILED");
+    expect(parsed.provenance.resourceFailureCode).toBeNull();
   });
 
   it("records no failure on a draft that came through", async () => {
