@@ -130,6 +130,25 @@ describe("failed-dictation preservation wiring (source contract)", () => {
   });
 });
 
+describe("legacy voice composer hook — the same reason-code UX (source contract)", () => {
+  const hook = readFileSync(join(here, "hooks", "useVoiceComposer.ts"), "utf8");
+
+  it("translates diagnostics.failureReason instead of showing the generic banner", () => {
+    // useVoiceComposer is a SECOND reader of the same compose route. When the
+    // server refuses a request because the report no longer fits the model's
+    // context window, the raw reason it returns names a cloud option this
+    // strictly-local lane cannot use — so the hook must map the code through
+    // the same translator Smart Dictation uses. A bare `res.error` here would
+    // send the radiologist to Settings for a switch the voice composer ignores.
+    expect(hook).toMatch(
+      /dictationFailureMessage\(res\.error, res\.diagnostics\?\.failureReason\)/,
+    );
+    expect(hook).toMatch(
+      /import \{ dictationFailureMessage \} from "@\/lib\/voiceReportComposer\/smartDictationSession"/,
+    );
+  });
+});
+
 describe("hybrid staging wiring (source contract)", () => {
   const hook = readFileSync(join(here, "hooks", "useSmartDictation.ts"), "utf8");
   const panel = readFileSync(

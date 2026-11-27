@@ -290,3 +290,132 @@ describe("Smart Dictation failure diagnosis (PHI-safe reason codes)", () => {
     expect(logCalls[0]?.requestId).toBe("req-test");
   });
 });
+
+/**
+ * What the model is actually told about the report it is editing. The prompt
+ * used to carry the first 1,200 characters of Findings and NOTHING of the
+ * impression or technique — so a correction to a sentence past the cut was
+ * invisible to the model, and it was asked to replace an impression it had
+ * never seen. The background Composer fixed exactly this in #1442 by carrying
+ * the whole report and letting `planComposerTextContext` answer the fit
+ * question; a request that cannot fit now fails with the ceiling named instead
+ * of sending a clipped report and calling the answer a success.
+ */
+describe("Composer prompt carries the report being edited", () => {
+  const LONG_FINDINGS = [
+    "Lumbar vertebrae show normal alignment and marrow signal.",
+    "Disc spaces are maintained at L1-L2 and L2-L3.",
+    "Diffuse disc bulge at L4-L5 with mild thecal sac indentation.",
+    "Bilateral neural foraminal stenosis is noted at L5-S1.",
+    "Conus ends at L1-L2 and is normal in signal.",
+    // Past the old 1,200-character cut, so a truncating prompt loses it.
+    `Paraspinal soft tissues are unremarkable. ${"Facet joint fluid is present at L4-L5. ".repeat(40)}`,
+  ].join(" ");
+
+  const IMPRESSION = "Lumbar spondylosis with disc bulge at L4-L5.";
+  const TECHNIQUE = "MRI of the lumbar spine without contrast: T1, T2, STIR.";
+
+  it("sends the complete findings, the impression and the technique", async () => {
+    fetchMock.mockResolvedValue(okBody({ response: PLAN_JSON }));
+
+    const res = await composeVoiceChangePlan(
+      {
+        transcript: TRANSCRIPT,
+        region: "LS Spine",
+        modality: "MR",
+        findingsText: LONG_FINDINGS,
+        impressionText: IMPRESSION,
+        techniqueText: TECHNIQUE,
+      },
+      { requestId: "req-context" },
+    );
+
+    expect(res.ok).toBe(true);
+    const prompt = sentBody().prompt as string;
+    expect(prompt).toContain("Facet joint fluid is present at L4-L5.");
+    expect(prompt).toContain(IMPRESSION);
+    expect(prompt).toContain(TECHNIQUE);
+    expect(prompt).not.toContain("Relevant existing Findings (snippet)");
+  });
+
+  it("shows the impression it is replacing when only an impression is asked for", async () => {
+    fetchMock.mockResolvedValue(okBody({
+      response: JSON.stringify({
+        operation: "report_change_plan", observations: [],
+        impressionUpdate: "Lumbar spondylosis.", uncertainties: [],
+      }),
+    }));
+
+    const res = await composeVoiceChangePlan(
+      {
+        transcript: TRANSCRIPT, region: "LS Spine", modality: "MR",
+        findingsText: NORMAL_LS, impressionText: IMPRESSION,
+        generateImpressionOnly: true,
+      },
+      { requestId: "req-imp" },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(sentBody().prompt).toContain(IMPRESSION);
+  });
+
+  it("refuses to send a report that cannot fit the window, and names the ceiling", async () => {
+    const enormous = "Disc desiccation with posterocentral bulge at L4-L5. ".repeat(2000);
+
+    const res = await composeVoiceChangePlan(
+      { transcript: TRANSCRIPT, region: "LS Spine", modality: "MR", findingsText: enormous },
+      { requestId: "req-oversize" },
+    );
+
+    expect(res.ok).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.diagnostics?.failureReason).toBe("context_window_full");
+    expect(res.error).toMatch(/16384/);
+  });
+
+  it("raises num_ctx for a long-but-fitting report instead of letting Ollama clip it", async () => {
+    fetchMock.mockResolvedValue(okBody({ response: PLAN_JSON }));
+
+    // Sized to need more than the configured 4,096-token window but to still
+    // fit the 16,384 ceiling. Without the planner Ollama would clip the prompt
+    // server-side and the answer would still look like a success.
+    const bigButFitting = "Disc desiccation with posterocentral bulge at L4-L5. ".repeat(400);
+
+    const res = await composeVoiceChangePlan(
+      { transcript: TRANSCRIPT, region: "LS Spine", modality: "MR", findingsText: bigButFitting },
+      { requestId: "req-ctx" },
+    );
+
+    expect(res.ok).toBe(true);
+    // STRICTLY above the configured 4096: the whole point of the planner is that
+    // a bigger request gets a bigger window. `>= 4096` would stay green with the
+    // planner removed, because 4096 is what the runtime already sends.
+    const numCtx = sentBody().options.num_ctx;
+    expect(numCtx).toBeGreaterThan(4096);
+    expect(numCtx).toBeLessThanOrEqual(16384);
+  });
+
+  it("plans the repair request on its own longer prompt, not on the first request's window", async () => {
+    // A malformed answer costs ~500 more input tokens than the original prompt
+    // (buildRepairPrompt appends the bad output), so the repair must be sized
+    // for the prompt it actually sends. Sent on the first request's window it
+    // gets clipped by Ollama and comes back as another schema failure — the
+    // repair then looks like a broken model rather than a full window.
+    const bigReport = "Disc desiccation with posterocentral bulge at L4-L5. ".repeat(300);
+    fetchMock
+      .mockResolvedValueOnce(okBody({ response: "I could not format that as JSON. ".repeat(40) }))
+      .mockResolvedValueOnce(okBody({ response: PLAN_JSON }));
+
+    const res = await composeVoiceChangePlan(
+      { transcript: TRANSCRIPT, region: "LS Spine", modality: "MR", findingsText: bigReport },
+      { requestId: "req-repair" },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sentBody(0).options.num_ctx).toBeGreaterThan(4096);
+    expect(String(sentBody(1).prompt)).toContain("YOUR PREVIOUS RESPONSE WAS NOT VALID JSON");
+    expect(sentBody(1).options.num_ctx).toBeGreaterThan(sentBody(0).options.num_ctx);
+    expect(sentBody(1).options.num_ctx).toBeLessThanOrEqual(16384);
+  });
+});

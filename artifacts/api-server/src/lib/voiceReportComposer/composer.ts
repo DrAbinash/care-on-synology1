@@ -33,6 +33,7 @@ import {
   type ComposerContradictionWarning,
 } from "./contradictionCheck";
 import { logger } from "../logger";
+import { planComposerTextContext } from "../reportComposer/composerContextBudget";
 import {
   dictationFidelityError,
   verifyDictatedDetailPreserved,
@@ -869,6 +870,36 @@ export async function composeVoiceChangePlan(
   // prompt stays the single catalog the model may choose wording from.
   const catalogBlock = catalogForPrompt(region, ctx.customPhrases);
   const prompt = buildComposerPrompt(effectiveCtx, catalogBlock);
+
+  // The prompt now carries the WHOLE report the radiologist is editing, so the
+  // question the old 1,200-character Findings cut pretended to solve has to be
+  // answered for real: does it fit? Same planner the background Composer uses
+  // (#1442) — when it does not, nothing is sent and the ceiling is named,
+  // instead of a silently truncated report coming back as a success.
+  const contextPlan = planComposerTextContext({
+    systemPrompt: "",
+    userPrompt: prompt,
+    transport: "ollama",
+    configuredNumCtx: runtime.numCtx,
+  });
+  if (!contextPlan.fits) {
+    return {
+      ok: false,
+      error: contextPlan.reason,
+      diagnostics: buildDiagnostics({
+        requestId,
+        model: runtime.model,
+        region,
+        transcriptLength,
+        latencyMs: Date.now() - t0,
+        validationOk: false,
+        endpointSource: runtime.endpointSource,
+        failureReason: "context_window_full",
+      }),
+    };
+  }
+  const requestOpts = { ...runtime, numCtx: contextPlan.numCtx };
+
   const endpoint = guard.url.origin;
   // Authored phrases carry their own anatomicalSection values (Settings →
   // Radiology → Voice); they join the allowed vocabulary below so a section
@@ -884,12 +915,12 @@ export async function composeVoiceChangePlan(
   let fallbackReason: string | undefined;
 
   try {
-    raw = await ollamaGenerateJson(endpoint, runtime.model, prompt, runtime);
+    raw = await ollamaGenerateJson(endpoint, runtime.model, prompt, requestOpts);
   } catch (err) {
     primaryReason = err instanceof ComposerProviderError ? err.reason : "unknown";
     if (runtime.fallbackModel) {
       try {
-        raw = await ollamaGenerateJson(endpoint, runtime.fallbackModel, prompt, runtime);
+        raw = await ollamaGenerateJson(endpoint, runtime.fallbackModel, prompt, requestOpts);
         modelUsed = runtime.fallbackModel;
         fallbackUsed = true;
       } catch (err2) {
@@ -957,19 +988,31 @@ export async function composeVoiceChangePlan(
   let plan = parseChangePlanJson(raw);
   let repairUsed = false;
   if (!plan) {
-    // ONE repair attempt — the warm model re-emits strict JSON instead of the
-    // radiologist waiting for a full Retry round-trip. A repair transport
-    // failure is not a provider failure: the schema_invalid verdict below is
-    // the truth the operator needs.
-    repairUsed = true;
     try {
-      const repairedRaw = await ollamaGenerateJson(
-        endpoint,
-        modelUsed,
-        buildRepairPrompt(prompt, raw),
-        runtime,
-      );
-      plan = parseChangePlanJson(repairedRaw);
+      // The repair prompt is the original prompt PLUS the bad answer, so it is
+      // planned again rather than sent on the first request's window — an
+      // oversized repair would come back truncated and look like a model fault.
+      const repairPrompt = buildRepairPrompt(prompt, raw);
+      const repairPlan = planComposerTextContext({
+        systemPrompt: "",
+        userPrompt: repairPrompt,
+        transport: "ollama",
+        configuredNumCtx: runtime.numCtx,
+      });
+      if (repairPlan.fits) {
+        // ONE repair attempt — the warm model re-emits strict JSON instead of
+        // the radiologist waiting for a full Retry round-trip. A repair
+        // transport failure is not a provider failure: the schema_invalid
+        // verdict below is the truth the operator needs.
+        repairUsed = true;
+        const repairedRaw = await ollamaGenerateJson(
+          endpoint,
+          modelUsed,
+          repairPrompt,
+          { ...runtime, numCtx: repairPlan.numCtx },
+        );
+        plan = parseChangePlanJson(repairedRaw);
+      }
     } catch {
       // Repair attempt failed to even answer — fall through to schema_invalid.
     }
