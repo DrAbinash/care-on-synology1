@@ -68,6 +68,15 @@ import {
   rankBillCandidate,
   studyDateSearchWindow,
 } from "../lib/pacs/nameReferralLink";
+import {
+  canAttachPatient,
+  evaluateAttachPatientGate,
+  ilikePattern,
+  nameSearchTokens,
+  rankPatientCandidates,
+  PATIENT_POOL_LIMIT,
+  type PatientCandidate,
+} from "../lib/pacs/patientAttach";
 import { DEFAULT_INSTITUTIONAL_STYLE } from "../lib/institutionalReportStyle.js";
 import { publishRadiologyStudyToMwl, republishWorklistForAccession } from "../lib/pacs/publishRadiologyStudyToMwl";
 import { cancelRadiologyMwlByAccession } from "../lib/pacs/cancelRadiologyStudyFromMwl";
@@ -3666,6 +3675,272 @@ radiologyRouter.post("/pacs-worklist/:id/link-study", async (req, res) => {
     res.json({ success: true });
   } catch (err: any) {
     logger.error({ err }, "Error in link-study");
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Attach a patient to an arrival that has no billed study ────────────────
+//
+// WHY A SECOND DOOR BESIDE link-study. `link-study` can only copy a patient that
+// already exists on a billed `radiology_studies` row, so it answers "this film
+// belongs to that order". An arrival whose DICOM PatientID resolves to nothing
+// AND was never booked has no order to point at, and `bindRadiologyReportIdentity`
+// refuses it at finalize with 409 PATIENT_UNMATCHED forever. These two routes
+// answer the other question — "this film belongs to that PERSON" — from the
+// demographics the modality already sent us, and let the reporting radiologist
+// press it without leaving the workspace.
+//
+// The decision rules live in `lib/pacs/patientAttach.ts` (pure, unit-tested);
+// the SQL here only fetches rows and writes one column.
+
+radiologyRouter.get("/pacs-worklist/:id/patient-candidates", async (req: StaffAuthRequest, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    if (isNaN(id)) {
+      res.status(400).json({ error: "Invalid parameters" });
+      return;
+    }
+    if (!req.staffSession) {
+      res.status(401).json({ error: "Staff session required" });
+      return;
+    }
+    if (!canAttachPatient(req.staffSession.role)) {
+      res.status(403).json({ error: "Only the reporting radiologist or an admin can attach a patient." });
+      return;
+    }
+
+    const [worklistItem] = await db
+      .select()
+      .from(radiologyWorklistTable)
+      .where(eq(radiologyWorklistTable.id, id))
+      .limit(1);
+    if (!worklistItem) {
+      res.status(404).json({ error: "Worklist item not found" });
+      return;
+    }
+
+    const queryRaw = req.query.q;
+    const query = typeof queryRaw === "string" ? queryRaw.slice(0, 80) : "";
+    const arrival = {
+      patientName: worklistItem.patientName ?? "",
+      dicomPatientId: worklistItem.dicomPatientId ?? null,
+      age: worklistItem.age ?? null,
+      sex: worklistItem.sex ?? null,
+    };
+
+    // What the film says, plus whatever the radiologist typed. Both are searched
+    // as name prefixes; the DICOM PatientID is compared as an identifier, never
+    // as a name — `patients.patient_id` is the clinic's UHID and the intake path
+    // matches it exactly (internal-radiology.ts refuses to read a numeric
+    // PatientID as patients.id for the same reason).
+    const tokens = nameSearchTokens(arrival.patientName, query);
+    const conditions = tokens.flatMap((token) => {
+      const pattern = ilikePattern(token, "prefix");
+      return [ilike(patientsTable.firstName, pattern), ilike(patientsTable.lastName, pattern)];
+    });
+    const dicomId = (arrival.dicomPatientId ?? "").trim();
+    if (dicomId) conditions.push(eq(patientsTable.patientId, dicomId));
+
+    let candidates: PatientCandidate[] = [];
+    if (conditions.length) {
+      const pool = await db
+        .select({
+          id: patientsTable.id,
+          uhid: patientsTable.patientId,
+          firstName: patientsTable.firstName,
+          lastName: patientsTable.lastName,
+          dateOfBirth: patientsTable.dateOfBirth,
+          gender: patientsTable.gender,
+          phone: patientsTable.phone,
+          ageValue: patientsTable.ageValue,
+          ageUnit: patientsTable.ageUnit,
+        })
+        .from(patientsTable)
+        .where(or(...conditions))
+        .limit(PATIENT_POOL_LIMIT);
+      candidates = rankPatientCandidates(arrival, pool, { query });
+    }
+
+    // The row's own state, so the dialog can say what it is about to change
+    // instead of the client guessing it from whatever it last fetched.
+    let heldPatient: { patientId: number; name: string } | null = null;
+    if (worklistItem.patientId) {
+      const [held] = await db
+        .select({ id: patientsTable.id, name: sql<string>`concat(${patientsTable.firstName}, ' ', ${patientsTable.lastName})` })
+        .from(patientsTable)
+        .where(eq(patientsTable.id, worklistItem.patientId))
+        .limit(1);
+      if (held) heldPatient = { patientId: held.id, name: held.name };
+    }
+    let linkedBillPatient: { patientId: number; name: string } | null = null;
+    if (worklistItem.studyId) {
+      const [bill] = await db
+        .select({
+          id: patientsTable.id,
+          name: sql<string>`concat(${patientsTable.firstName}, ' ', ${patientsTable.lastName})`,
+        })
+        .from(radiologyStudiesTable)
+        .innerJoin(patientsTable, eq(patientsTable.id, radiologyStudiesTable.patientId))
+        .where(eq(radiologyStudiesTable.id, worklistItem.studyId))
+        .limit(1);
+      if (bill) linkedBillPatient = { patientId: bill.id, name: bill.name };
+    }
+
+    res.json({
+      candidates,
+      arrival,
+      searched: { tokens, hasQuery: query.trim().length > 0 },
+      heldPatient,
+      linkedBillPatient,
+    });
+  } catch (err: unknown) {
+    logger.error({ err }, "Error in patient-candidates");
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// POST /api/radiology/pacs-worklist/:id/attach-patient { patientId, overrideReason? }
+radiologyRouter.post("/pacs-worklist/:id/attach-patient", async (req: StaffAuthRequest, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const { patientId, overrideReason } = req.body ?? {};
+    if (isNaN(id) || !Number.isInteger(Number(patientId)) || Number(patientId) <= 0) {
+      res.status(400).json({ error: "Invalid parameters" });
+      return;
+    }
+    if (!req.staffSession) {
+      res.status(401).json({ error: "Staff session required" });
+      return;
+    }
+    if (!canAttachPatient(req.staffSession.role)) {
+      res.status(403).json({ error: "Only the reporting radiologist or an admin can attach a patient." });
+      return;
+    }
+
+    const [worklistItem] = await db
+      .select()
+      .from(radiologyWorklistTable)
+      .where(eq(radiologyWorklistTable.id, id))
+      .limit(1);
+    if (!worklistItem) {
+      res.status(404).json({ error: "Worklist item not found" });
+      return;
+    }
+
+    const chosenId = Number(patientId);
+    const [chosen] = await db
+      .select({
+        id: patientsTable.id,
+        uhid: patientsTable.patientId,
+        firstName: patientsTable.firstName,
+        lastName: patientsTable.lastName,
+        dateOfBirth: patientsTable.dateOfBirth,
+        gender: patientsTable.gender,
+        phone: patientsTable.phone,
+        ageValue: patientsTable.ageValue,
+        ageUnit: patientsTable.ageUnit,
+      })
+      .from(patientsTable)
+      .where(eq(patientsTable.id, chosenId))
+      .limit(1);
+    if (!chosen) {
+      // Not a 400: the id came from a candidate list this server built, so a
+      // missing row means it was merged or deleted since — the client has to
+      // re-search, and a 400 would read as "fix your request".
+      res.status(404).json({ error: "That patient is no longer in the register. Search again." });
+      return;
+    }
+
+    const arrival = {
+      patientName: worklistItem.patientName ?? "",
+      dicomPatientId: worklistItem.dicomPatientId ?? null,
+      age: worklistItem.age ?? null,
+      sex: worklistItem.sex ?? null,
+    };
+
+    let linkedBillPatientId: number | null = null;
+    let linkedBillPatientName: string | null = null;
+    if (worklistItem.studyId) {
+      const [bill] = await db
+        .select({
+          patientId: radiologyStudiesTable.patientId,
+          name: sql<string>`concat(${patientsTable.firstName}, ' ', ${patientsTable.lastName})`,
+        })
+        .from(radiologyStudiesTable)
+        .leftJoin(patientsTable, eq(patientsTable.id, radiologyStudiesTable.patientId))
+        .where(eq(radiologyStudiesTable.id, worklistItem.studyId))
+        .limit(1);
+      if (bill) {
+        linkedBillPatientId = bill.patientId ?? null;
+        linkedBillPatientName = bill.patientId ? bill.name : null;
+      }
+    }
+
+    const gate = evaluateAttachPatientGate({
+      worklistPatientId: worklistItem.patientId ?? null,
+      linkedStudyPatientId: linkedBillPatientId,
+      chosenPatientId: chosen.id,
+      candidate: { name: `${chosen.firstName} ${chosen.lastName}`.trim() },
+      linkedStudyPatientName: linkedBillPatientName,
+      overrideReason,
+    });
+    if (gate.decision === "refuse") {
+      res.status(409).json({ error: gate.message, code: gate.code });
+      return;
+    }
+
+    await db
+      .update(radiologyWorklistTable)
+      .set({
+        patientId: chosen.id,
+        patientMatchStatus: "MATCHED",
+        updatedAt: new Date(),
+      })
+      .where(eq(radiologyWorklistTable.id, id));
+
+    // Why THIS patient, recomputed from the server's rows rather than taken from
+    // the click: the audit answers "what evidence did that attach rest on" after
+    // the candidate list is gone, and a client-supplied reason would be a claim
+    // about a list the server cannot check.
+    const evidence = rankPatientCandidates(arrival, [chosen])[0];
+
+    await db.insert(radiologyAuditLogTable).values({
+      worklistId: id,
+      accessionNumber: worklistItem.accessionNumber,
+      action: gate.overridden ? "ATTACH_PATIENT_OVERRIDE" : "ATTACH_PATIENT",
+      actor: req.staffSession?.subjectName || "staff",
+      details: JSON.stringify({
+        patientId: chosen.id,
+        uhid: chosen.uhid,
+        patientFrom: worklistItem.patientId ?? null,
+        patientTo: chosen.id,
+        linkedStudyId: worklistItem.studyId ?? null,
+        billPatientId: linkedBillPatientId,
+        nameSimilarity: evidence ? Number(evidence.nameSimilarity.toFixed(3)) : null,
+        reasons: evidence?.reasons ?? [],
+        flags: evidence?.flags ?? [],
+        ...(gate.overridden ? { overrideReason: gate.overrideReason } : {}),
+      }),
+    });
+
+    // Re-score the row's match the way every other identity writer does, so the
+    // Match Center and the finalize gate see the same evidence the press changed.
+    await runMatchingEngineForWorklist(id);
+
+    const [updated] = await db
+      .select({
+        patientId: radiologyWorklistTable.patientId,
+        patientMatchStatus: radiologyWorklistTable.patientMatchStatus,
+        matchScore: radiologyWorklistTable.matchScore,
+        matchDecision: radiologyWorklistTable.matchDecision,
+      })
+      .from(radiologyWorklistTable)
+      .where(eq(radiologyWorklistTable.id, id))
+      .limit(1);
+
+    res.json({ success: true, overridden: gate.overridden, worklist: updated ?? null });
+  } catch (err: any) {
+    logger.error({ err }, "Error in attach-patient");
     res.status(500).json({ error: err.message });
   }
 });

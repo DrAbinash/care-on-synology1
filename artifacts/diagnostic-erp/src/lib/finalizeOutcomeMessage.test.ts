@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   UNLINKED_CONFIRM_REQUIRED,
   finalizeRefusalMessage,
+  identityRefusalRecovery,
   unlinkedCloseMessage,
 } from "./finalizeOutcomeMessage";
 
@@ -140,5 +141,52 @@ describe("unlinkedCloseMessage — what the one click did", () => {
     expect(m.title).toMatch(/still NOT closed/i);
     expect(m.description).toContain("Match Center identity is unresolved.");
     expect(m.description).toMatch(/no second report/i);
+  });
+});
+
+/**
+ * Which press clears an identity refusal, chosen by the server's machine code.
+ *
+ * One sentence used to answer every code, and it was written when Match Center
+ * held the only door. `PATIENT_UNMATCHED` — the arrival with no bill at all, 28%
+ * of production films — got "Resolve that in Match Center", a screen with nothing
+ * to press on that row, which is how a refused finalize turns into an unsigned
+ * report. The recovery must name a control that exists, so this arm names the
+ * radiologist's own press; the codes that are about a BILLED study contradicting
+ * the film keep the Match Center sentence, because there the Match Center really
+ * is the only place it can be fixed.
+ */
+describe("identityRefusalRecovery — the door a refusal may name", () => {
+  it("names Attach Patient for an arrival that has no patient and no bill", () => {
+    const text = identityRefusalRecovery("PATIENT_UNMATCHED");
+    expect(text).toMatch(/Attach Patient/);
+    expect(text).toMatch(/finalize again/);
+    expect(text).toMatch(/no second report/);
+    // And says why the old sentence was wrong for this row, instead of quietly
+    // dropping it: a radiologist who was sent to Match Center once will look there.
+    expect(text).toMatch(/no bill to link/i);
+  });
+
+  it.each([
+    "MATCH_GATE_BLOCKED",
+    "STUDY_PATIENT_MISMATCH",
+    "PATIENT_MISMATCH",
+    "ORDER_CANCELLED",
+    "TEST_MISMATCH",
+    null,
+    undefined,
+    "SOMETHING_NEW",
+  ])("keeps the Match Center sentence for %s", (code) => {
+    expect(identityRefusalRecovery(code)).toMatch(/Match Center/);
+  });
+
+  it("never claims a signature, and never promises a second report", () => {
+    // This sentence is printed under a line that already says nothing was signed,
+    // so a "signed" here would contradict the sentence above it.
+    for (const code of ["PATIENT_UNMATCHED", "MATCH_GATE_BLOCKED", null]) {
+      const text = identityRefusalRecovery(code);
+      expect(text).not.toMatch(/has been signed|is signed/i);
+      expect(text).toMatch(/same draft is reused/);
+    }
   });
 });

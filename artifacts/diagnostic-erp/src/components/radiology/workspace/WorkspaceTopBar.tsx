@@ -59,8 +59,9 @@ import {
   PanelRightClose, PanelRightOpen,
   CheckCircle2, Save, Printer, RefreshCw,
   Maximize2, Columns2, Monitor, FileText, Archive, Keyboard, AppWindow, MessageCircle, Hospital,
-  Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal, RotateCcw,
+  Trash2, MonitorPlay, Plus, Undo2, Link2, MoreHorizontal, RotateCcw, UserPlus,
 } from "lucide-react";
+import { canAttachPatientRole } from "@/lib/attachPatient";
 
 
 export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
@@ -382,6 +383,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
     setLeftCollapsed,
     setLegacyTab,
     setLinkStudyOpen,
+    setAttachPatientOpen,
     setMicroInstruction,
     setPatientJumpFilter,
     setPersonalTemplates,
@@ -757,6 +759,21 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
               <Link2 className="h-3.5 w-3.5 mr-2" />
               {linkedStudy ? linkedStudy.title : "Link Study"}
             </DropdownMenuItem>
+            {/* The other half of the same decision: link the examination the desk
+                billed, or name the patient a film arrived with no bill for. Shown
+                only to the roles whose press the server accepts, and the route is
+                the one that decides — this gate only keeps a refusal out of his way. */}
+            {canAttachPatientRole(role) && (
+              <DropdownMenuItem
+                data-testid="attach-patient-button"
+                disabled={!studyId}
+                title="This film has no billed study: search the register and attach the patient it belongs to"
+                onClick={() => setAttachPatientOpen(true)}
+              >
+                <UserPlus className="h-3.5 w-3.5 mr-2" />
+                Attach Patient
+              </DropdownMenuItem>
+            )}
             {/* Paper. The same action as the one in Layout / Export — one
                 implementation, one route (reportPrintRoute contract pins it). */}
             {canPrintLikeFinal({ onPrintLikeFinal: handlePrintLikeFinal, linkedReportId }) && (

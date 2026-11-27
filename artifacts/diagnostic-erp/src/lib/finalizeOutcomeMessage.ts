@@ -97,6 +97,31 @@ export function finalizeRefusalMessage(r: FinalizeRefusalState): FinalizeRefusal
 }
 
 /**
+ * The one sentence that tells a radiologist which press clears an identity
+ * refusal, chosen by the server's machine `code`.
+ *
+ * This used to be one fixed string — "Resolve that in Match Center" — printed for
+ * every code the identity guard raises. That was true while Match Center held the
+ * only door. It is not true now: an arrival with no billed study has a press of the
+ * reporting radiologist's own (`Attach Patient` in the ⋯ menu), and sending him to
+ * Match Center for the 28% of films that die at `PATIENT_UNMATCHED` sends him to a
+ * screen with nothing to click on that row.
+ *
+ * The default arm still names Match Center, because for the codes that are about a
+ * BILLED study contradicting the film that is still the only place it can be fixed.
+ */
+export function identityRefusalRecovery(code: string | null | undefined): string {
+  if (code === "PATIENT_UNMATCHED") {
+    return "Open the ⋯ (More report actions) menu on this report and press Attach Patient to name the "
+      + "patient this film belongs to, then finalize again — the same draft is reused, so no second "
+      + "report is created. There is no bill to link here, which is why Match Center has nothing to "
+      + "offer this row.";
+  }
+  return "Resolve that in Match Center and finalize again — the same draft is reused, so no second "
+    + "report is created.";
+}
+
+/**
  * The outcome of the one-click close, told truthfully. `ALREADY_FINAL` is a
  * success (the study is closed; the refusal only says a second close was not
  * needed), and nothing here may claim a signature — this leg does not sign.
