@@ -81,23 +81,30 @@ export const ABNORMAL_TERMS: readonly ClinicalTerm[] = [
   { label: "protrusion", pattern: String.raw`\bprotrusi\w*` },
   { label: "disc bulge", pattern: String.raw`\bbulge\w*|\bbulgi\w*` },
   { label: "stenosis", pattern: String.raw`\bstenos\w*|\bnarrowing\b` },
-  // Read bare, so it also labels a compression FRACTURE ("wedge compression
-  // collapse"), a mammographic POSITION ("confirmed on spot compression") and a
-  // Doppler TECHNIQUE ("compression ultrasonography") as a cord compression. Seven
-  // sections of correct prose read that way — three of them Technique, which no rule
-  // passes here, one of them genuinely a cord, and three of them the imprecise
-  // label. Left alone on measurement: no correct report in the repository emits a
-  // Q103/Q113/Q114 message at all (0 of 58 formats, 0 of 20 corpus reports), so the
-  // wrong word never reaches a radiologist, and excluding "compression
-  // collapse|deformity" would leave the two fracture formats asserting nothing —
-  // `fracture` needs the word "fracture", which the Findings clause does not
-  // contain. Narrowing this is owed a detection it buys, not a label it prettifies.
-  { label: "cord compression", pattern: String.raw`\bcompress(?:ion|ing|ed)\b|\bimpingement\b|\bthecal sac indentation\b` },
+  // The detection the old comment here said a narrowing was owed: sweeping all
+  // 62 shipped formats through the within-section self-contradiction rule (Q124)
+  // fired 4 false positives on this bare reading — the Cervical Disc Bulge format
+  // denies CORD compression while asserting THECAL SAC compression (a different
+  // structure, and the format's whole point), and the Dorsal Compression Fracture
+  // format denies cord compression while describing a compression DEFORMITY of
+  // bone. So "compression" after "thecal/dural sac" belongs to its own label
+  // below, and "compression deformity|collapse|fracture" is a bone finding, not a
+  // cord one. The fracture label is extended to match, because the fracture
+  // format's Findings clause says "Wedge compression deformity" without the word
+  // "fracture" — excluding it here without extending there would leave that
+  // Findings asserting nothing. Mammographic POSITION ("spot compression") and
+  // Doppler TECHNIQUE ("compression ultrasonography") still read as this label;
+  // no shipped text fires on them (0 hits in the same sweep), so they stay.
+  {
+    label: "cord compression",
+    pattern: String.raw`(?<!\b(?:thecal|dural) sac )\bcompress(?:ion|ing|ed)\b(?!\s+(?:deformity|collapse|fracture))|\bimpingement\b|\bthecal sac indentation\b`,
+  },
+  { label: "thecal sac compression", pattern: String.raw`\b(?:thecal|dural) sac compression\b` },
   { label: "myelopathy", pattern: String.raw`\b(?:myelopath|myelomalaci)\w*|\bcord oedema\b|\bcord edema\b` },
   { label: "nerve root involvement", pattern: String.raw`\bradiculopath\w*|\b(?:nerve )?root (?:contact|compression|impinge\w*)\b` },
   { label: "spondylolisthesis", pattern: String.raw`\bspondylolisthe\w*|\bspondyloptosis\b|\bisthmic\b` },
   { label: "infection", pattern: String.raw`\bspondylodiscit\w*|\bdiscitis\b|\bosteomyelit\w*|\bdisc infection\b|\btubercul\w*|\babscess\b` },
-  { label: "fracture", pattern: String.raw`\bfractur\w*|\bsubluxation\b|\bdislocation\b|\bcompression fracture\b` },
+  { label: "fracture", pattern: String.raw`\bfractur\w*|\bsubluxation\b|\bdislocation\b|\bcompression (?:fracture|deformity|collapse)\b` },
   { label: "destructive lesion", pattern: String.raw`\bdestructive (?:lesion|change)\b|\blytic\b|\bmetastatic deposit\b` },
 
   // body, abdomen and soft tissue
@@ -398,6 +405,17 @@ const DENIAL_BEFORE =
 const DENIAL_AFTER =
   /\b(?:not (?:seen|identified|detected|demonstrated|noted|present|evident|appreciable|found|apparent|discernible)|excluded|ruled ?out)\b/i;
 
+/**
+ * The scope ends on a locative preposition, so the term that follows is the
+ * PLACE a denied property was looked for, not the property being denied:
+ * "No restricted diffusion within the lesion" denies the diffusion finding and
+ * PRESUPPOSES the lesion — the shipped NCC format's own sentence, which Q124
+ * read as denying the lesion the rest of the Findings describes. The negation
+ * still governs everything up to the preposition (the property), so only the
+ * entity in the preposition's object slot is read as asserted.
+ */
+const PRESUPPOSED_LOCATION = /\b(?:within|inside|in)\s+(?:the|this|that|these|those|its)?\s*$/i;
+
 const SENTENCE_BOUNDARY = /(?<=[.!?])\s+|[;\n]+/;
 
 function sentences(text: string): string[] {
@@ -441,7 +459,12 @@ function readState(scope: string, after: string): ClinicalOccurrence["state"] {
   // are denials, and reading the hedge as the assertion is what marks up a
   // correct normal report. A hedge with NO denial cue is the other case —
   // "haemorrhage cannot be excluded" keeps the abnormality on the record.
-  if (DENIAL_BEFORE.test(scope)) return "denied";
+  if (DENIAL_BEFORE.test(scope)) {
+    // The negation governs the property before the preposition; the entity in
+    // the preposition's object slot is presupposed, not denied.
+    if (PRESUPPOSED_LOCATION.test(scope)) return "asserted";
+    return "denied";
+  }
   if (UNCERTAINTY.test(scope) || UNCERTAINTY.test(after)) return "uncertain";
   if (DENIAL_AFTER.test(after)) return "denied";
   return "asserted";
@@ -694,9 +717,17 @@ const MAGNITUDE_TOKEN = /\b(mild|moderate|severe)\b/gi;
  * press as a self-contradiction. A denial of confluent lesions beside an assertion
  * of confluent lesions still reports: the word is then on both sides, so
  * deniesASubset does not clear it.
+ *
+ * "mass" and "pleomorphic" are the same kind of member word, measured on the
+ * shipped library the same way: the Fazekas 1 format's blanket "No acute infarct,
+ * hemorrhage, or mass lesion." denies a MASS lesion while its punctate lesions
+ * stand, and the BI-RADS 2 format's "No pleomorphic microcalcifications." clears
+ * the suspicious morphology while its coarse benign calcifications stand. Without
+ * these words each blanket denial defeated deniesASubset's every() for the whole
+ * label group and Q124 flagged the format's own untouched prose.
  */
 const ENTITY_QUALIFIER =
-  /\b(suspicious|satellite|additional|further|separate|other|extra|new|fresh|confluent)\b/gi;
+  /\b(suspicious|satellite|additional|further|separate|other|extra|new|fresh|confluent|mass|pleomorphic)\b/gi;
 
 const UNIT_CANON: Record<string, string> = {
   mm: "mm",
