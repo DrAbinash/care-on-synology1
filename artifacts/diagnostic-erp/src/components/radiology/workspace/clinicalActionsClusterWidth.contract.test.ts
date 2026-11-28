@@ -17,8 +17,9 @@ import { describe, expect, it } from "vitest";
  *
  * Re-measured 2026-11-28 by writing main's own bytes back over the two components
  * and running the rig against them, so the table above is an artefact
- * (tmp/_47_before.json), not a recollection; the idle header also scrolled
- * sideways, 1186px of content in a 1158px box.
+ * (tmp/_47_before.log, one `BEFORE <viewport> <state>` line each), not a
+ * recollection; the idle header also scrolled sideways, 1186px of content in a
+ * 1158px box.
  *
  * So Save — the button that keeps the report — sat off-screen while the
  * radiologist was dictating, and the live caption they watch to know the
