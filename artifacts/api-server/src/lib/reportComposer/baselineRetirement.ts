@@ -43,19 +43,10 @@
  * rejects it before anything reaches the report of record.
  */
 import { isProvisionalNormalTemplate, type ComposerDraftOutput, type ComposerInputSnapshot } from "./types";
-
-/**
- * Mirrors `normalizeForDedupe` in diagnostic-erp/src/lib/reportFieldMerge.ts, which
- * is how the workspace keys a sentence. Case and punctuation are formatting; they
- * are not two different statements.
- */
-function normalizeSentence(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+// The shared no-duplicate contract — the same normalization the workspace keys a
+// sentence with (reportFieldMerge re-exports it). Case and punctuation are
+// formatting; they are not two different statements.
+import { normalizeForDedupe } from "@workspace/report-quality";
 
 /**
  * Sources whose sentences the radiologist authored himself. Mirrors the protected
@@ -84,7 +75,7 @@ function splitLineSentences(line: string): string[] {
 function declaredRetirements(snapshot: ComposerInputSnapshot): Set<string> {
   const out = new Set<string>();
   for (const o of snapshot.observations ?? []) {
-    const key = normalizeSentence(o.baselineReplaces ?? "");
+    const key = normalizeForDedupe(o.baselineReplaces ?? "");
     if (key) out.add(key);
   }
   return out;
@@ -210,7 +201,7 @@ function scaffoldKeys(snapshot: ComposerInputSnapshot): Set<string> {
   for (const o of snapshot.observations ?? []) {
     if (!isProvisionalNormalTemplate(o)) continue;
     for (const text of [o.concept, o.findingsText, o.impressionText ?? "", o.recommendationText ?? ""]) {
-      const key = normalizeSentence(text);
+      const key = normalizeForDedupe(text);
       if (key) out.add(key);
     }
   }
@@ -242,7 +233,7 @@ export function authoredSentences(snapshot: ComposerInputSnapshot): string[] {
     for (const sentence of text.split(/(?<=[.!?])\s+/)) {
       const one = sentence.replace(/\s+/g, " ").trim();
       if (one.length < 3) continue;
-      if (scaffold.has(normalizeSentence(one))) continue;
+      if (scaffold.has(normalizeForDedupe(one))) continue;
       out.push(one);
     }
   }
@@ -260,7 +251,7 @@ function scaffoldDenials(snapshot: ComposerInputSnapshot): ScaffoldDenial[] {
         if (!sentence || !DENIAL_HEAD_RE.test(sentence.replace(LEADING_LEVEL_RE, ""))) continue;
         const terms = claimTerms(sentence);
         if (terms.length === 0) continue;
-        const key = normalizeSentence(sentence);
+        const key = normalizeForDedupe(sentence);
         if (!key) continue;
         out.push({
           sentence,
@@ -378,7 +369,7 @@ function dropRetired(
     // Identity when nothing in the line is retired, so untouched prose keeps its
     // own spacing, sub-heading and list markers rather than a re-join.
     const retained = sentences.filter((s) => {
-      const key = normalizeSentence(s);
+      const key = normalizeForDedupe(s);
       if (!key) return true;
       if (!retirements.has(key)) return true;
       return handAuthored.has(key);
@@ -401,7 +392,7 @@ function sentenceIndex(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const line of (text ?? "").split("\n")) {
     for (const sentence of splitLineSentences(line.replace(LINE_MARKER_RE.exec(line)?.[0] ?? "", ""))) {
-      const key = normalizeSentence(sentence);
+      const key = normalizeForDedupe(sentence);
       if (key && !out.has(key)) out.set(key, sentence.trim());
     }
   }
@@ -449,7 +440,7 @@ function sentenceIndex(text: string): Map<string, string> {
 function retirementKeys(snapshot: ComposerInputSnapshot): Map<string, { concept: string; declared: boolean }> {
   const out = new Map<string, { concept: string; declared: boolean }>();
   for (const o of snapshot.observations ?? []) {
-    const key = normalizeSentence(o.baselineReplaces ?? "");
+    const key = normalizeForDedupe(o.baselineReplaces ?? "");
     if (key) out.set(key, { concept: o.concept ?? "", declared: true });
   }
   for (const hit of contradictedProvisionalNormals(snapshot)) {

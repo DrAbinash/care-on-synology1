@@ -141,6 +141,11 @@ export {
   withinSectionContradictions,
 } from "./text/findingsImpression";
 export type { SectionContradiction } from "./text/findingsImpression";
+// The no-duplicate contract for report field text. The workspace's
+// reportFieldMerge re-exports these primitives, and the save-draft route applies
+// collapseDuplicateSentences to the Findings it stores — one implementation for
+// the client that composes the text and the server that keeps it.
+export { normalizeForDedupe, splitToSentences, collapseDuplicateSentences } from "./text/dedupe";
 // The stated-side ↔ written-side conflict. Called by the AI finding gauntlet
 // (artifacts/api-server/src/lib/ai/findingValidation.ts, which re-exports it as
 // `detectLateralityConflict`) AND by the workspace's observation ledger, so a
