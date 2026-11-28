@@ -28,7 +28,7 @@ import { listStudyInstances, renderAnchors } from "./studyImageFetch";
 import { shadowStubProvider, type ShadowInferenceProvider } from "./shadowInference";
 import { runDeterministicQuality } from "./rulesBeforeAi";
 import { applyTrustGauntlet, type GauntletFinding } from "./findingValidation";
-import { classifyShadowDraftUsability, buildWorklistAiDraftPointer } from "./shadowDraftUsability";
+import { classifyShadowDraftUsability, buildWorklistAiDraftPointer, hasUsableClinicalDraft } from "./shadowDraftUsability";
 import { logger } from "../logger";
 
 export const AI_SHADOW_PIPELINE_JOB = "ai_shadow_pipeline";
@@ -378,6 +378,45 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
     const manifestRow = insertedManifest[0];
 
     // 8. Persist shadow draft — valid + quarantined findings (nothing exposed).
+    //
+    // An attestation the row itself can answer, written from the fields the
+    // gateway already established. Every value here is a number, a name or a
+    // boolean: no prompt text, no model text, no patient data.
+    //
+    // It exists because on 2026-11-28 the ONLY way to tell "the lane worked
+    // tonight" from "the lane skipped validation again" was to bundle the real
+    // modules and run them inside the API container against the clinic's
+    // Orthanc. `prompt_version` never changed, `model_digest` is NULL on every
+    // row, and the free-text `detail` is not a column — so 634 rows said
+    // `validated = true` while carrying zero findings, zero impression and
+    // zero evidence that a model had ever been asked.
+    const gatewayAttempts = provenance.attempts ?? 0;
+    // Same rule the worklist pointer uses, so a row can never read READY on the
+    // worklist while being unexportable (or the other way round).
+    const usableDraft = hasUsableClinicalDraft({
+      findings: gauntlet.valid,
+      impression: draft.impression ?? [],
+    });
+    const attestation = {
+      /** Did the gateway put the model's answer through its validation contract. */
+      validationRan: gatewayAttempts > 0,
+      gatewayAttempts,
+      /** Did any radiologist-readable text survive the gauntlet. */
+      usableDraft,
+      /** Why the draft is empty, as named by the provider arm — never a sentence. */
+      failureCode: provenance.failureCode ?? null,
+      resourceFailureCode: provenance.resourceFailureCode ?? null,
+      httpStatus: provenance.httpStatus ?? null,
+      providerElapsedMs: provenance.elapsedMs ?? null,
+      imagesRequested: provenance.requestedImages ?? null,
+      imagesSent: provenance.selectedImages ?? null,
+      numCtx: provenance.numCtx ?? null,
+      recoveredOnce: provenance.recoveredOnce === true,
+      modelVersion,
+      promptVersion: P2_META.promptVersion,
+    };
+    // One verdict, read by both the column and the job's own summary line.
+    const draftValidated = attestation.validationRan && attestation.usableDraft;
     const shadowDraftJson = {
       studyContext: draft.studyContext,
       findings: gauntlet.valid,
@@ -386,6 +425,7 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
       impression: draft.impression,
       qualityScore: quality.report.score,
       degraded,
+      attestation,
     };
     // Immutable, versioned provisional report: regeneration inserts a NEW
     // version; the DB trigger forbids overwriting an old one. (study_uid, version)
@@ -409,7 +449,13 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
           aiJobId: job.id,
           modelDigest: provenance.modelDigest ?? null,
           promptVersion: P2_META.promptVersion,
-          validated: true,
+          // The export gate, not a receipt. `interopService.buildInteropReport`
+          // selects on `validated = true` and its own comment says an
+          // unvalidated draft must never ship as SR/FHIR — so the constant this
+          // used to be (true) made every degraded, empty draft exportable and
+          // made the column read 100% forever. Honest verdict: the validation
+          // contract ran on an answer, and readable text survived it.
+          validated: draftValidated,
           source: degraded ? "ai_shadow_degraded" : "ai_shadow",
           draftJson: shadowDraftJson,
           findingCount: gauntlet.valid.length,
@@ -499,7 +545,7 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
 
     return {
       ok: true,
-      detail: `shadow OK — rev ${snapshotRevision}, draft v${version} (#${draftRow.id}), manifest ${manifestRow.id}, valid ${gauntlet.valid.length}, quarantined ${gauntlet.quarantined.length}, degraded ${degraded}${draftFailureCode ? `, unusable because ${draftFailureCode}` : ""}, images ${rendered.length}/${policy.maxImages} (num_ctx=${policy.numCtx} ${policy.numCtxSource}; ${policy.imageCapReason}; preflight ${preflight.reasonForReduction ?? "no reduction"}; recovered=${Boolean(provenance.recoveredOnce)}), model ${provenance.modelVersion}`,
+      detail: `shadow OK — rev ${snapshotRevision}, draft v${version} (#${draftRow.id}), manifest ${manifestRow.id}, valid ${gauntlet.valid.length}, quarantined ${gauntlet.quarantined.length}, degraded ${degraded}${draftFailureCode ? `, unusable because ${draftFailureCode}` : ""}, images ${rendered.length}/${policy.maxImages} (num_ctx=${policy.numCtx} ${policy.numCtxSource}; ${policy.imageCapReason}; preflight ${preflight.reasonForReduction ?? "no reduction"}; recovered=${Boolean(provenance.recoveredOnce)}; validated=${draftValidated} gateway_attempts=${gatewayAttempts}), model ${provenance.modelVersion}`,
     };
   };
 }
