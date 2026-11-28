@@ -710,6 +710,106 @@ describe("key-image from the viewer — no silent drops", () => {
   });
 });
 
+describe("measurement from the viewer — settle the drag, then save it once", () => {
+  // Measured 23 Nov 2026 11:41:27Z: 97 POSTs in 16 s for one film, 87 of them 500
+  // from a saturated pool, and every failure was dropped without a word. OHIF fires
+  // MEASUREMENT_UPDATED on each caliper drag tick, so one drag became a storm.
+  beforeEach(() => {
+    vi.mocked(api.post).mockReset();
+    vi.mocked(api.post).mockResolvedValue({} as never);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const tick = (annotationId: string, value: string) =>
+    ({
+      source: CARE_OHIF_SOURCE,
+      type: "measurement",
+      studyInstanceUID: "1.2.3",
+      seriesInstanceUID: "1.2.3.4",
+      sopInstanceUID: "1.2.3.4.5",
+      annotationId,
+      label: "L4-L5",
+      value,
+      unit: "mm",
+    }) as const;
+
+  const ctx = { patientId: 1, studyId: 2, studyInstanceUID: "1.2.3" };
+
+  it("a burst of drag ticks writes once, carrying the value the drag ended on", async () => {
+    const ann = "ann-burst";
+    const pending = ["1", "2", "3", "4", "5", "6", "7", "8"].map((v) =>
+      handleCareOhifMessage({ ...tick(ann, v) }, { ...ctx }),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    const results = await Promise.all(pending);
+
+    expect(results.every((r) => r === "ok")).toBe(true);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.post).mock.calls[0][1]).toMatchObject({ value: "8" });
+  });
+
+  it("a save that fails once is retried and reaches the record", async () => {
+    vi.mocked(api.post).mockRejectedValueOnce(new Error("pool exhausted"));
+    const onMeasurementDropped = vi.fn();
+    const pending = handleCareOhifMessage(
+      { ...tick("ann-retry", "6.4") },
+      { ...ctx, onMeasurementDropped },
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(await pending).toBe("ok");
+    expect(api.post).toHaveBeenCalledTimes(2);
+    expect(onMeasurementDropped).not.toHaveBeenCalled();
+  });
+
+  it("a measurement that never reaches the record says so out loud", async () => {
+    vi.mocked(api.post).mockRejectedValue(new Error("offline"));
+    const onMeasurementDropped = vi.fn();
+    const pending = handleCareOhifMessage(
+      { ...tick("ann-lost", "6.4") },
+      { ...ctx, onMeasurementDropped },
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await pending).toBe("error");
+    expect(onMeasurementDropped).toHaveBeenCalledWith("save_failed");
+  });
+
+  it("without an annotationId there is no retry — the server would insert a second row", async () => {
+    // The upsert keys on annotationId. With none, POST inserts, so a retry whose
+    // first response was merely lost would duplicate the measurement.
+    vi.mocked(api.post).mockRejectedValue(new Error("offline"));
+    const onMeasurementDropped = vi.fn();
+    const { annotationId: _unused, ...noAnn } = tick("ann-none", "6.4");
+    const pending = handleCareOhifMessage({ ...noAnn } as never, {
+      ...ctx,
+      onMeasurementDropped,
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(await pending).toBe("error");
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(onMeasurementDropped).toHaveBeenCalledWith("save_failed");
+  });
+
+  it("two different annotations dragged together both get saved", async () => {
+    const pending = [
+      handleCareOhifMessage({ ...tick("ann-two-a", "3.1") }, { ...ctx }),
+      handleCareOhifMessage({ ...tick("ann-two-b", "9.2") }, { ...ctx }),
+    ];
+    await vi.advanceTimersByTimeAsync(10_000);
+    await Promise.all(pending);
+
+    expect(api.post).toHaveBeenCalledTimes(2);
+    const values = vi.mocked(api.post).mock.calls.map((c) => (c[1] as { value: string }).value);
+    expect(values.sort()).toEqual(["3.1", "9.2"]);
+  });
+});
+
 describe("the bridge accepts the viewer CARE actually loaded, whenever its URL lands", () => {
   // Production shape, measured 2026-11-04 in the live workspace: the ERP is
   // https://caredeoghar.com and the viewer iframe is https://ohif.caredeoghar.com — a

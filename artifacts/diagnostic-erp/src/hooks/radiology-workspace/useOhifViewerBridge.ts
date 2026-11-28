@@ -580,6 +580,19 @@ export function useOhifViewerBridge(opts: UseOhifViewerBridgeOptions) {
         if (!mutationsAllowed) return;
         void qc.invalidateQueries({ queryKey: ["viewer-measurements", uid] });
       },
+      // A caliper value the radiologist took that never reached the record must
+      // be VISIBLE. The bridge used to return "error" to a caller that discarded
+      // it, so a measurement lost to a failed save vanished without a word.
+      onMeasurementDropped: () => {
+        toast({
+          title: "Measurement was NOT saved",
+          description:
+            "Saving the measurement failed. Check the connection and take the measurement again — "
+            + "the value on screen is not in the report.",
+          variant: "destructive",
+          duration: 12000,
+        });
+      },
       onKeyImageSaved: () => {
         if (!mutationsAllowed) return;
         // The viewer's image now lands in the frozen store, not the live

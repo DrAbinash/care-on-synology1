@@ -225,9 +225,15 @@ describe("composer audit 2 — IMAGE ATTACHMENT: no silent drops from the OHIF b
     const hook = read(OHIF_BRIDGE_HOOK);
     const at = hook.indexOf("return subscribeCareOhifBridge({");
     expect(at).toBeGreaterThan(-1);
-    const block = hook.slice(at, at + 1800);
+    // Bound by the end of the subscription call, not a character budget. A fixed
+    // 1800-char window stopped covering the wiring the moment a callback was added,
+    // so it failed on a change that strengthened exactly what it meant to protect.
+    const end = hook.indexOf("\n    });", at);
+    expect(end).toBeGreaterThan(at);
+    const block = hook.slice(at, end);
     expect(block).toContain("ensureDraft");
     expect(block).toContain("onKeyImageDropped");
+    expect(block).toContain("onMeasurementDropped");
   });
 });
 
