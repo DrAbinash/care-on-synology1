@@ -281,3 +281,56 @@ describe("docker-compose.yml + mriStudyWarmer — the night warmer is config-thr
     expect(warmer).toContain('envInt("MRI_WARM_MAX_PREVIEWS", 6, 0, 50)');
   });
 });
+
+// ── The on-NAS dictation engine (stt) is internal, prebuilt and capped ───────
+//
+// The Reporting Workspace voice lane was complete but inert: no STT engine
+// answered. The `stt` service (ScribeCrate / faster-whisper) is that engine,
+// running on the NAS so there is no dependency on the AI PC and audio never
+// leaves the box. These guards pin the properties that keep it safe on a
+// production ERP host:
+//   * PREBUILT image (no on-NAS build → cannot trigger the build dockerd stalls)
+//   * NO published port (internal to the compose network, like db/redis)
+//   * bearer auth disabled (the ERP proxy sends no Authorization header)
+//   * capped (it is an optional aid, NOT the clinic's primary software — the
+//     no-cap ruling above covers db/api/web/redis only)
+//   * wired to the lane by an idempotent seed, never overwriting an operator.
+
+describe("docker-compose.yml — the stt dictation engine is internal, prebuilt and capped", () => {
+  const composeText = readFileSync(COMPOSE_PATH, "utf-8");
+  const sttBlock = getServiceBlock(composeText, "stt");
+
+  test("stt exists and uses a prebuilt image, not an on-NAS build", () => {
+    expect(sttBlock, "stt service should exist").not.toBe("");
+    expect(sttBlock).toMatch(/^\s*image:\s*hwdsl2\/whisper-server@sha256:[0-9a-f]{64}/m);
+    expect(sttBlock, "stt must not build on the NAS").not.toMatch(/^\s*build:/m);
+  });
+
+  test("stt publishes no port — it is reachable only inside the compose network", () => {
+    expect(sttBlock, "stt must not expose a host port").not.toMatch(/^\s*ports:/m);
+    expect(sttBlock).toMatch(/networks:\s*\n\s*-\s*default/);
+  });
+
+  test("bearer auth is explicitly disabled so the proxy (which sends none) is not 401'd", () => {
+    expect(sttBlock).toMatch(/WHISPER_API_KEY:\s*""/);
+  });
+
+  test("stt is capped — an optional aid must never starve the ERP", () => {
+    expect(sttBlock).toMatch(/^\s*mem_limit:\s*2g/m);
+    expect(sttBlock).toMatch(/^\s*cpus:\s*2/m);
+  });
+
+  test("the model persists in a named volume so recreates do not re-download", () => {
+    expect(sttBlock).toMatch(/stt_models:\/var\/lib\/whisper/);
+    expect(composeText).toMatch(/^volumes:[\s\S]*?\n  stt_models:/m);
+  });
+
+  test("the seed wires the lane to http://stt:9000 idempotently, never overwriting", () => {
+    const seed = readFileSync(resolve(__dirname, "../../../../migrations/seed_voice_nas_stt.sql"), "utf-8");
+    expect(seed).toContain("'voice_local_stt_url', 'http://stt:9000', 'voice'");
+    expect(seed).toContain("'voice_local_stt_kind', 'openai', 'voice'");
+    // pacs_settings.key has no unique constraint, so idempotency is WHERE NOT EXISTS.
+    expect(seed.match(/WHERE NOT EXISTS \(SELECT 1 FROM pacs_settings/g)?.length).toBe(2);
+    expect(seed, "the seed must never overwrite an operator's choice").not.toMatch(/ON CONFLICT.*DO UPDATE/i);
+  });
+});
