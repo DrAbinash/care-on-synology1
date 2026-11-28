@@ -19,6 +19,7 @@ const MIGRATION = readSrc("../../../../../../migrations/add_ai_shadow_drafts_val
 const SCHEMA = readSrc("../../../../../../lib/db/src/schema/aiExecution.ts");
 const SERVICE = readSrc("./interopService.ts");
 const GATE = readSrc("./interopExportGate.ts");
+const IDEMPOTENCY = readSrc("./interopExportIdempotency.ts");
 const PIPELINE = readSrc("../shadowPipeline.ts");
 const ROUTES = readSrc("../../../routes/aiInterop.ts");
 
@@ -120,8 +121,14 @@ describe("both export lanes run the gate before they write anything", () => {
   });
 
   it("says which version it exported, so the record is attributable", () => {
-    expect(SERVICE).toMatch(/SR content from validated version v\$\{built\.version\}/);
-    expect(SERVICE).toMatch(/validated version v\$\{built\.version\}/);
+    // The sentence moved into `interopExportIdempotency` when a press that reused a row
+    // had to stop reading like a press that wrote one, so the pin follows it. What must
+    // stay true is that the version is named, that the service hands it over rather than
+    // composing a competing string, and that this file is the only place the SR wording
+    // exists.
+    expect(IDEMPOTENCY).toMatch(/SR content from validated version v\$\{version\}/);
+    expect(SERVICE).toContain("srClause(built.version, docDecision, srDocumentId)");
+    expect(SERVICE).not.toContain("SR content from validated version");
   });
 });
 

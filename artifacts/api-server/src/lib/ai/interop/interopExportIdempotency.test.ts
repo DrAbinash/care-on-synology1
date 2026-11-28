@@ -1,0 +1,193 @@
+import { describe, it, expect } from "vitest";
+import {
+  decideQueueHandoff,
+  decideSrDocument,
+  queueClause,
+  srClause,
+  type QueueCandidate,
+  type SrDocCandidate,
+} from "./interopExportIdempotency";
+
+/**
+ * What one press is allowed to write.
+ *
+ * `exportStructuredReport` used to insert on every call and never look at what was
+ * already there, so three presses of one unchanged AI draft produced three
+ * `dicom_sr_documents` rows and three pending `dicom_sr_export_queue` rows all holding
+ * the same content (measured: 3 rows / 1 distinct `content_json`, 3 rows / 1 distinct
+ * `measurements_json`). Those queue rows are handed to the DICOM agent, which stores
+ * each one onto the patient's study, so the third press is a third SR in PACS.
+ *
+ * These cases pin the four answers the service depends on, including the one that is
+ * easy to get wrong in the safe-looking direction: reusing a row whose attempt FAILED
+ * would strand the report, because nothing re-drives a failed row, so a failure must
+ * produce a new row instead.
+ */
+
+const doc = (
+  id: number,
+  status: string,
+  contentMatches = true,
+): SrDocCandidate => ({ id, status, contentMatches });
+
+const queued = (
+  id: number,
+  exportStatus: string,
+  contentMatches = true,
+): QueueCandidate => ({ id, exportStatus, contentMatches });
+
+describe("decideSrDocument", () => {
+  it("creates when the study has no SR document at all", () => {
+    const d = decideSrDocument([]);
+    expect(d.action).toBe("create");
+    expect(d.action === "create" && d.reason).toBe("no_previous");
+  });
+
+  it("reuses an identical report that is still outstanding", () => {
+    const d = decideSrDocument([doc(24, "pending")]);
+    expect(d).toEqual({ action: "reuse", candidate: doc(24, "pending"), delivered: false });
+  });
+
+  it("reuses an identical report that was already stored, and calls it delivered", () => {
+    const d = decideSrDocument([doc(24, "stored")]);
+    expect(d.action).toBe("reuse");
+    expect(d.action === "reuse" && d.delivered).toBe(true);
+  });
+
+  it("reuses an identical report that reached the agent but is not confirmed yet", () => {
+    // `encoded` is between pending and stored (schema/aiInterop.ts:26). Writing a second
+    // document for it would strand two rows for one delivered SR.
+    const d = decideSrDocument([doc(31, "encoded")]);
+    expect(d.action).toBe("reuse");
+    expect(d.action === "reuse" && d.delivered).toBe(false);
+  });
+
+  it("writes again when the only identical row failed", () => {
+    // The retry case, and the one a naive "same content ⇒ reuse" rule gets wrong: a
+    // failed row is a dead attempt, and reusing it means the operator's second press
+    // silently does nothing.
+    const d = decideSrDocument([doc(24, "failed")]);
+    expect(d.action).toBe("create");
+    expect(d.action === "create" && d.reason).toBe("previous_failed");
+  });
+
+  it("writes again when an unknown status cannot be shown to be outstanding", () => {
+    const d = decideSrDocument([doc(24, "error")]);
+    expect(d.action).toBe("create");
+    expect(d.action === "create" && d.reason).toBe("previous_failed");
+  });
+
+  it("prefers a live identical row over a newer failed one", () => {
+    const d = decideSrDocument([doc(25, "failed"), doc(24, "pending")]);
+    expect(d.action).toBe("reuse");
+    expect(d.action === "reuse" && d.candidate.id).toBe(24);
+  });
+
+  it("creates when the content changed", () => {
+    const d = decideSrDocument([doc(24, "stored", false)]);
+    expect(d.action).toBe("create");
+    expect(d.action === "create" && d.reason).toBe("content_changed");
+  });
+
+  it("reuses the newest identical row, not the newest row", () => {
+    // v3 was drafted after v2 was exported, then the operator pressed again on v2.
+    const d = decideSrDocument([doc(31, "pending", false), doc(30, "stored", false), doc(29, "pending")]);
+    expect(d.action === "reuse" && d.candidate.id).toBe(29);
+  });
+
+  it("reuses the newest row when two carry the same live report", () => {
+    // Real after an agent failure: #30 is the newer attempt, #29 the original. Reusing
+    // #29 would point the operator at a row the queue card no longer shows first.
+    const d = decideSrDocument([doc(30, "pending"), doc(29, "stored")]);
+    expect(d.action).toBe("reuse");
+    expect(d.action === "reuse" && d.candidate.id).toBe(30);
+  });
+});
+
+describe("decideQueueHandoff", () => {
+  it("creates when nothing is queued for the study", () => {
+    const d = decideQueueHandoff([]);
+    expect(d.action === "create" && d.reason).toBe("no_previous");
+  });
+
+  it.each(["pending", "in_progress", "retrying"])(
+    "does not queue a second DIMSE push that is already %s",
+    (exportStatus) => {
+      const d = decideQueueHandoff([queued(1, exportStatus)]);
+      expect(d.action).toBe("reuse");
+      expect(d.action === "reuse" && d.delivered).toBe(false);
+    },
+  );
+
+  it("does not queue a second push of content PACS already has", () => {
+    const d = decideQueueHandoff([queued(1, "exported")]);
+    expect(d.action === "reuse" && d.delivered).toBe(true);
+  });
+
+  it("queues a fresh attempt after the agent failed the row", () => {
+    const d = decideQueueHandoff([queued(1, "failed")]);
+    expect(d.action === "create" && d.reason).toBe("previous_failed");
+  });
+
+  it("queues a different report", () => {
+    const d = decideQueueHandoff([queued(1, "pending", false)]);
+    expect(d.action === "create" && d.reason).toBe("content_changed");
+  });
+
+  it("reuses an identical row even when a newer unrelated row exists", () => {
+    const d = decideQueueHandoff([queued(9, "pending", false), queued(4, "pending")]);
+    expect(d.action === "reuse" && d.candidate.id).toBe(4);
+  });
+
+  it("takes the newest pending push when two are outstanding", () => {
+    const d = decideQueueHandoff([queued(9, "pending"), queued(4, "in_progress")]);
+    expect(d.action === "reuse" && d.candidate.id).toBe(9);
+  });
+});
+
+describe("the sentences an operator reads", () => {
+  it("says persisted only when a row was written", () => {
+    const created = srClause(2, { action: "create", reason: "content_changed" }, 31);
+    expect(created).toBe("SR content from validated version v2 persisted (#31)");
+
+    const reused = srClause(2, { action: "reuse", candidate: doc(24, "pending"), delivered: false }, 31);
+    expect(reused).toBe(
+      "SR content from validated version v2 is already persisted as document #24 (pending)",
+    );
+    // The created id must not leak into a press that wrote nothing: a detail naming a
+    // document that was never inserted is the same class of lie as the old empty SR.
+    expect(reused).not.toContain("#31");
+  });
+
+  it("names the row and its status when the document already exists", () => {
+    const stored = srClause(1, { action: "reuse", candidate: doc(44, "stored"), delivered: true }, 45);
+    expect(stored).toContain("document #44 (stored)");
+    expect(stored).not.toContain("(#45)");
+  });
+
+  it("keeps the no-linked-study sentence exactly as the gate shipped it", () => {
+    expect(queueClause(null, null)).toBe("; no linked radiology study to enqueue DIMSE export");
+  });
+
+  it("says enqueued only when a queue row was written", () => {
+    expect(queueClause({ action: "create", reason: "no_previous" }, 7)).toBe(
+      " and enqueued for DIMSE export (#7)",
+    );
+    const reused = queueClause(
+      { action: "reuse", candidate: queued(3, "pending"), delivered: false },
+      3,
+    );
+    expect(reused).toBe(" and already queued for DIMSE export as row #3 (pending)");
+    expect(reused).not.toMatch(/enqueued for DIMSE export \(#/);
+  });
+
+  it("points at the queue retry for content PACS already has", () => {
+    const delivered = queueClause(
+      { action: "reuse", candidate: queued(3, "exported"), delivered: true },
+      9,
+    );
+    expect(delivered).toContain("already delivered to PACS as DIMSE queue row #3 (exported)");
+    expect(delivered).toContain("retry");
+    expect(delivered).not.toContain("#9");
+  });
+});
