@@ -6689,10 +6689,30 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     const c = get()[`${p.field}Text` as "findingsText"];
     const before = c.slice(0, p.startPos);
     const after = c.slice(p.startPos).replace(/^:[a-z][a-z0-9_]*/i, "");
-    // Macro expansion replaces the trigger token; merge the expanded text with macro provenance.
-    const assembled = before + exp + " " + after;
+    // The snippet lane obeys the same no-duplicate contract as every other
+    // insertion door (mergeSentencesWithProvenance): an expansion sentence the
+    // field already states under normalizeForDedupe is not written a second time.
+    // Before this, `before + exp + " " + after` was written verbatim, so pressing
+    // a macro whose sentence was already in the report duplicated it while Quick
+    // Select, the chocolate tiles, templates and the AI ghost all collapse an
+    // identical insert. Only the trigger token is consumed when the expansion is
+    // already present; the radiologist's existing text is never touched, and a
+    // genuinely new sentence still lands at the cursor.
+    const expSentences = splitToSentences(exp);
+    const restKeys = new Set(
+      splitToSentences(before + after).map((s) => normalizeForDedupe(s)).filter(Boolean),
+    );
+    const keptSentences = expSentences.filter((s) => {
+      const n = normalizeForDedupe(s);
+      return n && !restKeys.has(n);
+    });
+    // Nothing suppressed → insert the expansion verbatim (layout unchanged).
+    const inserted = keptSentences.length === expSentences.length ? exp : keptSentences.join(" ");
+    const assembled = inserted ? before + inserted + " " + after : before + after;
     const prevProv = get().fieldProvenance[p.field] ?? EMPTY_FIELD_PROVENANCE;
-    const macroProv = provenanceFromText(exp, "macro");
+    // Attribute macro only to sentences actually written; a suppressed duplicate
+    // keeps the provenance it already had, so an existing line is never relabelled.
+    const macroProv = provenanceFromText(inserted, "macro");
     const reconciled = reconcileProvenanceAfterManualEdit(c, assembled, { ...prevProv, ...macroProv });
     // Prefer macro attribution for sentences that came from the expansion.
     for (const [k, sources] of Object.entries(macroProv)) {
