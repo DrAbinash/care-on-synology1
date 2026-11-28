@@ -391,6 +391,14 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       },
       {
         call: async () => ({ success: true, text: direct.text }),
+        // The breaker guards network calls. This one makes none: `call` hands back the text
+        // the single local request above already returned, so an open circuit here cannot
+        // protect the clinic from anything — it only discards an answer that is in hand and
+        // records it as PARSE_FAILED. `getProviderCircuitState` reads the last five rows for
+        // the provider with no age limit, and the clinic's table held four rows, all failures,
+        // all from 20 Aug: the overnight lane validated nothing for 100 days, which is why
+        // 199/199 drafts came back empty and why no fix to the prompt or the schema moved it.
+        circuitState: async () => "closed",
         selectChain: async () => [
           {
             provider: authoritativeProvider,
@@ -457,7 +465,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         modelDigest: result.modelDigest,
         provider: result.provider || authoritativeProvider,
         degraded: result.degraded,
-        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}${
+        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}; gateway_attempts=${result.attempts}${
           failureCode ? `; cause=${failureCode} (${failureDetail})` : ""
         }`,
         resourceFailureCode:

@@ -8,18 +8,18 @@
 import { db } from "@workspace/db";
 import { aiProviderHealthLogsTable } from "@workspace/db";
 import { desc, eq } from "drizzle-orm";
-import { computeCircuitState, type CircuitOptions, type CircuitState } from "./circuitLogic";
+import { computeCircuitState, selectCurrentProbes, type CircuitOptions, type CircuitState } from "./circuitLogic";
 
 /** DB-backed: is the breaker open for this provider right now? */
 export async function getProviderCircuitState(provider: string, opts: CircuitOptions = {}): Promise<CircuitState> {
   const window = opts.window ?? 5;
   const rows = await db
-    .select({ isSuccess: aiProviderHealthLogsTable.isSuccess })
+    .select({ isSuccess: aiProviderHealthLogsTable.isSuccess, createdAt: aiProviderHealthLogsTable.createdAt })
     .from(aiProviderHealthLogsTable)
     .where(eq(aiProviderHealthLogsTable.provider, provider))
     .orderBy(desc(aiProviderHealthLogsTable.createdAt))
     .limit(window);
-  return computeCircuitState(rows, opts);
+  return computeCircuitState(selectCurrentProbes(rows, Date.now()), opts);
 }
 
 /** Record a probe/attempt outcome (reuses the existing health log table). */
