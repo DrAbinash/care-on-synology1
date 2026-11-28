@@ -13,6 +13,7 @@ import { getOvernightVisionInferenceOptions } from "./overnightVisionConfig";
 import { classifyOvernightProviderFailure } from "./productionVisionPolicy";
 import { recordImageSendAudit } from "./imageSendAudit";
 import { resolveAiAuditOutcome } from "./aiAuditOutcome";
+import { cachedOllamaModelDigest } from "./ollamaModelDigest";
 
 const RADIOLOGY_TASK_KEY = "overnight_vision";
 const P2_PROMPT_VERSION = "radiology-draft-mri-grounded-v2";
@@ -381,6 +382,15 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
 
     // Successful provider text → validate via gateway contract (no second inference).
     // Provenance uses the ACTUAL authoritative provider — never force "ollama".
+    //
+    // And which binary that tag pointed at when it answered. Only the local box can
+    // be asked (cloud vendors report no digest here), and only its own listing is
+    // believed, so a model that is not pulled reads null instead of borrowing a
+    // neighbour's digest. Best-effort by design: a failed probe must not cost the
+    // clinic a draft whose answer is already in hand.
+    const answeredDigest = authoritativeProvider === "ollama"
+      ? await cachedOllamaModelDigest(vision.endpointUrl, authoritativeModel)
+      : null;
     const result = await requestStructuredReport(
       {
         taskKey: RADIOLOGY_TASK_KEY,
@@ -407,7 +417,12 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           {
             provider: authoritativeProvider,
             model: authoritativeModel,
-            modelDigest: null,
+            // Handed to the gateway rather than left null: a null here makes it go
+            // and resolve a pin from `ai_model_capabilities`, a table nothing in this
+            // repo has ever written, so the answer was always the same null — with a
+            // query and a wrong-model risk on the way (resolveModelPin filtered on
+            // provider alone). The digest the box reported is the better fact.
+            modelDigest: answeredDigest,
             isLocal: authoritativeProvider === "ollama",
             phiEligible: authoritativeProvider === "ollama",
           },
