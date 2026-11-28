@@ -549,9 +549,16 @@ describe("the posture the inventory claims is the posture the tree has", () => {
   test("the read-only proof routes the runbook names are read-only in code", () => {
     // A "harmless verification call" that writes a referral would be the worst
     // outcome of following this document, so the route is checked, not assumed.
-    expect(lineAt("artifacts/api-server/src/routes/integration/inbound.ts", 276))
-      .toContain('integrationInboundRouter.get("/catalogue", requireIntegrationPartnerAuth("diagnostic_referral:read")');
-    expect(src("artifacts/api-server/src/routes/integration/inbound.ts").split("integrationInboundRouter.get(\"/catalogue\"")[1].slice(0, 1200))
+    // The mount's line is derived, not stored: an edit above it moves the number
+    // an operator follows, so the runbook is re-checked against that same line.
+    const INBOUND = "artifacts/api-server/src/routes/integration/inbound.ts";
+    const MOUNT = 'integrationInboundRouter.get("/catalogue"';
+    const mounted = linesOf(INBOUND).findIndex((l) => l.includes(MOUNT)) + 1;
+    expect(mounted, `${INBOUND} no longer mounts /catalogue`).toBeGreaterThan(0);
+    expect(lineAt(INBOUND, mounted)).toContain(`${MOUNT}, requireIntegrationPartnerAuth("diagnostic_referral:read")`);
+    const cited = citations.filter((c) => c.file === INBOUND).map((c) => c.line);
+    expect(cited.some((n) => Math.abs(n - mounted) <= 5), `${DOC_REL} cites ${INBOUND} at ${cited.join(", ") || "nothing"}, but the mount is at ${mounted}`).toBe(true);
+    expect(src(INBOUND).split(MOUNT)[1].slice(0, 1200))
       .not.toMatch(/\.insert\(|\.update\(|\.delete\(/);
   });
 
