@@ -697,12 +697,80 @@ services:
     networks:
       - default
 
+  # ───────────────────────────────────────────────────────────────────────────
+  # STT — self-hosted Whisper dictation engine for the Reporting Workspace.
+  #
+  # The workspace voice lane (useVoiceSession → POST /api/ai/transcribe/local)
+  # was complete but inert in production: no engine answered, so dictation fell
+  # back to nothing. This service IS that engine, running on the NAS itself so
+  # there is no dependency on the AI PC, and the audio never leaves the box.
+  #
+  # Image: ScribeCrate (hwdsl2/whisper-server), a maintained faster-whisper
+  # server exposing the OpenAI-compatible POST /v1/audio/transcriptions that
+  # the ERP proxy already speaks (voice_local_stt_kind=openai). Pinned by
+  # digest for a reproducible pull. It is a PREBUILT image — no on-NAS build,
+  # so it cannot trigger the image-build dockerd stalls the ERP tier has hit.
+  #
+  # Networking: joins the SAME default network as care-api (no new network —
+  # the NAS docker address pool is exhausted). care-api reaches it as
+  # http://stt:9000 over compose DNS, exactly like db:5432 / redis:6379.
+  # NO port is published: the engine is reachable only from inside the compose
+  # network, so there is no new LAN/internet surface and no bearer is needed
+  # (the proxy sends none). WHISPER_API_KEY is set explicitly empty to disable
+  # the image's auto-generated key, which would otherwise 401 the proxy.
+  #
+  # Resources: this is an OPTIONAL aid, not the clinic's primary software, so
+  # unlike db/api/web/redis it IS capped (2 GB / 2 threads) — an OOM here costs
+  # a dictation, never a report. The NAS is a 4-thread embedded Ryzen with
+  # ~8 GB free; 2 threads leaves the other 2 for the ERP. WHISPER_THREADS=2
+  # matches the physical-core count for best latency on this chip.
+  #
+  # Model: `small` int8 is the accuracy tier for radiology speech (the proxy
+  # also sends a vocabulary-biasing prompt). Override STT_MODEL in .env to
+  # `base`/`tiny` for faster, lower-accuracy decoding without a code change.
+  # The model downloads once on first start into the stt_models volume and is
+  # reused across recreates — do not delete that volume when updating.
+  #
+  # Readiness: watch `docker logs care-stt` for "transcription server is ready".
+  # No healthcheck is declared because nothing depends_on this service and the
+  # ERP degrades gracefully (502) when it is absent; a wrong probe binary would
+  # only manufacture a false unhealthy state.
+  # ───────────────────────────────────────────────────────────────────────────
+  stt:
+    image: hwdsl2/whisper-server@sha256:d8e0f11e86f081cef6fe9183b8024b37dd392170023a3c849f3fb96cffaa6c26
+    container_name: care-stt
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 2
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    environment:
+      WHISPER_MODEL: ${STT_MODEL:-small}
+      WHISPER_DEVICE: cpu
+      WHISPER_COMPUTE_TYPE: int8
+      WHISPER_THREADS: "2"
+      WHISPER_LANGUAGE: en
+      WHISPER_PORT: "9000"
+      # Explicitly empty disables the auto-generated bearer. Safe ONLY because
+      # no port is published — the engine is internal to the compose network.
+      WHISPER_API_KEY: ""
+      # No anonymous usage counts leave the clinic.
+      WHISPER_DISABLE_USAGE_COUNTS: "1"
+    volumes:
+      - stt_models:/var/lib/whisper
+    networks:
+      - default
+
 volumes:
   db_data:
     external: true
     name: care_main_db_data
   object_storage:
   uploads_data:
+  stt_models:
 
 # ─── Compose project name ─────────────────────────────────────────────────────
 # Pinned, because without `name:` Compose derives the project from the DIRECTORY it
