@@ -49,6 +49,21 @@ export function yearsFromDob(dateOfBirth: string, asOf?: string | Date | null): 
   return y;
 }
 
+/**
+ * A stated `(value, unit)` pair, as the clinic reads it: `34 Yrs`, `78 Mo`, `12 D`.
+ *
+ * `formatAge` answers "how old is this patient" and may fall back to the date of
+ * birth; this answers "what did someone record" and therefore also prints a real
+ * zero, which matters for the referral inbox, where 78 with no unit beside it
+ * reads as a seventy-eight-year-old instead of a six-year-old.
+ */
+export function agePairLabel(ageValue: number, ageUnit: string | null | undefined): string {
+  const u = String(ageUnit ?? "years").trim().toLowerCase();
+  if (u.startsWith("month")) return `${ageValue} Mo`;
+  if (u.startsWith("day")) return `${ageValue} D`;
+  return `${ageValue} Yrs`;
+}
+
 export function formatAge(patient: { dateOfBirth: string; ageValue?: number | null; ageUnit?: string | null }): string {
   const { dateOfBirth, ageValue, ageUnit } = patient;
 

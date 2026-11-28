@@ -17,10 +17,11 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { doctorLabel, historyEntries, diagnosisEntries, redeliverySummary } from "@/lib/referralDisplay";
+import { agePairLabel } from "@/lib/age";
 
 interface ReferralListItem {
   id: number; referralUuid: string; patientName: string; patientPhone: string | null;
-  sourcePatientId: string; patientAge: number | null; patientGender: string | null;
+  sourcePatientId: string; patientAge: number | null; patientAgeUnit: string | null; patientGender: string | null;
   referringDoctorName: string | null; department: string | null; priority: string;
   status: string; matchStatus: string; mappingStatus: string; testCount: number; receivedAt: string;
 }
@@ -62,6 +63,11 @@ const FILTERS: Array<{ key: string; label: string; icon: typeof Inbox }> = [
   { key: "cancelled", label: "Cancelled", icon: XCircle },
   { key: "sync_errors", label: "Sync errors", icon: AlertTriangle },
 ];
+
+// A referral's age travels as a (value, unit) pair, and HOPE sends months for a
+// child: a bare 78 on the sheet reads as a seventy-eight-year-old.
+const ageText = (age: number | null, unit: string | null): string =>
+  age == null ? "?" : agePairLabel(age, unit);
 
 const statusColor = (s: string): string => {
   if (["CANCELLED", "EXPIRED"].includes(s)) return "bg-gray-200 text-gray-700";
@@ -235,7 +241,7 @@ export default function HopeReferrals() {
                   {["urgent", "emergency"].includes(r.priority) && <Badge variant="destructive" className="text-[10px]">{r.priority}</Badge>}
                 </div>
                 <div className="text-xs text-muted-foreground mt-0.5">
-                  {r.patientAge ?? "?"}{r.patientGender ? `/${r.patientGender}` : ""} · {r.patientPhone ?? "no phone"} · HOPE {r.sourcePatientId}
+                  {ageText(r.patientAge, r.patientAgeUnit)}{r.patientGender ? `/${r.patientGender}` : ""} · {r.patientPhone ?? "no phone"} · HOPE {r.sourcePatientId}
                 </div>
                 <div className="text-xs text-muted-foreground mt-0.5">{doctorLabel(r.referringDoctorName)} · {r.testCount} test(s)</div>
                 <div className="flex items-center gap-1.5 mt-1.5">
@@ -258,7 +264,7 @@ export default function HopeReferrals() {
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="text-lg font-semibold">{d.referral.patientName}</div>
-                  <div className="text-sm text-muted-foreground">{d.referral.patientAge ?? "?"}{d.referral.patientGender ? `/${d.referral.patientGender}` : ""} · {d.referral.patientPhone ?? "no phone"} · HOPE ID {d.referral.sourcePatientId}</div>
+                  <div className="text-sm text-muted-foreground">{ageText(d.referral.patientAge, d.referral.patientAgeUnit)}{d.referral.patientGender ? `/${d.referral.patientGender}` : ""} · {d.referral.patientPhone ?? "no phone"} · HOPE ID {d.referral.sourcePatientId}</div>
                   <div className="text-xs text-muted-foreground mt-0.5">Encounter {d.referral.sourceEncounterId ?? "—"} · {doctorLabel(d.referral.referringDoctorName)} {d.referral.referringDoctorSpecialization ? `(${d.referral.referringDoctorSpecialization})` : ""}</div>
                 </div>
                 <span className={`text-xs rounded px-2 py-1 ${statusColor(d.referral.status)}`}>{d.referral.status}</span>

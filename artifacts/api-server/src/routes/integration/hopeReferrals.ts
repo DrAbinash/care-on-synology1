@@ -107,7 +107,7 @@ hopeReferralsRouter.get("/", async (req, res) => {
   res.json({
     referrals: referrals.map((r) => ({
       id: r.id, referralUuid: r.referralUuid, patientName: r.patientName, patientPhone: r.patientPhone,
-      sourcePatientId: r.sourcePatientId, patientAge: r.patientAge, patientGender: r.patientGender,
+      sourcePatientId: r.sourcePatientId, patientAge: r.patientAge, patientAgeUnit: r.patientAgeUnit, patientGender: r.patientGender,
       referringDoctorName: r.referringDoctorName, department: r.department, priority: r.priority,
       status: r.status, matchStatus: r.matchStatus, mappingStatus: r.mappingStatus,
       testCount: countMap.get(r.id) ?? 0, receivedAt: r.receivedAt,
@@ -186,7 +186,7 @@ hopeReferralsRouter.get("/:id", async (req, res) => {
     const [p] = await db.select().from(patientsTable).where(eq(patientsTable.id, ref.carePatientId)).limit(1);
     if (p) carePatient = { id: p.id, patientId: p.patientId, name: `${p.firstName} ${p.lastName}`.trim(), phone: p.phone };
   } else {
-    match = await matchPatient(db, { sourceSystem: ref.sourceOrg, sourcePatientId: ref.sourcePatientId, name: ref.patientName, phone: ref.patientPhone, age: ref.patientAge, gender: ref.patientGender });
+    match = await matchPatient(db, { sourceSystem: ref.sourceOrg, sourcePatientId: ref.sourcePatientId, name: ref.patientName, phone: ref.patientPhone, age: ref.patientAge, ageUnit: ref.patientAgeUnit, gender: ref.patientGender });
   }
 
   // Resolve expandable CARE test ids per item (for the order handoff preview).

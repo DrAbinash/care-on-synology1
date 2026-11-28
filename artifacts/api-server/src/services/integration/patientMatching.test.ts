@@ -53,6 +53,35 @@ describe("scoreCandidate", () => {
   });
 });
 
+describe("scoreCandidate — age stated in different units", () => {
+  const phone = "9876543210";
+  it("matches a referral stored as 78 months against a CARE patient of 6 years", () => {
+    // What happens after a fractional age survives ingest: CARE's integer column
+    // holds the pair (78, months), and subtracting 78 from a stored 6 would say
+    // "different person" for the same child.
+    const input = { sourceSystem: "HOPE", sourcePatientId: "U1", name: "Aarav Kumar", phone, age: 78, ageUnit: "months", gender: "M" };
+    const { score, reasons } = scoreCandidate(input, P({ firstName: "Aarav", lastName: "Kumar", ageValue: 6 }));
+    expect(reasons).toContain("age_within_2");
+    expect(score).toBe(100);
+  });
+  it("does not score 78 months beside a CARE row of 78 years", () => {
+    const input = { sourceSystem: "HOPE", sourcePatientId: "U1", name: "Aarav Kumar", phone, age: 78, ageUnit: "months", gender: "M" };
+    const { reasons } = scoreCandidate(input, P({ ageValue: 78 }));
+    expect(reasons).not.toContain("age_within_2");
+    expect(reasons).not.toContain("age_within_5");
+  });
+  it("honours the CARE row's own unit", () => {
+    const input = { sourceSystem: "HOPE", sourcePatientId: "U1", name: "Aarav Kumar", phone, age: 6, ageUnit: "years", gender: "M" };
+    const { reasons } = scoreCandidate(input, P({ ageValue: 78, ageUnit: "months" }));
+    expect(reasons).toContain("age_within_2");
+  });
+  it("keeps the old behaviour when neither side states a unit", () => {
+    const input = { sourceSystem: "HOPE", sourcePatientId: "U1", name: "Rajesh Kumar", phone, age: 34, gender: "M" };
+    expect(scoreCandidate(input, P({ ageValue: 30 })).reasons).toContain("age_within_5");
+    expect(scoreCandidate(input, P({ ageValue: 36 })).reasons).toContain("age_within_2");
+  });
+});
+
 describe("matchPatient", () => {
   const base = { sourceSystem: "HOPE", sourcePatientId: "UHID-1", name: "Rajesh Kumar", phone: "9876543210", age: 34, gender: "M" };
 

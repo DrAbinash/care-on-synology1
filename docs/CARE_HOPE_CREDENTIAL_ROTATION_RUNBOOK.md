@@ -130,7 +130,7 @@ and that every cited path exists.
 - `artifacts/api-server/src/services/integration/scheduler.ts:82` :: `tickOutbox` :: retry — dispatch every minute, only with `ENABLE_SCHEDULERS`
 - `artifacts/api-server/src/routes/index.ts:375` :: `integration/v1` :: mount — partner-facing routes
 - `artifacts/api-server/src/routes/index.ts:423` :: `integration/admin` :: mount — `requireStaffAuth` + `requireAdminRole`
-- `artifacts/api-server/src/routes/integration/inbound.ts:276` :: `diagnostic_referral:read` :: route — the read-only proof route
+- `artifacts/api-server/src/routes/integration/inbound.ts:313` :: `diagnostic_referral:read` :: route — the read-only proof route
 - `artifacts/api-server/src/routes/integration/admin.ts:96` :: `rotate-key` :: route — **the trap; see (c)4**
 - `artifacts/api-server/src/routes/integration/admin.ts:99` :: `keyHash` :: stamp-db — writes a generated key to the DB, and to the DB only
 - `artifacts/api-server/src/routes/integration/admin.ts:111` :: `set.callbackUrl` :: stamp-db — admin write to a column env overrides
@@ -271,7 +271,7 @@ directions in either order, so the tie-breaker is which restart the clinic feels
 
 ### Step 9 — Prove it without clinical traffic
 - **Pre-check:** Step 8's post-check is green.
-- **Action:** run the read-only proofs in (f). Inbound is proved with a `GET` against a partner-authenticated **read-only** route, `GET /api/integration/v1/catalogue` (`artifacts/api-server/src/routes/integration/inbound.ts:276`), which authenticates the new bearer key and writes no clinical row. Outbound acceptance is proved only by delivery state — see (f)3 for the honest limit.
+- **Action:** run the read-only proofs in (f). Inbound is proved with a `GET` against a partner-authenticated **read-only** route, `GET /api/integration/v1/catalogue` (`artifacts/api-server/src/routes/integration/inbound.ts:313`), which authenticates the new bearer key and writes no clinical row. Outbound acceptance is proved only by delivery state — see (f)3 for the honest limit.
 - **Post-check:** inbound answers 200 with the new key and 401 with the old; rows queued during the window move to `sent`.
 - **Abort criterion:** inbound answers 401 with the new key (environment and database disagree — check `docker-compose.yml:343`), or queued rows reach `dead`.
 - **Rollback:** if inbound fails, revert both hosts to their stamped copies and restart both — never leave the pair half-moved. If only outbound dead-lettered, keep the new credentials and re-drive the dead rows with `POST /api/integration/admin/outbox/:id/retry` (`artifacts/api-server/src/routes/integration/admin.ts:333`); that is a repair, not a revert.
@@ -352,7 +352,7 @@ shorter than `MIN_PARTNER_KEY_LENGTH = 32` (`artifacts/api-server/src/lib/bootst
 | Is the value in the **process**, not just the file? | `printenv` inside the running container | `docker exec care-api sh -c 'for v in HOPE_PARTNER_KEY INTEGRATION_HOPE_SIGNING_SECRET; do if printenv "$v" >/dev/null; then echo "$v=set"; else echo "$v=unset"; fi; done'` prints presence only. This is what separates "I edited `.env`" from "the value is loaded", because the signer reads a boot-frozen `process.env` at dispatch time (`artifacts/api-server/src/services/integration/outbox.ts:114`) |
 | Could `.env` be right and the container still wrong? | `docker-compose.yml` | `docker-compose.yml:341` and `docker-compose.yml:343` are the only path from `.env` into `care-api`; a missing line makes the secret unset no matter what the file says |
 | Is the callback target still the right host? | `scripts/deploy-health.mjs` | `hopeOriginFromEnvText` (`scripts/deploy-health.mjs` :: `hopeOriginFromEnvText`) reports the HOPE origin and reachability as a **note, never a gate** (`scripts/deploy-health.mjs` :: `hopeNote`) — it opens a socket, so it proves reachability, not credential agreement |
-| Is inbound really authenticating with the new key? | `GET /api/integration/v1/catalogue` | `artifacts/api-server/src/routes/integration/inbound.ts:276` — read-only, permission `diagnostic_referral:read`, no clinical write; 200 with the new key and 401 with the old. Every attempt, allowed or denied, lands in `integration_partner_audit_log` (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:129` :: `logAttempt`) |
+| Is inbound really authenticating with the new key? | `GET /api/integration/v1/catalogue` | `artifacts/api-server/src/routes/integration/inbound.ts:313` — read-only, permission `diagnostic_referral:read`, no clinical write; 200 with the new key and 401 with the old. Every attempt, allowed or denied, lands in `integration_partner_audit_log` (`artifacts/api-server/src/middleware/requireIntegrationPartnerAuth.ts:129` :: `logAttempt`) |
 
 ### f3. The honest limit on proving the OUTBOUND half
 

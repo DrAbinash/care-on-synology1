@@ -19,6 +19,7 @@ import {
   type IntegrationPartnerAuthRequest,
 } from "../../middleware/requireIntegrationPartnerAuth";
 import { ingestReferral, type ReferralIngestInput } from "../../services/integration/referralIngest";
+import { normalizeAgePair } from "../../services/integration/normalize";
 import { isAmendable } from "../../services/integration/referralRedelivery";
 import { writeReferralEvent } from "../../services/integration/audit";
 import { assertTransition, isReferralStatus } from "../../services/integration/referralStateMachine";
@@ -27,9 +28,10 @@ import { sendWhatsAppNow, type WaMessagePurpose } from "../../services/whatsapp/
 
 export const integrationInboundRouter = Router();
 
-// 1.1 added the optional `source.orderedItemCount` completeness anchor. Nothing
-// in 1.0 changed, and a 1.0 sender is still accepted (the field is nullable), so
-// this is a version stamp for the contract document, not a gate.
+// 1.1 added the optional orderedItemCount completeness anchor and accepts a
+// fractional patient.age. Nothing in 1.0 changed, and a 1.0 sender is still
+// accepted (both fields are nullable), so this is a version stamp for the contract
+// document, not a gate.
 const CONTRACT_VERSION = "1.1";
 
 // ── Health (open) ────────────────────────────────────────────────────────────
@@ -63,11 +65,25 @@ const CreateReferralSchema = z.object({
      */
     orderedItemCount: z.number().int().positive().optional().nullable(),
   }),
+  /**
+   * The same count, at the level the deployed sender actually writes it. 1.1
+   * documented `source.orderedItemCount`, and reading only that place made the
+   * completeness guard compare NULL against itself: inert on every referral in
+   * production. Both spellings are accepted, so the guard works whichever the
+   * partner uses and a mismatch is a real signal rather than a silence.
+   */
+  orderedItemCount: z.number().int().positive().optional().nullable(),
   patient: z.object({
     name: z.string().trim().min(1),
     firstName: z.string().trim().optional().nullable(),
     lastName: z.string().trim().optional().nullable(),
-    age: z.number().int().nonnegative().optional().nullable(),
+    /**
+     * Not `.int()`: HOPE stores age as a decimal precisely because the counter
+     * enters 4.5 yrs for an infant, and the alternative it offers reception is
+     * typing months into a years box. Refusing 6.5 refused the prescription. The
+     * pair is re-expressed losslessly by normalizeAgePair before it is stored.
+     */
+    age: z.number().nonnegative().optional().nullable(),
     ageUnit: z.string().trim().optional().nullable(),
     dob: z.string().trim().optional().nullable(),
     gender: z.string().trim().optional().nullable(),
@@ -95,10 +111,30 @@ const CreateReferralSchema = z.object({
   tests: z.array(TestSchema).min(1, "at least one test is required"),
 });
 
+/**
+ * A refusal, in one line, with no patient data in it. `path` and `code` are the
+ * only two fields of a zod issue that identify the defect; `message` can quote
+ * the rejected value, which for a referral payload is a name or a phone number.
+ */
+function summariseIssues(issues: z.ZodIssue[]): string {
+  return issues
+    .slice(0, 8)
+    .map((i) => `${i.path.join(".") || "<body>"}:${i.code}`)
+    .join(", ") + (issues.length > 8 ? ` (+${issues.length - 8} more)` : "");
+}
+
 // ── POST /diagnostic-referrals — create/receive a referral (idempotent) ──────
 integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartnerAuth("diagnostic_referral:create"), async (req: IntegrationPartnerAuthRequest, res) => {
   const parsed = CreateReferralSchema.safeParse(req.body);
   if (!parsed.success) {
+    // Every other rejection on this route leaves a trace; this one used to be
+    // silent, so a partner's dead-lettered outbox row said only `http_400` and
+    // the reason existed nowhere on the CARE side. Names, phone numbers and the
+    // payload itself stay out of it: the field path and the zod issue code are
+    // enough to say what was wrong.
+    console.warn(
+      `[integration] 400 invalid referral payload from partner=${req.integrationPartner?.sourceOrgCode ?? "?"}: ${summariseIssues(parsed.error.issues)}`,
+    );
     res.status(400).json({ error: "Invalid referral payload", details: parsed.error.issues });
     return;
   }
@@ -115,6 +151,7 @@ integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartner
   const encounterNote = b.source.encounterType
     ? `[${b.source.encounterType.toUpperCase()}]`
     : null;
+  const agePair = normalizeAgePair(b.patient.age, b.patient.ageUnit);
   const input: ReferralIngestInput = {
     referralUuid: b.referralUuid ?? null,
     idempotencyKey: b.idempotencyKey ?? null,
@@ -122,14 +159,14 @@ integrationInboundRouter.post("/diagnostic-referrals", requireIntegrationPartner
     sourcePatientId: b.source.patientId,
     sourceEncounterId: b.source.encounterId ?? null,
     sourcePrescriptionId: b.source.prescriptionId ?? null,
-    expectedItemCount: b.source.orderedItemCount ?? null,
+    expectedItemCount: b.orderedItemCount ?? b.source.orderedItemCount ?? null,
     createdBy: b.source.user ?? null,
     patient: {
       name: b.patient.name,
       firstName: b.patient.firstName ?? null,
       lastName: b.patient.lastName ?? null,
-      age: b.patient.age ?? null,
-      ageUnit: b.patient.ageUnit ?? null,
+      age: agePair.age,
+      ageUnit: agePair.ageUnit,
       dob: b.patient.dob ?? null,
       gender: b.patient.gender ?? null,
       phone: b.patient.phone ?? null,
