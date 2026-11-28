@@ -801,6 +801,26 @@ care_hope_net care-api` and `… hope_hospital_app` undo the runtime membership 
 touching either project's files. No data, no volume and no schema is involved in either
 direction.
 
+**What a routine deploy does about it now.** Everything above shares one weakness with the
+repair that closed the 28 Nov incident, and it is the reason that incident lasted six days:
+an attach belongs to the *container*, and `compose up -d --no-deps api web` builds a new
+one, so every deploy silently drops it. `deploy.sh` now re-attaches `care-api` to
+`$HOPE_NETWORK` (default `hope_erp_network`) after the cutover and then asks the running
+container for an HTTP answer from `$HOPE_ALIAS:$HOPE_PORT` — any status counts, 401
+included, because a refusal is a packet that arrived. It is warn-only, on the same principle
+as the unarmed gate below: once the clinic is serving the new commit, a network that will not
+attach is reported with the command that fixes it, never as a failed deploy.
+`HOPE_LINK_AFTER_DEPLOY=0` opts out, and the closing banner's `HOPE link` line names which
+state the box is in.
+
+That is all it automates: joining CARE to a network HOPE already made. `hope_erp_network` is
+still HOPE's *project* network, not a shared one, so it disappears if HOPE is ever recreated
+without that name, and the step reports that instead of inventing a network — creating
+`care_hope_net` through the override file (step 3) remains the shape to adopt if the route
+has to survive a full recreate of both projects. Step 7 is already taken on the live box: the
+outbox dials `integration_partners.callback_url`, and row 1 reads
+`http://hope_hospital_app:5000/api/integration/care-callback`.
+
 **Why the gate asks permission.** `hope.route` is `critical: false` and only runs with
 `PREFLIGHT_CHECK_HOPE_ROUTE=1`. HOPE is not in clinical use; the Bill Desk is. A check
 that can fail because a pre-launch peer is unreachable must never be able to stop a CARE

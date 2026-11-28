@@ -182,6 +182,10 @@ const UP = "up -d --no-deps api web";
 const BUILD = "build api web schema-verify";
 const CHECK = "run --rm -T --no-deps db-patch-v2 --check";
 const PIN = "tag care-erp-github-api:latest care-erp-github-api:rollback-";
+// The CARE→HOPE callback link: the attach, and the name-resolution probe that is
+// the only evidence the attach achieved anything.
+const CONNECT = "network connect hope_erp_network care-api";
+const PROBE = "exec care-api node -e fetch('http://hope_hospital_app:5000";
 
 // The calm array, written in the shape /proc/diskstats really has: THREE name
 // fields first (major, minor, name), so the queue depth — "I/Os currently in
@@ -1709,6 +1713,116 @@ const SCENARIOS = [
       notOut: ["carry no IPAMConfig entry"],
       notCalls: [CHECK, BUILD, UP] },
   }],
+
+  // ── N: the CARE→HOPE callback route survives the recreate ─────────────────
+  // Measured on the clinic NAS on 2026-11-28: `integration_outbox` held 3 `dead`
+  // rows, `sent=0`, every one of them `getaddrinfo ENOTFOUND hope_hospital_app`,
+  // and no CARE→HOPE callback had ever succeeded. The cause was not code: the two
+  // stacks are on separate compose networks, so the container name CARE dials
+  // resolves nowhere. Attaching care-api to `hope_erp_network` made the receiver
+  // answer HTTP 401 (unsigned probe, correct refusal), and the 3 dead rows then
+  // delivered on their first re-queued attempt.
+  //
+  // What that fix did NOT have was a future: `compose up -d --no-deps api web`
+  // creates a new container, and a manually attached network is not in the compose
+  // file, so the next deploy would have undone it silently — dead-lettering again,
+  // invisibly, days later. These scenarios hold the step that puts it back: the
+  // attach after the recreate, the probe that proves the name resolves, the three
+  // states where there is nothing to attach to, the refusal that must stay a
+  // warning after the clinic has already been switched over, and the escape hatch
+  // that has to be visible when it is used.
+  ["N1-the-deploy-reattaches-the-api-and-proves-the-route", {
+    expect: { rc: 0,
+      out: ["care-api attached to hope_erp_network",
+            "reaches hope_hospital_app:5000",
+            "answered HTTP 401",
+            // The number the desk reads, and the one that says whether tonight's
+            // referrals can be delivered at all.
+            "HOPE link  : proven: hope_hospital_app:5000 answers HTTP 401",
+            "DEPLOYMENT COMPLETE"],
+      calls: ["network inspect hope_erp_network", CONNECT, PROBE],
+      // AFTER the recreate: the attach is a property of the container this run
+      // built, so attaching the old one would be attaching nothing.
+      order: [UP, "network inspect hope_erp_network", CONNECT, PROBE],
+      notOut: ["NOT reachable", "DEPLOYMENT STOPPED"] },
+  }],
+
+  ["N2-a-box-with-no-hope-network-joins-nothing-and-says-so", {
+    // This repository is deployed on boxes that have no HOPE on them. Absence is an
+    // ordinary state, not a fault, so the step must ask the engine, find nothing,
+    // and touch neither network nor container — while the deploy finishes.
+    state: { "network-absent": "hope_erp_network" },
+    expect: { rc: 0,
+      out: ["No Docker network named hope_erp_network here",
+            "HOPE link  : no hope_erp_network on this box",
+            "DEPLOYMENT COMPLETE"],
+      notCalls: [CONNECT, PROBE],
+      notOut: ["NOT reachable"] },
+  }],
+
+  ["N3-a-refused-attach-warns-names-the-fix-and-never-fails-the-deploy", {
+    // The engine refusing the join is a real state on this box (33 networks, and an
+    // address pool that has already run out once). It lands after the cutover, so
+    // treating it as a failed deploy would tell the clinic its ERP is down when it
+    // is up, and would hide the one line that matters: what to run.
+    state: { "network-connect.rc": "1",
+      "connect.err": "Error response from daemon: Failed to Setup IP's the default route: no available addresses\n",
+      "hope-probe": "ERR ENOTFOUND\n" },
+    expect: { rc: 0,
+      out: ["The engine refused hope_erp_network",
+            // The recovery it prints must be the command that works, not a
+            // description of one.
+            "Fix with:  docker network connect hope_erp_network care-api",
+            "HOPE link  : NOT reachable",
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["attached to hope_erp_network"] },
+  }],
+
+  ["N4-already-attached-is-the-normal-case-not-a-refusal", {
+    // Most deploys will find the attach from the last one still in place, because
+    // `--no-deps api web` recreates the api only when its image changed. The
+    // engine's "already exists" is therefore the common answer, and reading it as
+    // a fault would warn on every healthy night.
+    state: { "network-connect.rc": "1",
+      "connect.err": "Error response from daemon: Endpoint 1a2b3c4d already exists\n" },
+    expect: { rc: 0,
+      out: ["care-api was already on hope_erp_network",
+            "HOPE link  : proven: hope_hospital_app:5000 answers HTTP 401",
+            "DEPLOYMENT COMPLETE"],
+      notOut: ["The engine refused"] },
+  }],
+
+  ["N5-a-rehearsal-predicts-the-attach-and-changes-nothing", {
+    // --check must not touch production networking: it is run in the middle of a
+    // clinic day to find out what a deploy WOULD do. It says so in the plan instead.
+    args: ["--check"],
+    expect: { rc: 0,
+      out: ["hope    : attach care-api to hope_erp_network", "REHEARSAL COMPLETE"],
+      notCalls: [CONNECT, PROBE],
+      notOut: ["HOPE link"] },
+  }],
+
+  ["N6-the-escape-hatch-is-observable", {
+    // Same rule as PRUNE_AFTER_DEPLOY: a skip has to print, or a future edit that
+    // drops the check turns "opted out once" into "never attached again".
+    env: { HOPE_LINK_AFTER_DEPLOY: "0" },
+    expect: { rc: 0,
+      out: ["HOPE_LINK_AFTER_DEPLOY=0", "HOPE link  : not checked", "DEPLOYMENT COMPLETE"],
+      notCalls: [CONNECT, PROBE] },
+  }],
+
+  ["N7-an-alias-that-is-not-a-container-name-is-refused-and-named", {
+    // Both values are interpolated into a `node -e` string, so one carrying a
+    // quote or a semicolon is not a hostname and must never reach the probe. Each
+    // falls back to the shipped default and says which value it rejected: silently
+    // escaping it would run a probe nobody configured.
+    env: { HOPE_ALIAS: "hope');process.exit(0);//", HOPE_PORT: "5000;reboot" },
+    expect: { rc: 0,
+      out: ["is not a container name",
+            "HOPE link  : proven: hope_hospital_app:5000 answers HTTP 401",
+            "DEPLOYMENT COMPLETE"],
+      notCalls: ["http://hope')", "http://hope_hospital_app:5000;reboot"] },
+  }],
 ];
 
 // ── Mutants ──────────────────────────────────────────────────────────────────
@@ -2337,6 +2451,31 @@ const MUTANTS = [
     from: '    printf \'  To deploy for real:  %s\\n\\n\' "$0"\n    return 0',
     to:   '    printf \'  To deploy for real:  %s\\n\\n\' "$0"\n    post_deploy_prune\n    return 0',
     count: 1, killedBy: ["Z3-a-rehearsal-prunes-nothing"] },
+
+  { id: "NL1", note: "the deploy reports a route it never established",
+    from: '  err="$(docker network connect "$HOPE_NETWORK" "$API_CONTAINER" 2>&1 || true)"',
+    to:   '  err="already exists"', count: 1,
+    killedBy: ["N1-the-deploy-reattaches-the-api-and-proves-the-route"] },
+
+  { id: "NL2", note: "nobody re-attaches the api, so every deploy silently undoes the fix",
+    from: '  info "Verifying the CARE→HOPE callback route"\n  hope_callback_link\n',
+    to: "", count: 1,
+    killedBy: ["N1-the-deploy-reattaches-the-api-and-proves-the-route",
+               "N4-already-attached-is-the-normal-case-not-a-refusal",
+               "N2-a-box-with-no-hope-network-joins-nothing-and-says-so"] },
+
+  { id: "NL3", note: "an unreachable HOPE fails a deploy the clinic has already cut over to",
+    from: '  warn "CARE cannot reach HOPE from $API_CONTAINER yet',
+    to:   '  die "CARE cannot reach HOPE from $API_CONTAINER yet', count: 1,
+    killedBy: ["N3-a-refused-attach-warns-names-the-fix-and-never-fails-the-deploy"] },
+
+  { id: "NL4", note: "a configured alias reaches the probe exactly as typed",
+    from: '  case "$HOPE_ALIAS" in', to: '  case "hope_hospital_app" in', count: 1,
+    killedBy: ["N7-an-alias-that-is-not-a-container-name-is-refused-and-named"] },
+
+  { id: "NL5", note: "a configured port reaches the probe exactly as typed",
+    from: '  case "$HOPE_PORT" in', to: '  case "5000" in', count: 1,
+    killedBy: ["N7-an-alias-that-is-not-a-container-name-is-refused-and-named"] },
 ];
 
 // ── Static validation (Task 6: "perform static validation") ──────────────────
