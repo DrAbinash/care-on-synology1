@@ -9,9 +9,9 @@
 import { db } from "@workspace/db";
 import {
   dicomIncomingStudiesTable, studySnapshotsTable, aiProcessingManifestsTable, aiDraftFeedbackTable, dicomRetryQueueTable,
-  radiologyWorklistTable,
+  radiologyWorklistTable, aiShadowDraftsTable,
 } from "@workspace/db/schema";
-import { and, eq, desc, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, desc, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import { isFeatureEnabledServer } from "../featureFlags";
 import { AI_MASTER_FLAG, getSchedulerConfig, getModalityMode, getModalityPolicies, normalizeAiModality, DEFAULT_SCHEDULER } from "./clinicalConfigService";
 import { enqueueAiShadowJob, AI_SHADOW_PIPELINE_JOB } from "./shadowPipeline";
@@ -36,6 +36,7 @@ import {
   shadowQueueComposition,
 } from "./overnightDraftQueue";
 import { compareOvernightDraftRows } from "./overnightAiDraftStatus";
+import { classifyOvernightDraftYield, type DraftYield } from "./overnightDraftYield";
 import {
   probeOllamaReachable,
   getProviderEndpointUrl,
@@ -565,6 +566,52 @@ export async function attachOvernightAiToWorklist<T extends {
   ));
 }
 
+/**
+ * What the drafts of the last `windowHours` say about the lane, counted in the
+ * database so the answer does not depend on how many studies a night produces.
+ *
+ * `studyInstanceUids` scopes the count to named studies. The panel reads the
+ * whole window; a caller that wants an exact number for the drafts it just wrote
+ * needs the filter, because every suite in this repo shares one database and an
+ * unscoped count also sees the rows somebody else wrote.
+ */
+export async function readOvernightDraftYield(
+  windowHours = 24,
+  studyInstanceUids?: string[],
+): Promise<DraftYield> {
+  const since = new Date(Date.now() - windowHours * 3_600_000);
+  const att = aiShadowDraftsTable.draftJson;
+  const scoped = studyInstanceUids && studyInstanceUids.length > 0
+    ? and(gte(aiShadowDraftsTable.createdAt, since), inArray(aiShadowDraftsTable.studyInstanceUid, studyInstanceUids))
+    : gte(aiShadowDraftsTable.createdAt, since);
+  const [row] = await db
+    .select({
+      drafts: sql<number>`count(*)::int`,
+      attested: sql<number>`count(*) filter (where ${att} ? 'attestation')::int`,
+      validated: sql<number>`count(*) filter (where ${aiShadowDraftsTable.validated})::int`,
+      skippedValidation: sql<number>`count(*) filter (where ${att} -> 'attestation' ->> 'validationRan' = 'false')::int`,
+      noUsableText: sql<number>`count(*) filter (where ${att} -> 'attestation' ->> 'validationRan' = 'true' and ${att} -> 'attestation' ->> 'usableDraft' = 'false')::int`,
+      inconsistent: sql<number>`count(*) filter (where ${aiShadowDraftsTable.validated} and (
+        not (${att} ? 'attestation')
+        or coalesce((${att} -> 'attestation' ->> 'validationRan')::boolean, false) = false
+        or coalesce((${att} -> 'attestation' ->> 'usableDraft')::boolean, false) = false
+      ))::int`,
+    })
+    .from(aiShadowDraftsTable)
+    .where(scoped);
+  return classifyOvernightDraftYield(
+    {
+      drafts: row?.drafts ?? 0,
+      attested: row?.attested ?? 0,
+      validated: row?.validated ?? 0,
+      skippedValidation: row?.skippedValidation ?? 0,
+      noUsableText: row?.noUsableText ?? 0,
+      inconsistent: row?.inconsistent ?? 0,
+    },
+    windowHours,
+  );
+}
+
 /** Compact overnight diagnostics — consumer heartbeat + queue truth, not Ollama health. */
 export async function getOvernightDiagnostics() {
   let cfg = DEFAULT_SCHEDULER;
@@ -672,6 +719,15 @@ export async function getOvernightDiagnostics() {
   } catch (err) {
     localAiError = err instanceof Error ? err.message : String(err);
   }
+  // The clinical question the rest of this payload cannot answer: did any draft
+  // come out validated. Best-effort, because a panel that cannot say must still
+  // load — a red screen here would hide the queue it is there to watch.
+  let draftYield: DraftYield | null = null;
+  try {
+    draftYield = await readOvernightDraftYield(24);
+  } catch (err) {
+    logger.warn({ err }, "overnight diagnostics: draft yield unreadable");
+  }
   return {
     timezone: "Asia/Kolkata",
     scheduler: schedulersOn ? "running" : "not_running",
@@ -705,6 +761,7 @@ export async function getOvernightDiagnostics() {
     staleRunning: stats.staleRunning,
     oldestQueuedAt: stats.oldestQueuedAt,
     lastSuccessfulDraftAt: stats.lastSuccessfulDraftAt,
+    draftYield,
     lastError: stats.lastError,
     lastErrorAt: stats.lastErrorAt,
     lastHeartbeat: hb.lastCronTickAt,
