@@ -152,7 +152,7 @@ import {
 // The printed page and the workspace PDF must state the same documented
 // reporting region, so the rule that decides it lives in the shared package
 // neither app owns (`lib/report-quality/src/reportingScope.ts`).
-import { reportedScopeNote } from "@workspace/report-quality";
+import { collapseDuplicateSentences, reportedScopeNote } from "@workspace/report-quality";
 import {
   PageCountBusy,
   renderHtmlPageCount,
@@ -1650,7 +1650,8 @@ function buildD1DraftSource(
 // So "Save Draft" from RadiologyReportingWorkspace could never succeed. The
 // fields are now nullish and findingsSections accepts BOTH section shapes
 // (each page round-trips its own shape through the same JSON text column —
-// nothing server-side reads inside it).
+// the only server-side read inside it is the #68 no-duplicate collapse, which
+// touches a section's text and leaves every other key of either shape as sent).
 const SaveDraftBody = z.object({
   id: z.number().int().nullish(),
   studyId: z.number().int().nullish(),
@@ -1923,6 +1924,28 @@ radiologyReportGeneratorRouter.post("/save-draft", async (req: StaffAuthRequest,
 
   // `rest.findings` (A3.1) is intentionally not read anywhere below —
   // accepted by the schema above, ignored by this handler until A3.2.
+  //
+  // #68 — the no-duplicate safety net. The workspace's merge already collapses
+  // provably-identical sentences before it sends, but the stored draft must not
+  // depend on which client wrote it: any surface that double-inserts a sentence
+  // (an older build, a macro path that bypasses the merge) would otherwise keep
+  // the duplicate in the row every later read renders. The contract is the shared
+  // one (`@workspace/report-quality` dedupe) — only sentences whose normalized
+  // forms are IDENTICAL collapse, first occurrence kept verbatim, and a block
+  // with no duplicate is stored byte-for-byte as sent. Safe for the stored
+  // observation ledger by construction: clinicalContentSignature is a set of
+  // clinical tokens, so dropping a duplicate cannot change the stored impression
+  // basis, and the revision token is computed from the row as written.
+  const storedSections: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(sectionsForStore)) {
+    if (typeof value === "string") {
+      storedSections[name] = collapseDuplicateSentences(value);
+    } else if (value && typeof value === "object" && typeof (value as { text?: unknown }).text === "string") {
+      storedSections[name] = { ...value, text: collapseDuplicateSentences((value as { text: string }).text) };
+    } else {
+      storedSections[name] = value;
+    }
+  }
   const values = {
     studyId,
     worklistId,
@@ -1931,9 +1954,9 @@ radiologyReportGeneratorRouter.post("/save-draft", async (req: StaffAuthRequest,
     modality: rest.modality ?? null,
     studyName: rest.studyName ?? null,
     clinicalHistory: rest.clinicalHistory ?? null,
-    rawFindings: rest.rawFindings ?? null,
-    findingsSections: Object.keys(sectionsForStore).length > 0
-      ? JSON.stringify(sectionsForStore)
+    rawFindings: rest.rawFindings == null ? null : collapseDuplicateSentences(rest.rawFindings),
+    findingsSections: Object.keys(storedSections).length > 0
+      ? JSON.stringify(storedSections)
       : null,
     impression: rest.impression ? JSON.stringify(rest.impression) : null,
     recommendation: rest.recommendation ?? null,

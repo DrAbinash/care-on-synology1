@@ -48,6 +48,11 @@ import {
   type ComposerAiMode,
   type ComposerInputSnapshot,
 } from "./types";
+// The shared no-duplicate contract — the same normalization the client keys a
+// sentence with in `fieldProvenanceSummary` (reportFieldMerge re-exports it), and
+// the one `baselineRetirement.ts` matches whole sentences on. Case and punctuation
+// are formatting; they are not two statements.
+import { normalizeForDedupe } from "@workspace/report-quality";
 
 export const COMPOSE_INTENT_BASES = [
   "findings_only",
@@ -120,26 +125,12 @@ export const NORMAL_TEMPLATE_SENTENCE_SOURCES: readonly string[] = [
   "system",
 ];
 
-/**
- * Mirrors `normalizeForDedupe` in `diagnostic-erp/src/lib/reportFieldMerge.ts`, which
- * is how the client keys a sentence in `fieldProvenanceSummary` — and the same
- * normalization `baselineRetirement.ts` uses for the retirement it matches on whole
- * sentences. Case and punctuation are formatting; they are not two statements.
- */
-function normalizeSentenceKey(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 /** Every sentence in one narrative field, keyed the way the provenance map keys them. */
 function sentenceKeys(text: string): string[] {
   const out: string[] = [];
   for (const line of text.split("\n")) {
     for (const raw of line.split(/(?<=[.!?])\s+/)) {
-      const key = normalizeSentenceKey(raw);
+      const key = normalizeForDedupe(raw);
       if (key) out.push(key);
     }
   }

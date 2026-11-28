@@ -19,6 +19,8 @@
  * by normalizeForDedupe(sentence) — never duplicated into stored/preview text.
  */
 
+import { normalizeForDedupe, splitToSentences } from "@workspace/report-quality";
+
 export type ReportFieldKey = "technique" | "findings" | "impression" | "recommendation" | "clinicalHistory";
 
 export type InsertSource =
@@ -98,23 +100,9 @@ const SOURCE_LABELS: Record<InsertSource, string> = {
   system: "System",
 };
 
-/** Normalize for duplicate detection: lowercase, strip punctuation, collapse whitespace. */
-export function normalizeForDedupe(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/** Split a block into sentence-ish lines for line-level dedupe. */
-export function splitToSentences(block: string): string[] {
-  return block
-    .split(/\n+/)
-    .flatMap((line) => line.split(/(?<=[.!?])\s+/))
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
+// The sentence-splitting and normalization contract lives in @workspace/report-quality
+// (#68) so the server-side save safety-net reads the SAME rules as this merge layer.
+export { normalizeForDedupe, splitToSentences } from "@workspace/report-quality";
 
 export function sourceLabel(source: InsertSource): string {
   return SOURCE_LABELS[source] ?? source;

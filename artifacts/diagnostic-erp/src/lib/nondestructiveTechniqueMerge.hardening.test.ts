@@ -87,6 +87,12 @@ import type { FieldProvenanceMap, InsertSource } from "@/lib/reportFieldMerge";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const mergeSrc = readFileSync(join(here, "reportFieldMerge.ts"), "utf8").replace(/\r\n/g, "\n");
+// #68 — the sentence primitives moved to the shared package so the server's
+// save safety-net reads the same rules; the existence pin below follows them.
+const dedupeSrc = readFileSync(
+  join(here, "../../../../lib/report-quality/src/text/dedupe.ts"),
+  "utf8",
+).replace(/\r\n/g, "\n");
 const techniqueBody = (() => {
   const start = mergeSrc.indexOf("export function mergeTechniqueWithProvenance");
   const end = mergeSrc.indexOf("export function mergeTechnique(", start);
@@ -685,7 +691,11 @@ describe("contract — no similarity, no concept coverage, no length comparison 
       .replace(/(\s)\/\/[^/\n]*$/gm, "$1");
     // Non-vacuity: the strip must not have emptied the slice.
     expect(codeOnly).toContain("export function mergeTechniqueWithProvenance");
-    expect(codeOnly).toMatch(/function splitToSentences/);
+    // The primitives are the SHARED ones (#68): the merge imports them from
+    // @workspace/report-quality, and that package really declares them.
+    expect(codeOnly).toMatch(/import \{ normalizeForDedupe, splitToSentences \} from "@workspace\/report-quality"/);
+    expect(dedupeSrc).toMatch(/export function splitToSentences/);
+    expect(dedupeSrc).toMatch(/export function normalizeForDedupe/);
     expect(codeOnly.length).toBeGreaterThan(2000);
 
     expect(mergeSrc).toMatch(/export function fuzzySentenceSimilarity/);
