@@ -11,7 +11,7 @@ import {
   radiologyMeasurementsTable,
   viewerMeasurementsTable,
 } from "@workspace/db/schema";
-import { eq, and, desc, asc, inArray } from "drizzle-orm";
+import { eq, and, desc, asc, inArray, sql } from "drizzle-orm";
 import { type StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { z } from "zod";
 import { resolveMeasurement, getMeasurement } from "@workspace/measurements";
@@ -534,30 +534,44 @@ radiologyLesionsRouter.post("/viewer-measurements", async (req, res) => {
       };
 
       // Idempotent upsert when OHIF/CARE annotationId is present in imageCoordinates.
+      // The read and the write must be one atomic step. OHIF posts on every caliper
+      // drag tick and the ERP bridge dispatches those posts concurrently, so every
+      // one of them used to run this SELECT before any of them INSERTed — they all
+      // missed, and they all inserted. Measured in production 28 Nov 2026: 238 rows
+      // for 14 annotations, 224 of them surplus, one caliper measurement stored 30
+      // times inside 2.66 s. Same race and same cure as auto-voucher.ts.
       const ann = annotationIdFromCoords(data.imageCoordinates);
       if (ann) {
-        const candidates = await db
-          .select()
-          .from(viewerMeasurementsTable)
-          .where(eq(viewerMeasurementsTable.studyInstanceUID, data.studyInstanceUID))
-          .orderBy(desc(viewerMeasurementsTable.id))
-          .limit(80);
-        const hit = candidates.find((c) => annotationIdFromCoords(c.imageCoordinates) === ann);
-        if (hit) {
-          // Harden: deleted annotations are PATCHed to status=ignored. A stale
-          // OHIF re-post must not rehydrate them on refetch.
-          if (hit.status === "ignored") {
-            out.push(hit);
-            continue;
+        const saved = await db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT pg_advisory_xact_lock(hashtext(${"care_erp_viewer_measurement_" + data.studyInstanceUID + "|" + ann}))`,
+          );
+          const candidates = await tx
+            .select()
+            .from(viewerMeasurementsTable)
+            .where(eq(viewerMeasurementsTable.studyInstanceUID, data.studyInstanceUID))
+            .orderBy(desc(viewerMeasurementsTable.id))
+            .limit(80);
+          const hit = candidates.find((c) => annotationIdFromCoords(c.imageCoordinates) === ann);
+          if (hit) {
+            // Harden: deleted annotations are PATCHed to status=ignored. A stale
+            // OHIF re-post must not rehydrate them on refetch.
+            if (hit.status === "ignored") return hit;
+            const [updated] = await tx
+              .update(viewerMeasurementsTable)
+              .set(rowValues)
+              .where(eq(viewerMeasurementsTable.id, hit.id))
+              .returning();
+            return updated;
           }
-          const [updated] = await db
-            .update(viewerMeasurementsTable)
-            .set(rowValues)
-            .where(eq(viewerMeasurementsTable.id, hit.id))
+          const [inserted] = await tx
+            .insert(viewerMeasurementsTable)
+            .values(rowValues)
             .returning();
-          out.push(updated);
-          continue;
-        }
+          return inserted;
+        });
+        out.push(saved);
+        continue;
       }
 
       const [inserted] = await db

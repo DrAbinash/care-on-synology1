@@ -30,6 +30,22 @@ export const CARE_REPORTING_SOURCE = "care-reporting";
 
 const MAX_CAPTURE_DATA_URL_CHARS = 8_000_000; // ~6 MB base64 JPEG budget
 
+// OHIF fires MEASUREMENT_UPDATED on every caliper drag tick, so one drag became
+// dozens of POSTs. Measured 23 Nov 2026 11:41:27Z: 97 POSTs in 16 s for one film,
+// 87 of them 500 from a saturated pool — and the bridge dropped every failure
+// without a word, so the radiologist's measurements were gone. Settle, then save
+// once. Retrying without settling first would multiply the same storm.
+const MEASUREMENT_SETTLE_MS = 250;
+// A retry is only safe when the server can upsert by annotationId. Without one it
+// INSERTs, so a retry could duplicate a row whose response was merely lost.
+const MEASUREMENT_RETRY_DELAYS_MS = [600, 2_000, 5_000];
+const pendingMeasurementSeq = new Map<string, number>();
+let measurementSeqCounter = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export type CareOhifMeasurementMessage = {
   source: typeof CARE_OHIF_SOURCE;
   type: "measurement";
@@ -285,6 +301,12 @@ export type OhifBridgeContext = {
   /** Stored with a frozen image so the printed report can be traced to a bill. */
   accessionNumber?: string | null;
   onMeasurementSaved?: () => void;
+  /**
+   * A measurement the viewer took that did NOT reach the record. Same rule as
+   * `onKeyImageDropped`: a caliper value the radiologist believes is saved is
+   * clinical evidence, so the drop must be visible, never silent.
+   */
+  onMeasurementDropped?: (reason: "save_failed") => void;
   onKeyImageSaved?: () => void;
   /**
    * The workspace's own draft-creation path. A key-image arriving before any
@@ -474,32 +496,51 @@ export async function handleCareOhifMessage(
     const intent = msg.intent;
     // Explicit Canal AP intent only — never infer canal from a bare disc-level label.
     const isCanal = intent === "CANAL_AP";
+    const annotationId = msg.annotationId ?? null;
     const coords = JSON.stringify({
-      annotationId: msg.annotationId ?? null,
+      annotationId,
       intent: intent ?? null,
       label: label || null,
     });
-    try {
-      await api.post("/api/radiology-lesions/viewer-measurements", {
-        patientId,
-        studyId: ctx.studyId ?? undefined,
-        studyInstanceUID: msg.studyInstanceUID,
-        seriesInstanceUID: msg.seriesInstanceUID,
-        sopInstanceUID: msg.sopInstanceUID,
-        frameNumber: msg.frameNumber,
-        viewerName: "OHIF",
-        measurementType: level || msg.measurementType || label || "linear",
-        measurementId: isCanal ? "CANAL_AP" : undefined,
-        value,
-        unit: msg.unit || "mm",
-        imageCoordinates: coords,
-        status: "pending",
-      });
-      ctx.onMeasurementSaved?.();
-      return "ok";
-    } catch {
-      return "error";
+    const body = {
+      patientId,
+      studyId: ctx.studyId ?? undefined,
+      studyInstanceUID: msg.studyInstanceUID,
+      seriesInstanceUID: msg.seriesInstanceUID,
+      sopInstanceUID: msg.sopInstanceUID,
+      frameNumber: msg.frameNumber,
+      viewerName: "OHIF",
+      measurementType: level || msg.measurementType || label || "linear",
+      measurementId: isCanal ? "CANAL_AP" : undefined,
+      value,
+      unit: msg.unit || "mm",
+      imageCoordinates: coords,
+      status: "pending",
+    };
+
+    // A drag tick a newer tick supersedes never reaches the network. The server
+    // upserts by annotationId, so only the settled value is worth a write.
+    if (annotationId) {
+      const key = `${msg.studyInstanceUID}|${annotationId}`;
+      const seq = ++measurementSeqCounter;
+      pendingMeasurementSeq.set(key, seq);
+      await sleep(MEASUREMENT_SETTLE_MS);
+      if (pendingMeasurementSeq.get(key) !== seq) return "ok";
+      pendingMeasurementSeq.delete(key);
     }
+
+    const attempts = annotationId ? MEASUREMENT_RETRY_DELAYS_MS.length + 1 : 1;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        await api.post("/api/radiology-lesions/viewer-measurements", body);
+        ctx.onMeasurementSaved?.();
+        return "ok";
+      } catch {
+        if (attempt + 1 < attempts) await sleep(MEASUREMENT_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+    ctx.onMeasurementDropped?.("save_failed");
+    return "error";
   }
 
   let draftId = ctx.draftId;

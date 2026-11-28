@@ -139,4 +139,78 @@ describe.skipIf(!dbReady)("viewer_measurements hardening — request level", () 
     expect(stale.body?.measurements?.[0]?.status).toBe("ignored");
     expect(stale.body?.measurements?.[0]?.value).toBe("7.1");
   });
+
+  // The test above is SEQUENTIAL, which is why it stayed green while production
+  // filled with duplicates. OHIF posts on every caliper drag tick and the ERP
+  // bridge dispatches those posts concurrently, so the read-then-write upsert had
+  // every request SELECT before any of them INSERTed. Measured in production
+  // 28 Nov 2026: 238 rows for 14 annotations, 224 surplus, one measurement stored
+  // 30 times in 2.66 s. Only simultaneous requests can catch that.
+  it("one annotation dragged concurrently is stored once, not once per tick", async () => {
+    const burstAnn = `burst-${marker}`;
+    const ticks = 12;
+    const responses = await Promise.all(
+      Array.from({ length: ticks }, (_unused, i) =>
+        request(app)
+          .post("/api/radiology-lesions/viewer-measurements")
+          .set("Authorization", `Bearer ${token}`)
+          .send({
+            patientId,
+            studyInstanceUID: studyUID,
+            viewerName: "OHIF",
+            measurementType: "L4-L5",
+            value: String(4 + i),
+            unit: "mm",
+            imageCoordinates: JSON.stringify({ annotationId: burstAnn, intent: "CANAL_AP" }),
+            status: "pending",
+          }),
+      ),
+    );
+    for (const r of responses) expect(r.status).toBe(201);
+
+    const stored = await db
+      .select()
+      .from(viewerMeasurementsTable)
+      .where(eq(viewerMeasurementsTable.studyInstanceUID, studyUID));
+    const forThisAnnotation = stored.filter((row) => {
+      try {
+        return JSON.parse(row.imageCoordinates ?? "{}").annotationId === burstAnn;
+      } catch {
+        return false;
+      }
+    });
+    expect(forThisAnnotation).toHaveLength(1);
+
+    const ids = new Set(responses.map((r) => r.body?.measurements?.[0]?.id));
+    expect(ids.size).toBe(1);
+  });
+
+  it("two different annotations dragged at once each keep their own row", async () => {
+    // The lock must be keyed per annotation. A single global lock would also pass
+    // the dedupe test above while serialising every measurement in the clinic.
+    const annA = `par-a-${marker}`;
+    const annB = `par-b-${marker}`;
+    const post = (ann: string, value: string) =>
+      request(app)
+        .post("/api/radiology-lesions/viewer-measurements")
+        .set("Authorization", `Bearer ${token}`)
+        .send({
+          patientId,
+          studyInstanceUID: studyUID,
+          viewerName: "OHIF",
+          measurementType: "L4-L5",
+          value,
+          unit: "mm",
+          imageCoordinates: JSON.stringify({ annotationId: ann, intent: "CANAL_AP" }),
+          status: "pending",
+        });
+    const [a, b] = await Promise.all([post(annA, "3.3"), post(annB, "8.8")]);
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    const idA = a.body?.measurements?.[0]?.id;
+    const idB = b.body?.measurements?.[0]?.id;
+    expect(idA).toBeGreaterThan(0);
+    expect(idB).toBeGreaterThan(0);
+    expect(idA).not.toBe(idB);
+  });
 });
