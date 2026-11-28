@@ -54,11 +54,12 @@ async function rig(page: Page, queue: unknown[] = [{ text: SPOKEN }]) {
     answer(r, { text: "", polished: false, engine: null, reason: "empty" }));
 }
 
-/** The readability predicate, all three legs, measured in the browser:
+/** The readability predicate, measured in the browser:
  *  (1) every control the header renders ends inside the viewport,
  *  (2) the header itself does not scroll sideways (its ancestor clips, so a
  *      scrolling header is a clipped control),
- *  (3) no control is wider than its own box (scrollWidth <= clientWidth). */
+ *  (3) on the legs that need it, the voice control row is no wider than the box
+ *      it is given — see expectRowFits. */
 const measure = (page: Page) => page.evaluate(() => {
   const header = document.querySelector("header") as HTMLElement;
   const vw = window.innerWidth;
