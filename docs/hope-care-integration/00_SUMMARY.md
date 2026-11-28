@@ -44,7 +44,9 @@ A `feature_flags` row `ff_hope_care_referrals` (default OFF) gates the backend w
 Versioned v1.1 — full detail in `03_API_CONTRACT.md`. Inbound
 `/api/integration/v1/diagnostic-referrals` (create/read/update/cancel/acknowledge,
 partner-key auth, idempotent). Since 1.1 the sender may declare
-`source.orderedItemCount`; CARE records it, and when the received item rows do not
+`orderedItemCount` (top level or inside `source`) and a fractional `patient.age`
+such as 6.5, which CARE stores as 78 months; CARE records the count, and when the
+received item rows do not
 agree it writes `referral.item_count_mismatch` and flags the ack — **it never rejects
 the referral for this**, because a missing test is a patient-safety problem that a
 refusal makes worse. Outbound signed callbacks: `diagnostic_referral.received`,

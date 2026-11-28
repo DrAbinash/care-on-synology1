@@ -231,6 +231,7 @@ export async function ingestReferral(input: ReferralIngestInput): Promise<Ingest
         name: input.patient.name,
         phone: input.patient.phone,
         age: input.patient.age ?? null,
+        ageUnit: input.patient.ageUnit ?? null,
         gender: input.patient.gender ?? null,
       });
       const matchStatus = match.outcome === "confirmed_existing" ? "confirmed"

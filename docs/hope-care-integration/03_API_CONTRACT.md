@@ -48,9 +48,11 @@ Request:
     "user": "dr.rajesh",              // HOPE prescriber username (created_by)
     "orderedItemCount": 3             // contract 1.1, optional — see §2a below
   },
+  "orderedItemCount": 3,              // where the deployed sender actually writes it — §2a
   "patient": {
     "name": "Rajesh Kumar",
-    "age": 34, "ageUnit": "years",    // HOPE has no DOB; CARE synthesises one
+    "age": 34, "ageUnit": "years",    // HOPE has no DOB; CARE synthesises one.
+                                      // `age` may be fractional (4.5) — see §2c
     "gender": "M",
     "phone": "9876543210",
     "address": "…", "email": "…"      // optional
@@ -92,7 +94,7 @@ Response `201`:
 }
 ```
 
-### 2a. `source.orderedItemCount` — the completeness anchor (contract 1.1)
+### 2a. `orderedItemCount` — the completeness anchor (contract 1.1)
 
 CARE stores one `diagnostic_referral_items` row per element of `tests[]`, so the array
 can arrive shorter than the sheet the doctor signed. On the 27 Nov prescription one
@@ -113,6 +115,11 @@ So the sender states what it counted. `orderedItemCount` is:
 - **the number of investigations HOPE put on the prescription**, counted before
   concatenation, not the length of the array it happens to send;
 - `integer > 0`, **optional**, and `null` is accepted;
+- read from **either** level: the deployed sender writes it at the top of the body,
+  while 1.1 documented it inside `source`. CARE takes the top level when both are
+  present, because that is the one the current emitter fills. Reading only the
+  documented place made this anchor `null` on every referral in production, and a
+  guard that never fires is worse than no guard, because it is trusted;
 - recorded verbatim on `diagnostic_referrals.expected_item_count`.
 
 When `orderedItemCount !== tests.length`, CARE:
@@ -152,7 +159,8 @@ A repeat delivery now:
 2. inserts the lines Care has never stored, numbered after the existing ones, and
    runs the same catalogue mapping over them — so a late line appears in the
    unmapped queue like any other;
-3. stores the newer `source.orderedItemCount` when the sender declares one, so
+3. stores the newer `orderedItemCount` — either level, per §2a — when the sender
+   declares one, so
    §2a's guard reads the current sheet rather than the first one;
 4. writes `referral.redelivery_reconciled` with `added`, `addedNames`,
    `withdrawn`, `storedItemCount`, and returns `itemsAdded` in the response body;
@@ -174,7 +182,34 @@ What it never does:
 An identical body re-sent (a poller retry, a double save) adds nothing and writes
 nothing.
 
+### 2c. `patient.age` — a pair, and it may be fractional (contract 1.1)
+
+HOPE stores age as a decimal with its own unit column, because the counter enters
+`4.5 yrs` or `8 mths` for a child; CARE's `diagnostic_referrals.patient_age` is an
+integer. Until 28 Nov 2026 the inbound validator demanded `.int()`, so a
+six-and-a-half-year-old's prescription was refused with `400` and the referral died
+in HOPE's outbox as `dead / http_400`. A decimal age is not malformed data, and the
+alternative a receptionist reaches for — typing months into a years box — is worse.
+
+What the receiver does now with `patient.age` + `patient.ageUnit`:
+
+- any **finite, non-negative** number is accepted. Negative and non-numeric are the
+  only numeric refusals, and the refusal names the field (`details[].path` =
+  `patient.age`) and is logged on the CARE side without quoting the payload;
+- a whole number is stored as stated, in its unit;
+- a fractional pair is **re-expressed one step down the ladder, never rounded**:
+  `6.5 years → 78 months`, `1.5 months → 45 days`. If the finer unit would still
+  read as nothing the step repeats (`0.03 years → 11 days`), because "0 months"
+  erases a neonate the same way "7 years" erases half a child;
+- the unit travels with the value into the inbox list and the detail card, which
+  render `78 Mo` rather than a bare `78` beside a name.
+
+The synthetic date of birth is unchanged in shape: Jan-1 of the birth year, floored
+from the pair, so `6.5 years` still resolves to `2020-01-01`.
+
 ### `GET /api/integration/v1/diagnostic-referrals/:referralUuid` · `diagnostic_referral:read`
+
+
 Poll status. Returns header status, `matchStatus`, `mappingStatus`, and per-item statuses.
 
 ### `PUT /api/integration/v1/diagnostic-referrals/:referralUuid` · `diagnostic_referral:update`

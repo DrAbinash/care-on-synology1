@@ -16,7 +16,7 @@
 import { sql, eq, and } from "drizzle-orm";
 import { patientsTable, externalPatientLinksTable } from "@workspace/db";
 import type { Executor } from "./db";
-import { normalizeName, normalizePhone } from "./normalize";
+import { normalizeName, normalizePhone, ageInYears } from "./normalize";
 
 export interface MatchInput {
   sourceSystem: string; // "HOPE"
@@ -24,6 +24,8 @@ export interface MatchInput {
   name: string;
   phone?: string | null;
   age?: number | null;
+  /** The unit `age` was stated in. A stored referral may hold 78 months. */
+  ageUnit?: string | null;
   gender?: string | null;
 }
 
@@ -51,7 +53,7 @@ export interface MatchResult {
 
 export function scoreCandidate(
   input: MatchInput,
-  p: { firstName: string; lastName: string; phone: string; gender: string | null; ageValue: number | null },
+  p: { firstName: string; lastName: string; phone: string; gender: string | null; ageValue: number | null; ageUnit?: string | null },
 ): { score: number; reasons: string[] } {
   const reasons: string[] = [];
   let score = 0;
@@ -83,8 +85,13 @@ export function scoreCandidate(
     score += 10;
     reasons.push("gender_match");
   }
-  if (input.age != null && p.ageValue != null) {
-    const d = Math.abs(input.age - p.ageValue);
+  // Compared in years, not as typed: a referral stored the infant's age as 78
+  // months and a CARE row may state 6 years, and subtracting those two numbers
+  // scores a 6-year-old against a 78-year-old. The 2/5 tolerances are years.
+  const inYears = ageInYears(input.age, input.ageUnit);
+  const candYears = ageInYears(p.ageValue, p.ageUnit);
+  if (inYears != null && candYears != null) {
+    const d = Math.abs(inYears - candYears);
     if (d <= 2) {
       score += 10;
       reasons.push("age_within_2");
