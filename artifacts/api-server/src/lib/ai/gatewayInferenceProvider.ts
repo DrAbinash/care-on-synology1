@@ -371,6 +371,10 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           selectedImages: images.length,
           numCtx: vision.numCtx,
           recoveredOnce: false,
+          // The provider never answered, so the validation contract below was
+          // never reached. Recorded rather than left absent: a row with no
+          // attempt is a row where nothing was ever checked.
+          attempts: 0,
         },
       };
     }
@@ -484,6 +488,10 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         selectedImages: images.length,
         numCtx: vision.numCtx,
         recoveredOnce: false,
+        // Carried out of the detail string and into a field: `attempts = 0`
+        // beside a provider that answered is the signature of a validation the
+        // gateway skipped, which is exactly what went unnoticed for 100 days.
+        attempts: result.attempts,
       },
     };
   },

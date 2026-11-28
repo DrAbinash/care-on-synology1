@@ -139,6 +139,34 @@ describe("overnight validation is not gated by the circuit breaker", () => {
     // `gateway_attempts=0` means the gateway never looked at it. Nothing in the row
     // said so for 100 days, which is why this read as a model problem.
     expect(out.provenance.detail).toContain("gateway_attempts=1");
+    // The same fact as a FIELD, not only inside a sentence: the draft row's
+    // attestation reads this, so "was my answer ever checked" is answerable
+    // from the database instead of by parsing free text.
+    expect(out.provenance.attempts).toBe(1);
+  });
+
+  it("records attempts=0 when the provider never answered, so validation was unreachable", async () => {
+    h.generateAiResponse.mockResolvedValue({
+      success: false,
+      text: "",
+      error: "connect ECONNREFUSED 172.16.1.140:11434",
+      diagnostics: {
+        provider: "ollama",
+        httpStatus: 503,
+        responseLength: 0,
+        elapsedMs: 12_000,
+        errorCode: "ECONNREFUSED",
+      },
+    });
+
+    const out = await gatewayInferenceProvider.infer(input);
+
+    // No answer in hand means the validation contract was never entered — and
+    // the gateway must not be called just to produce that verdict.
+    expect(out.provenance.attempts).toBe(0);
+    expect(out.provenance.degraded).toBe(true);
+    expect(h.requestStructuredReport).not.toHaveBeenCalled();
+    expect((globalThis as { __capturedDeps?: unknown }).__capturedDeps).toBeUndefined();
   });
 
   it("reuses the answer already in hand instead of inferring again", async () => {
