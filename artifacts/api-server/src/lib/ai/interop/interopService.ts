@@ -230,6 +230,9 @@ export async function exportStructuredReport(
           id: dicomSrExportQueueTable.id,
           exportStatus: dicomSrExportQueueTable.exportStatus,
           contentMatches: sql<boolean>`${dicomSrExportQueueTable.measurementsJson} = ${payload}`,
+          // This lane never names a destination, so only an untargeted row is the same
+          // send. A row pointed at another PACS is a different job and must not answer it.
+          targetMatches: sql<boolean>`${dicomSrExportQueueTable.pacsDestinationAeTitle} IS NULL AND ${dicomSrExportQueueTable.pacsDestinationHost} IS NULL AND ${dicomSrExportQueueTable.pacsDestinationPort} IS NULL`,
         })
         .from(dicomSrExportQueueTable)
         .where(eq(dicomSrExportQueueTable.studyId, rs.id))

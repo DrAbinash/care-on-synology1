@@ -98,6 +98,20 @@ describe("content identity is decided by the database", () => {
   });
 });
 
+describe("a queue row's identity includes where the SR is sent", () => {
+  it("tests all three destination columns in the candidate read", () => {
+    // The lane inserts none of these, so only a row with all three NULL is the same send.
+    expect(SR).toContain("pacsDestinationAeTitle} IS NULL");
+    expect(SR).toContain("pacsDestinationHost} IS NULL");
+    expect(SR).toContain("pacsDestinationPort} IS NULL");
+  });
+
+  it("requires both halves of the identity before it reuses", () => {
+    expect(PURE).toContain("c.contentMatches && c.targetMatches");
+    expect(PURE).toContain('"target_changed"');
+  });
+});
+
 describe("the operator's sentence comes from the pure module", () => {
   it("never claims a write from a literal", () => {
     // A hard-coded "persisted (#N)" is how a press that wrote nothing used to read like

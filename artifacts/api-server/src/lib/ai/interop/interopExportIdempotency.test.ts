@@ -34,7 +34,8 @@ const queued = (
   id: number,
   exportStatus: string,
   contentMatches = true,
-): QueueCandidate => ({ id, exportStatus, contentMatches });
+  targetMatches = contentMatches,
+): QueueCandidate => ({ id, exportStatus, contentMatches, targetMatches });
 
 describe("decideSrDocument", () => {
   it("creates when the study has no SR document at all", () => {
@@ -143,6 +144,29 @@ describe("decideQueueHandoff", () => {
     const d = decideQueueHandoff([queued(9, "pending"), queued(4, "in_progress")]);
     expect(d.action === "reuse" && d.candidate.id).toBe(9);
   });
+
+  it("queues again for content aimed at a different PACS destination", () => {
+    const d = decideQueueHandoff([queued(5, "pending", true, false)]);
+    expect(d.action === "create" && d.reason).toBe("target_changed");
+  });
+
+  it("will not answer a default-archive press with a row bound to another PACS", () => {
+    // Measured against Postgres: without the destination in the identity, this press reused
+    // the retargeted `exported` row and wrote nothing, so the SR the operator asked for was
+    // never sent anywhere and the detail line read "already delivered".
+    const d = decideQueueHandoff([queued(5, "exported", true, false)]);
+    expect(d.action).toBe("create");
+  });
+
+  it("still prefers a row that matches content AND destination", () => {
+    const d = decideQueueHandoff([queued(9, "pending", true, false), queued(4, "pending")]);
+    expect(d.action === "reuse" && d.candidate.id).toBe(4);
+  });
+
+  it("calls a dead row for this destination a retry, not a destination change", () => {
+    const d = decideQueueHandoff([queued(9, "failed", true, false), queued(4, "failed")]);
+    expect(d.action === "create" && d.reason).toBe("previous_failed");
+  });
 });
 
 describe("the sentences an operator reads", () => {
@@ -179,6 +203,13 @@ describe("the sentences an operator reads", () => {
     );
     expect(reused).toBe(" and already queued for DIMSE export as row #3 (pending)");
     expect(reused).not.toMatch(/enqueued for DIMSE export \(#/);
+  });
+
+  it("explains the second row a destination, not the report, caused", () => {
+    const moved = queueClause({ action: "create", reason: "target_changed" }, 8);
+    expect(moved).toContain("and enqueued for DIMSE export (#8)");
+    expect(moved).toContain("different PACS destination");
+    expect(queueClause({ action: "create", reason: "content_changed" }, 8)).not.toContain("destination");
   });
 
   it("points at the queue retry for content PACS already has", () => {

@@ -43,6 +43,7 @@ const stamp = `${Date.now()}.${Math.floor(Math.random() * 1e6)}`;
 const uidLinked = `1.2.840.idem.linked.${stamp}`;
 const uidUnlinked = `1.2.840.idem.unlinked.${stamp}`;
 const uidRace = `1.2.840.idem.race.${stamp}`;
+const uidTarget = `1.2.840.idem.target.${stamp}`;
 
 /** radiology_studies.id per study, because the queue is keyed by numeric study id and
  *  counting the wrong study's rows would make every queue assertion pass by accident. */
@@ -161,7 +162,8 @@ SUITE("a repeated SR export press reuses what it already wrote", () => {
     await seed(uidLinked, "IDEM^LINKED", true);
     await seed(uidUnlinked, "IDEM^UNLINKED", false);
     await seed(uidRace, "IDEM^RACE", true);
-    for (const uid of [uidLinked, uidUnlinked, uidRace]) {
+    await seed(uidTarget, "IDEM^TARGET", true);
+    for (const uid of [uidLinked, uidUnlinked, uidRace, uidTarget]) {
       expect((await runPipeline(uid, ["Normal MRI of the brain."])).ok).toBe(true);
     }
   }, 180_000);
@@ -174,7 +176,7 @@ SUITE("a repeated SR export press reuses what it already wrote", () => {
         .catch(() => {});
       await db.delete(radiologyStudiesTable).where(eq(radiologyStudiesTable.id, id)).catch(() => {});
     }
-    for (const uid of [uidLinked, uidUnlinked, uidRace]) {
+    for (const uid of [uidLinked, uidUnlinked, uidRace, uidTarget]) {
       await db
         .delete(dicomSrDocumentsTable)
         .where(eq(dicomSrDocumentsTable.studyInstanceUid, uid))
@@ -275,6 +277,29 @@ SUITE("a repeated SR export press reuses what it already wrote", () => {
     expect(await queueRows(uidLinked)).toHaveLength(3);
     // Only the delivery attempt is new: the identical document row was reused.
     expect(await docRows(uidLinked)).toEqual(docsBefore);
+  });
+
+  it("never reuses a row that is waiting on a different PACS destination", async () => {
+    // This lane queues with no destination, which means the agent's default archive. A row
+    // that has been retargeted at a second PACS is a different send: reusing it leaves the
+    // study with an SR at HOPE_PACS_B and none at the default, while the operator's line
+    // still reads "already queued". Content alone cannot tell those two apart.
+    const first = await press(uidTarget, { id: 7, name: "dr" });
+    expect(first.detail).toMatch(/and enqueued for DIMSE export \(#\d+\)/);
+    const rows = await queueRows(uidTarget);
+    expect(rows).toHaveLength(1);
+
+    await db
+      .update(dicomSrExportQueueTable)
+      .set({ pacsDestinationAeTitle: "HOPE_PACS_B" })
+      .where(eq(dicomSrExportQueueTable.id, rows[0].id));
+
+    const second = await press(uidTarget, { id: 7, name: "dr" });
+    const after = await queueRows(uidTarget);
+    expect(after).toHaveLength(2);
+    expect(second.queueId).not.toBe(rows[0].id);
+    // Only the delivery attempt is new: the identical report is still one document.
+    expect(second.srDocumentId).toBe(first.srDocumentId);
   });
 
   it("writes a new document when the previous attempt failed", async () => {
