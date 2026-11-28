@@ -42,6 +42,7 @@ import {
   sideBlindText,
   sidesNamedInText,
   statedLateralityConflict,
+  withinSectionContradictions,
 } from "@workspace/report-quality";
 import {
   contributionsMatch,
@@ -1157,23 +1158,25 @@ export function evaluateImpressionDependency(opts: {
     && basis.recordedBy === "review"
     && basis.findingsSignature === findingsSignature
     && basis.impressionFingerprint === fingerprint;
-  // Half 3 asks one question — do these two sections disagree? — and reads it twice,
-  // because the two readings are not the same question and neither subsumes the
-  // other. The study-normal arm compares a whole-section claim against a single
-  // abnormality anywhere; the shared contract compares fact against fact, so it also
-  // sees a summary that moved the side, the level or the grade without claiming the
-  // study was normal at all. Dropping either would leave a contradiction the
-  // dependency cannot see.
-  // Both cross-section directions, mirroring the validator's normal-vs-abnormal
-  // rule (reportValidator medicalConsistencyWarnings): a whole-study normal claim in
-  // one section beside an asserted abnormality in the other. The reverse direction —
-  // normal Findings, abnormal Impression — was invisible here: the badge flagged it,
-  // but the re-read banner never armed, so a Conclusion asserting a lesion the
-  // Findings call normal reached the sign dialog unflagged.
+  // Half 3 asks one question — do these two sections disagree? — and reads it three
+  // ways, because no single reading subsumes the others. The study-normal arm
+  // compares a whole-section claim against a single abnormality anywhere, in both
+  // cross-section directions (mirroring the validator's normal-vs-abnormal rule in
+  // reportValidator medicalConsistencyWarnings): a whole-study normal claim in one
+  // section beside an asserted abnormality in the other. The shared cross-section
+  // contract compares fact against fact, so it also sees a summary that moved the
+  // side, the level or the grade without claiming the study was normal at all. The
+  // third reading is the within-section self-contradiction (Q124) the live quality
+  // validator already raises: a section that both denies and asserts the same fact
+  // ("No acute infarct. Acute infarct…") is one the cross-section rule cannot see,
+  // because the section also carries a standing mention. Arming here keeps the
+  // re-read banner consistent with the badge — a Conclusion the validator flags as
+  // self-contradicting must not reach the sign dialog unflagged.
   const saysNormalStudy =
     (assertedAbnormality(findings) !== null && assertsStudyNormal(impression))
     || (assertsStudyNormal(findings) && assertedAbnormality(impression) !== null);
-  if (!reviewedThisPairing && (saysNormalStudy || sectionsContradict(findings, impression))) {
+  const selfContradiction = withinSectionContradictions(findings, impression).length > 0;
+  if (!reviewedThisPairing && (saysNormalStudy || sectionsContradict(findings, impression) || selfContradiction)) {
     reasons.push("impression-contradicts-findings");
   }
 
