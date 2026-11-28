@@ -37,7 +37,11 @@ import { describe, expect, it } from "vitest";
  * squeeze first; T6 reaches the widest real state (a 303px spoken-confirm
  * refusal inside the row) at the laptop's ~150% browser zoom.
  */
-const srcRoot = resolve(import.meta.dirname, "../../..");
+// Lives in src/lib, not beside the components: radiologyReportingWorkspace.testids.test.ts
+// reads every .ts/.tsx under components/radiology/workspace/, so a `data-testid="voice-bar"`
+// literal anywhere in that directory — including inside a test's own regex — joins the
+// pinned testid inventory and turns that suite red.
+const srcRoot = resolve(import.meta.dirname, "..");
 const topBar = readFileSync(resolve(srcRoot, "components/radiology/workspace/WorkspaceTopBar.tsx"), "utf8");
 const voiceBar = readFileSync(resolve(srcRoot, "components/radiology/VoiceCommandBar.tsx"), "utf8");
 
