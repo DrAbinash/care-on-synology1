@@ -499,15 +499,16 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
           and keyboard-navigable without owning bar width on a laptop.
 
           The header wraps instead of clipping: measured at 1366 the header box
-          is 1158px (the app nav owns 208px) while its content was 1584px, and a
-          clipped control is still clickable — focusing it scrolls the
-          overflow-hidden shell and pans the whole workspace sideways. So one
-          row from ~1712px of column width, a second row for the layout controls
-          on a laptop. The identity cluster is `min-w-0 flex-1` and the layout
-          cluster `shrink-0`; the clinical-actions cluster is neither — it has to
-          wrap on its own too (see `clinical-actions-cluster` below), because its
-          content alone was 1169.59px against that same 1158px box. Nothing is
-          ever off-screen, and nothing is hidden. */}
+          is 1158px (the app nav owns 208px) while its content scrolled to
+          1186px at rest and 1564-1612px while dictating, and a clipped control
+          is still clickable — focusing it scrolls the overflow-hidden shell and
+          pans the whole workspace sideways. So one row from ~1712px of column
+          width, a second row for the layout controls on a laptop. The identity
+          cluster is `min-w-0 flex-1` and the layout cluster `shrink-0`; the
+          clinical-actions cluster is neither — it has to wrap on its own too
+          (see `clinical-actions-cluster` below), because its content alone was
+          1169.59px against that same 1158px box. Nothing is ever off-screen, and
+          nothing is hidden. */}
       <header className="flex flex-wrap items-center gap-x-2 gap-y-1.5 xl:gap-x-3 border-b border-emerald-200/60 px-3 xl:px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
         <div className="flex items-center gap-2 shrink-0">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-emerald-400 via-emerald-500 to-emerald-700 shadow-md shadow-emerald-500/30 ring-1 ring-emerald-300/50">

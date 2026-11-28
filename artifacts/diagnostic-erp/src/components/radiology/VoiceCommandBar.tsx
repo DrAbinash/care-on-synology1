@@ -411,12 +411,13 @@ export default function VoiceCommandBar({
 
   if (embedded) {
     return (
-      // `grow`, not `flex-1`: with a zero flex-basis this column always "fits" the
-      // current line, so the cluster squeezed it instead of wrapping it. Measured at
-      // the clinic laptop's 1366px while listening, that left the live caption 176px
-      // wide — the screenshot showed "t…" for a whole sentence. With basis auto the
-      // column asks for its own content width (895px listening, 943px pending), the
-      // cluster moves it to a line of its own, and the caption keeps its 288px.
+      // `grow`, not `flex-1`: with a zero flex-basis this column always "fits"
+      // the current line, so the cluster squeezes it instead of wrapping it.
+      // Swapping this one word back — the other three fixes of task #47 intact —
+      // measures the live caption at 17.75px while listening at 1366, a whole
+      // sentence rendered as "t…". With basis auto the column asks for its own
+      // content width, the cluster gives it a line of its own, and the caption
+      // keeps its full 18rem cap.
       <div className="min-w-0 grow flex flex-col" data-testid="voice-bar">
         {controls}
         {extras}

@@ -158,9 +158,10 @@ test("T2 listening: the live caption is on screen and keeps a readable slot", as
   expectOnScreen(m);
   expect(m.transcript, "the live caption must exist while listening").not.toBeNull();
   expect(m.transcript!.right).toBeLessThanOrEqual(m.vw);
-  // 288px (the element's own 18rem cap). The intermediate attempt at this fix left
-  // 176px because a zero flex-basis let the cluster squeeze the whole voice column,
-  // and the screenshot showed "t…" for a sentence — so the floor here is 220.
+  // 288px is the element's own 18rem cap. Reverting only this column to
+  // `flex-1` — a zero flex-basis, so the cluster squeezes the voice column
+  // instead of wrapping it — measures the caption at 17.75px here, a whole
+  // sentence rendered as "t…". The floor sits at 220 to keep that a failure.
   expect(m.transcript!.client).toBeGreaterThanOrEqual(220);
   expect(m.save!.right).toBeLessThanOrEqual(m.vw);
   await page.screenshot({ path: `${SHOTS}/T2-listening-1366.png` });

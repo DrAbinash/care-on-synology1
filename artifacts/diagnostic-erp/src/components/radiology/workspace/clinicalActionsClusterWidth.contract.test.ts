@@ -10,10 +10,15 @@ import { describe, expect, it } from "vitest";
  *
  *   state         cluster width   right edge   elements past x=1366
  *   idle               1169.59       1393.59   2  (cluster, Save)
- *   listening          1548.25       1641.16   6  (cluster, bar, command row,
+ *   listening          1548.25       1620.25   6  (cluster, bar, command row,
  *                                                           transcript, help, Save)
- *   dictation preview  1595.80       1667.80   6
- *   preview at 1600    1595.80       1667.80   2
+ *   dictation preview  1595.80       1667.80   7  (+ dictation-destinations)
+ *   preview at 1600    1595.80       1667.80   2  (cluster, Save)
+ *
+ * Re-measured 2026-11-28 by writing main's own bytes back over the two components
+ * and running the rig against them, so the table above is an artefact
+ * (tmp/_47_before.json), not a recollection; the idle header also scrolled
+ * sideways, 1186px of content in a 1158px box.
  *
  * So Save — the button that keeps the report — sat off-screen while the
  * radiologist was dictating, and the live caption they watch to know the
@@ -69,8 +74,9 @@ describe("clinical-actions cluster fits the clinic laptop (task #47)", () => {
 
   it("the embedded voice column asks for its content width, so the cluster gives it a line", () => {
     // `flex-1` sets flex-basis:0, which makes the column always "fit" the current
-    // line and therefore shrink: listening left the live caption 176px wide, and
-    // the screenshot showed "t…" for a whole sentence. `grow` keeps basis auto.
+    // line and therefore shrink. Measured with only this word reverted, at 1366
+    // while listening, the live caption is 17.75px wide — a whole sentence
+    // rendered as "t…". `grow` keeps basis auto so the cluster wraps it instead.
     expect(embeddedBar).toContain("grow");
     expect(embeddedBar).toContain("min-w-0");
     expect(embeddedBar).not.toContain("flex-1");
