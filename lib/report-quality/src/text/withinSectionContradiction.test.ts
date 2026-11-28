@@ -168,6 +168,26 @@ describe("Q124 — stays quiet on the reports the clinic is right about", () => 
     "a side that separates the two halves",
     "No left renal stone. A right renal stone of 6 mm is seen.",
   );
+
+  // Verbatim from the shipped Quick Select "Fazekas 1" tile
+  // (artifacts/diagnostic-erp/src/lib/zai-workspace/quick-select-tiles.data.ts).
+  // Punctate and confluent are different members of the lesion set; before
+  // "confluent" joined ENTITY_QUALIFIER this tile flagged every press.
+  quiet(
+    "the shipped Fazekas 1 tile — punctate lesions with no confluent ones",
+    "Brain parenchyma shows few punctate T2/FLAIR hyperintense lesions in the bilateral "
+      + "periventricular and deep white matter, Fazekas grade 1. No confluent lesions.",
+  );
+});
+
+describe("Q124 — a confluent denial beside a confluent assertion is still a contradiction", () => {
+  it("fires when both halves name confluent lesions", () => {
+    const out = withinSectionContradictions(
+      "No confluent lesions are seen. Confluent lesions are present in the periventricular white matter.",
+      "",
+    );
+    expect(out.map((c) => c.ruleId)).toContain("Q124");
+  });
 });
 
 describe("Q124 — never touches the text it reads", () => {
