@@ -65,18 +65,42 @@ case "$1" in
     # it is about to pin addresses on. The format string is the third argument,
     # as it is for `docker inspect` above: `network inspect NAME --format FMT`.
     shift
-    [ "${1:-}" = "inspect" ] && shift
-    fmt="${3:-}"
-    case "$fmt" in
-      *IPAM*)
-        # A network Docker allocated itself declares NO range at all — its
-        # IPAM config is empty — and that is the one case the gate has to
-        # survive, so it is modelled here rather than assumed away.
-        if [ -f "$STATE/network-no-ipam" ]; then :; else txt network-subnet "192.168.112.0/20"; fi ;;
-      # The range such a network hands out is visible only on the addresses of
-      # the containers attached to it.
-      *Containers*) txt network-containers "192.168.112.5/20 192.168.112.4/20 " ;;
-      *) ;;
+    sub="${1:-}"
+    [ "$sub" = "inspect" ] && shift
+    case "$sub" in
+      # `docker network connect NAME CONTAINER` — the CARE→HOPE callback link.
+      # `network-connect.rc` is the engine refusing it (a full address pool is the
+      # failure this box really has) and `connect.err` carries its words, which is
+      # how the script tells "already attached" — idempotent, fine — from a
+      # refusal it has to name and carry on past.
+      connect)
+        [ -s "$STATE/connect.err" ] && cat "$STATE/connect.err" >&2
+        exit "$(num network-connect.rc 0)" ;;
+      inspect)
+        # A box with no HOPE on it: the network is simply not there. Scoped to the
+        # name in `network-absent`, so a scenario that removes only the HOPE
+        # network leaves the static-addressing gate's inspect of
+        # `care-erp-github_default` answering normally.
+        if [ -n "${1:-}" ] && [ "$(cat "$STATE/network-absent" 2>/dev/null)" = "$1" ]; then
+          printf 'Error response from daemon: network %s not found\n' "$1" >&2
+          exit 1
+        fi
+        fmt="${3:-}"
+        case "$fmt" in
+          *IPAM*)
+            # A network Docker allocated itself declares NO range at all — its
+            # IPAM config is empty — and that is the one case the gate has to
+            # survive, so it is modelled here rather than assumed away.
+            if [ -f "$STATE/network-no-ipam" ]; then :; else txt network-subnet "192.168.112.0/20"; fi ;;
+          # The range such a network hands out is visible only on the addresses of
+          # the containers attached to it.
+          *Containers*) txt network-containers "192.168.112.5/20 192.168.112.4/20 " ;;
+          # `docker network inspect NAME` with no format at all: what the callback
+          # link asks first, to learn whether this box has a HOPE network to join.
+          # Reaching the end of the case is the answer "yes, it exists".
+          "") ;;
+          *) ;;
+        esac ;;
     esac
     exit 0 ;;
   run)
@@ -127,6 +151,12 @@ case "$1" in
 192.168.112.2 redis" ;;
       *EXTRACT*) val backup-age ;;
       *to_char*) val backup-when ;;
+      # The callback route probe: `exec care-api node -e "fetch('http://…')"`.
+      # The answer is the labelled line the real snippet prints — `HTTP 401` when
+      # the receiver answers (any status is a route that exists) or `ERR ENOTFOUND`
+      # when the name does not resolve, which is the 28 Nov production state. An
+      # existing-but-empty file models the container's node not answering.
+      *fetch\(*) body hope-probe "HTTP 401" ;;
     esac
     exit "$(num exec.rc 0)" ;;
   inspect)

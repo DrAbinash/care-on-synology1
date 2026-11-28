@@ -37,6 +37,15 @@
 #      what address each one holds, and stops the deploy when a peer is dialling a
 #      different one, because recreating api and web (the only two this script
 #      touches) can never move them back.
+#   3c. The one protection a deploy can only give AFTER the cutover is the clinic's
+#      link to HOPE. CARE dials `hope_hospital_app`, a name that resolves only on a
+#      network both containers join, and an attach is a property of the container —
+#      so recreating the api drops it and nothing said so. Measured 2026-11-28: 3
+#      dead rows, `sent=0`, every one `getaddrinfo ENOTFOUND`, six days of callbacks
+#      that never once arrived. The deploy now re-attaches the new container and
+#      proves the name answers, then reports it in the banner. Warn-only, because a
+#      network that will not join must not read as a failed deploy to a clinic that
+#      is already serving the new commit. See hope_callback_link and runbook §14a.
 #   4. Whether migrations are pending is answered by the migration script itself
 #      (`care-db-patch-v2 --check`), not by a second guess in bash: same journal,
 #      same directory, same two ledgers, same verdict. When nothing is pending the
@@ -1112,6 +1121,108 @@ post_deploy_prune() {
   return 0
 }
 
+# ── The CARE→HOPE callback route ────────────────────────────────────────────
+# CARE's outbox posts to http://hope_hospital_app:5000/api/integration/care-callback
+# (integration_partners row 1, `callback_url`). A Docker container name resolves only
+# for a container on the same user-defined network, and care-api is on
+# `care-erp-github_default` while HOPE's app is on `hope_erp_network` — so every
+# attempt died before it left the box. Measured on the clinic NAS 2026-11-28: 3 rows
+# `dead` in integration_outbox, `sent=0`, each carrying `getaddrinfo ENOTFOUND
+# hope_hospital_app`, and no callback had EVER succeeded while HOPE's own screen went
+# on reading SENT_TO_CARE. Attaching care-api to `hope_erp_network` by hand made the
+# same receiver answer HTTP 401 to an unsigned probe, and all 3 dead rows delivered on
+# their first re-queued attempt at 17:08Z. Name resolution was the whole fault.
+#
+# Why it belongs in this script and not in a runbook: an attach is a property of the
+# CONTAINER, and `compose up -d --no-deps api web` builds a new one. Every deploy
+# silently undoes it, and the state it leaves is invisible until a report is due —
+# which is exactly how long it stayed unfound this time (six days).
+#
+# Why HOPE's existing network rather than the shared one that
+# deploy/synology/care-hope-network.override.yml would create: that file needs a NEW
+# bridge, which needs free space in this box's address pool (33 networks, exhausted
+# once already this month) and recreates both stacks to move them onto it. Joining the
+# network HOPE already made needs neither, touches nothing on HOPE's side, and is
+# re-established by this step alone. `care_hope_net` stays the right shape for a
+# topology that must survive a full recreate of both projects at once.
+#
+# Warn-only, like post_deploy_prune. This runs after the cutover: the clinic is
+# already serving the new commit, and a network that will not attach is not a reason to
+# report a failed deploy. It states what it did, and the command that fixes the rest.
+HOPE_NETWORK="${HOPE_NETWORK:-hope_erp_network}"
+HOPE_ALIAS="${HOPE_ALIAS:-hope_hospital_app}"
+HOPE_PORT="${HOPE_PORT:-5000}"
+hope_link=""
+hope_callback_link() {
+  local err="" out="" code="" to=""
+  if [ "${HOPE_LINK_AFTER_DEPLOY:-1}" = "0" ]; then
+    info "HOPE_LINK_AFTER_DEPLOY=0 — leaving $API_CONTAINER off $HOPE_NETWORK"
+    hope_link="not checked (HOPE_LINK_AFTER_DEPLOY=0)"
+    return 0
+  fi
+  # The alias and the port are interpolated into a `node -e` string below, so each is
+  # measured against the character set its own kind allows and falls back to the
+  # shipped value rather than being escaped: an alias with a quote in it is a
+  # misconfiguration, and quoting it past the check would run a probe nobody asked for.
+  case "$HOPE_ALIAS" in
+    ""|*[!A-Za-z0-9._-]*)
+      warn "HOPE_ALIAS='${HOPE_ALIAS:0:40}' is not a container name — probing hope_hospital_app."
+      HOPE_ALIAS="hope_hospital_app" ;;
+  esac
+  case "$HOPE_PORT" in
+    ""|*[!0-9]*) HOPE_PORT=5000 ;;
+  esac
+
+  # A box with no HOPE on it is an ordinary state, not a fault: this repository is
+  # deployed elsewhere too. The network name is the test, because that is the thing
+  # the attach needs.
+  if ! docker network inspect "$HOPE_NETWORK" >/dev/null 2>&1; then
+    info "No Docker network named $HOPE_NETWORK here, so there is nothing for $API_CONTAINER to join — CARE has no HOPE to call."
+    hope_link="no $HOPE_NETWORK on this box"
+    return 0
+  fi
+
+  # Idempotent because it runs on every deploy: the attach from the last one is
+  # still there whenever compose left the container alone, and the engine then
+  # refuses with a message naming it. The match on that message is a courtesy, not
+  # the verdict — the probe below is what decides, so a refusal worded differently
+  # costs one extra line rather than a wrong answer.
+  err="$(docker network connect "$HOPE_NETWORK" "$API_CONTAINER" 2>&1 || true)"
+  case "$err" in
+    "")       ok "$API_CONTAINER attached to $HOPE_NETWORK" ;;
+    *already*) ok "$API_CONTAINER was already on $HOPE_NETWORK" ;;
+    *)        warn "The engine refused $HOPE_NETWORK: ${err:0:180}"
+              warn "Fix with:  docker network connect $HOPE_NETWORK $API_CONTAINER" ;;
+  esac
+
+  # The callback path itself, not a health endpoint: 401 means the receiver refused
+  # an unsigned request, and 404 means no GET route matched. Either is a proven
+  # route — a status line is HOPE's server answering, which is the half that was
+  # missing for six days. Only a resolution or connection error means CARE still
+  # cannot reach it. `timeout` bounds it because the daemon is the thing most likely
+  # to be slow at this moment in a deploy, and only a LABELLED status counts, the
+  # lesson scripts/hope-route-probe.mjs records (an unanchored three-digit match once
+  # reported `HTTP 319` for a request that took 319 ms). Nothing is sent: no
+  # signature, no body, no event, so this can never deliver or duplicate a report.
+  command -v timeout >/dev/null 2>&1 && to="timeout 25"
+  out="$($to docker exec "$API_CONTAINER" node -e "fetch('http://${HOPE_ALIAS}:${HOPE_PORT}/api/integration/care-callback').then((r)=>console.log('HTTP '+r.status)).catch((e)=>console.log('ERR '+((e.cause&&e.cause.code)||e.name||e.message)))" 2>&1 || true)"
+  # `|| true` on both reads, not tidiness: this file runs under `set -euo
+  # pipefail`, and `head -1` closing a pipe early makes the pipeline die with 141
+  # (measured here: `b=$(yes | sed -n s/^/x/p | head -1)` ends the script). A
+  # bookkeeping line about a second integration must not stop a deploy at the point
+  # where the clinic is already running the new commit.
+  code="$(printf '%s\n' "$out" | sed -n 's/.*HTTP \([0-9]\{3\}\).*/\1/p' | head -1 || true)"
+  if [ -n "$code" ]; then
+    ok "$API_CONTAINER reaches $HOPE_ALIAS:$HOPE_PORT — it answered HTTP $code, so CARE's callbacks can be delivered"
+    hope_link="proven: $HOPE_ALIAS:$HOPE_PORT answers HTTP $code"
+    return 0
+  fi
+  warn "CARE cannot reach HOPE from $API_CONTAINER yet (${out:0:140}). Callbacks will dead-letter in integration_outbox: HOPE must be running and reachable as $HOPE_ALIAS on a network $API_CONTAINER belongs to."
+  warn "Diagnose with:  node scripts/hope-route-probe.mjs --container $API_CONTAINER --dns $HOPE_ALIAS --dns-port $HOPE_PORT"
+  hope_link="NOT reachable: $(printf '%s' "${out:-the probe returned nothing}" | tr -d '\n' | cut -c1-60 || true)"
+  return 0
+}
+
 main() {
   printf '%s═══════════════════════════════════════════════════════════%s\n' "$BOLD" "$NC"
   printf '  CARE ERP DEPLOYMENT%s\n' "$([ "$REHEARSE" = 1 ] && printf ' — %sREHEARSAL (no deploy)%s' "$YELLOW" "$NC")"
@@ -1438,6 +1549,7 @@ main() {
   printf '     verify  : schema-verify, always\n'
   printf '     restart : %s and %s only (--no-deps; never %s)\n' "$API_CONTAINER" "$WEB_CONTAINER" "$DB_CONTAINER"
   printf '     confirm : /api/health reports commit %s, plus %s/erp/\n' "${POST_SHA:0:12}" "http://127.0.0.1:${HOST_PORT_NO}"
+  printf '     hope    : attach %s to %s and prove %s:%s answers from inside it (warn-only)\n' "$API_CONTAINER" "$HOPE_NETWORK" "$HOPE_ALIAS" "$HOPE_PORT"
   if [ "$REHEARSE" = 1 ]; then
     # The engine is asked even in rehearsal: the point of --check is to predict
     # what a real run does, and a run that stops on a wedged daemon is exactly
@@ -1657,6 +1769,12 @@ main() {
   fi
   printf '     restart counts (api web): %s\n' "$(docker inspect --format '{{.RestartCount}}' "$API_CONTAINER" "$WEB_CONTAINER" 2>/dev/null | tr '\n' ' ')"
 
+  # The one integration this script can break without noticing, so it is also the
+  # one it puts back. See the block above the function.
+  echo ""
+  info "Verifying the CARE→HOPE callback route"
+  hope_callback_link
+
   echo ""
   printf '%s═══════════════════════════════════════════════════════════%s\n' "$BOLD" "$NC"
   printf '%s  ✓ DEPLOYMENT COMPLETE%s\n' "$GREEN" "$NC"
@@ -1664,6 +1782,7 @@ main() {
   printf '  Downtime   : %ss to /api/healthz 200 (readiness passed at %s)\n' "$(( T_HEALTHY - T_CUTOVER ))" "$HEALTHY_CLOCK"
   printf '  Checks     : %ss of read-only verification after it, %ss since the restart\n' "$(( $(date +%s) - T_HEALTHY ))" "$(( $(date +%s) - T_CUTOVER ))"
   printf '  Migrations : %s\n' "$([ "$pending" = 0 ] && echo 'none pending' || echo "$pending applied")"
+  printf '  HOPE link  : %s\n' "${hope_link:-not checked}"
   printf '  Rollback   : %s\n' "${ROLLBACK_TAG:-(first deploy — nothing pinned)}"
   printf '  Log        : %s\n' "$LOG"
   printf '%s═══════════════════════════════════════════════════════════%s\n\n' "$BOLD" "$NC"
