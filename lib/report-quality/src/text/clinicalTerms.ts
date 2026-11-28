@@ -686,9 +686,17 @@ const MAGNITUDE_TOKEN = /\b(mild|moderate|severe)\b/gi;
  * screening study into a staging one. The narrowing is gated on `state === "denied"`
  * so an UNCERTAIN mention keeps its words: "no suspicious mass" beside "mass
  * suspicious for malignancy" is still two sections disagreeing about one finding.
+ *
+ * "confluent" is a morphology subset the same way: CARE's own shipped Fazekas 1
+ * tile says "few punctate … lesions … No confluent lesions." — punctate and
+ * confluent are different members of the lesion set, and without this word Q124
+ * read the tile's second sentence as denying its first, flagging every Fazekas 1
+ * press as a self-contradiction. A denial of confluent lesions beside an assertion
+ * of confluent lesions still reports: the word is then on both sides, so
+ * deniesASubset does not clear it.
  */
 const ENTITY_QUALIFIER =
-  /\b(suspicious|satellite|additional|further|separate|other|extra|new|fresh)\b/gi;
+  /\b(suspicious|satellite|additional|further|separate|other|extra|new|fresh|confluent)\b/gi;
 
 const UNIT_CANON: Record<string, string> = {
   mm: "mm",
