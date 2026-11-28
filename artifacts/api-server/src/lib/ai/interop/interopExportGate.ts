@@ -8,25 +8,27 @@
  * It exists because `validated` alone does not mean "there is something to export".
  * The column was created `BOOLEAN NOT NULL DEFAULT true`
  * (`add_ai_provisional_report_versioning.sql:29`) and the overnight writer passed the
- * constant `true` rather than a verdict, so a stored row could claim "exportable" while the
- * validation contract had never run and the draft held no findings, no impression and
- * no measurement. `buildInteropReport` selected on that boolean and nothing else: an
- * admin pressing "Export structured report" on such a study got HTTP 200 and a
- * document that says nothing about the patient. That path is reproduced here rather
- * than assumed — on a database built from this repo's own migrations, an insert that
- * omitted `validated` stored `true`, and the old predicate accepted it. How many such
- * rows the clinic's live database holds is not measured.
- * A refusal that says "no validated provisional report" when a validated row does
- * exist sends the operator to look in the wrong place, so the rule is stated as three
- * answers, and each refusal names which one:
+ * constant `true` rather than a verdict, so a stored row could claim "exportable" while
+ * the validation contract had never run and the draft held no findings, no impression
+ * and no measurement. `buildInteropReport` selected on that boolean and nothing else,
+ * so such a study exported: HTTP 200, an SR document persisted, and a report that says
+ * nothing about the patient. That path is reproduced here rather than assumed — on a
+ * database built from this repo's own migrations, an insert that omitted `validated`
+ * stored `true`, and the old predicate accepted it. How many such rows the clinic's
+ * live database holds is not measured.
+ *
+ * And one sentence covered every refusal — "no validated provisional report for
+ * study" — which is true whether the lane drafted nothing at all or drafted three
+ * versions nobody attested to. Those need different follow-ups, so the rule is stated
+ * as three answers, and each refusal names which one:
  *
  *   NO_DRAFT           nothing was ever drafted for this study
  *   NONE_VALIDATED     drafts exist; the validation contract never accepted one
  *   NO_READABLE_TEXT   a draft is validated and carries no report content
  *
- * When several validated versions exist, the NEWEST ONE THAT CARRIES CONTENT is
- * exported, so this can only ever refuse a document that would have been empty — it
- * never blocks an export that used to produce findings.
+ * When several validated versions exist, the newest one that carries content is
+ * exported: a study that has anything validated to say is still shipped, and a refusal
+ * means nothing validated holds any text at all.
  */
 import { hasUsableClinicalDraft } from "../shadowDraftUsability";
 
