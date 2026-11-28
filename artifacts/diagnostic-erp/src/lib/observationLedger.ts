@@ -1164,7 +1164,15 @@ export function evaluateImpressionDependency(opts: {
   // sees a summary that moved the side, the level or the grade without claiming the
   // study was normal at all. Dropping either would leave a contradiction the
   // dependency cannot see.
-  const saysNormalStudy = assertedAbnormality(findings) !== null && assertsStudyNormal(impression);
+  // Both cross-section directions, mirroring the validator's normal-vs-abnormal
+  // rule (reportValidator medicalConsistencyWarnings): a whole-study normal claim in
+  // one section beside an asserted abnormality in the other. The reverse direction —
+  // normal Findings, abnormal Impression — was invisible here: the badge flagged it,
+  // but the re-read banner never armed, so a Conclusion asserting a lesion the
+  // Findings call normal reached the sign dialog unflagged.
+  const saysNormalStudy =
+    (assertedAbnormality(findings) !== null && assertsStudyNormal(impression))
+    || (assertsStudyNormal(findings) && assertedAbnormality(impression) !== null);
   if (!reviewedThisPairing && (saysNormalStudy || sectionsContradict(findings, impression))) {
     reasons.push("impression-contradicts-findings");
   }
