@@ -28,6 +28,29 @@ export function computeCircuitState(
   return consecutiveFailures >= threshold ? "open" : "closed";
 }
 
+/**
+ * A probe speaks to a provider's CURRENT state only while it is recent.
+ *
+ * The clinic's `ai_provider_health_logs` held exactly four rows, all `is_success = false`,
+ * all from 20 Aug 2026. Read unbounded, they kept `ollama` open for 100 days — and because an
+ * open breaker skips the very attempt that would write a fresh row, nothing could close it.
+ * A row that cannot attest to now must read as "not enough signal", not as "provider down".
+ */
+export const CIRCUIT_PROBE_MAX_AGE_MS = 10 * 60 * 1000;
+
+/** Newest-first probes young enough to count, as `computeCircuitState` expects them. */
+export function selectCurrentProbes<T extends { isSuccess: boolean; createdAt?: Date | string | null }>(
+  probes: T[],
+  now: number = Date.now(),
+  maxAgeMs: number = CIRCUIT_PROBE_MAX_AGE_MS,
+): T[] {
+  return probes.filter((p) => {
+    const raw = p.createdAt;
+    const at = raw instanceof Date ? raw.getTime() : raw == null ? Number.NaN : Date.parse(String(raw));
+    return Number.isFinite(at) && now - at <= maxAgeMs;
+  });
+}
+
 /** Run a promise with a timeout, rejecting if it overruns. */
 export async function withTimeout<T>(p: Promise<T>, ms: number, label = "operation"): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;

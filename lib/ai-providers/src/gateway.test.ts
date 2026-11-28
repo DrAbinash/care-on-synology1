@@ -118,6 +118,23 @@ describe("AI Gateway orchestration (G7)", () => {
     expect(r.detail).toBe("all providers failed/invalid — deterministic-only");
   });
 
+  it("reports no contract verdict when an open breaker skips the only entry", async () => {
+    // The clinic's state for 100 days: the overnight provider supplied an answer it had already
+    // received, the breaker — derived from four stale failure rows — skipped the single chain
+    // entry, and the study was recorded PARSE_FAILED though the model had answered in full.
+    // attempts=0 is the tell: the contract never ran, so no rule can be named.
+    let called = 0;
+    const r = await requestStructuredReport(baseReq, deps({
+      selectChain: async () => [choice("ollama")],
+      circuitState: async () => "open",
+      call: async () => { called++; return { success: true, text: validJson("ST1") }; },
+    }));
+    expect(called).toBe(0);
+    expect(r.attempts).toBe(0);
+    expect(r.degraded).toBe(true);
+    expect(r.detail).toBe("all providers failed/invalid — deterministic-only");
+  });
+
   it("passes phiPresent=true to the chain selector when images are present", async () => {
     let sawPhi: boolean | undefined;
     await requestStructuredReport({ ...baseReq, images: ["base64data"] }, deps({
