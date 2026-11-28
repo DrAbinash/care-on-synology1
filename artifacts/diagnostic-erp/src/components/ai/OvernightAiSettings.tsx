@@ -39,6 +39,20 @@ type DraftYieldView = {
   verdictLabel: string;
 };
 
+/**
+ * `modelProvenance` from the same payload (api-server `ModelProvenance`). The two
+ * packages are not linked in CI, so the shape is mirrored rather than imported —
+ * same as `DraftYieldView` above.
+ */
+type ModelProvenanceView = {
+  tag: string;
+  drafts: number;
+  rowsWithDigest: number;
+  distinctDigests: number;
+  verdict: string;
+  verdictLabel: string;
+};
+
 const STUDY_AGE_OPTIONS: Array<{ id: string; label: string; hint: string }> = [
   { id: "all", label: "All eligible studies", hint: "No date filter (previous default)" },
   { id: "today", label: "Today / current day", hint: "IST calendar day — not the same as last 24 hours" },
@@ -174,6 +188,7 @@ export default function OvernightAiSettings() {
   };
 
   const draftYield = (diagnostics?.draftYield ?? null) as DraftYieldView | null;
+  const modelProvenance = (diagnostics?.modelProvenance ?? null) as ModelProvenanceView | null;
 
   if (loadingPolicies || loadingSched) {
     return (
@@ -375,6 +390,12 @@ export default function OvernightAiSettings() {
                 : draftYield.validated > 0 ? "text-amber-700"
                 : "text-red-700"
             }>{draftYield ? `${draftYield.validated}/${draftYield.drafts}` : "—"}</strong></span>
+            <span data-testid="diagnostics-model-provenance">Drafts naming a model binary (24 h): <strong className={
+              !modelProvenance || modelProvenance.drafts === 0 ? "text-muted-foreground"
+                : modelProvenance.verdict === "UNCHANGED" ? "text-foreground"
+                : modelProvenance.verdict === "CHANGED" || modelProvenance.verdict === "DIGEST_LOST" || modelProvenance.verdict === "NOTHING_ESTABLISHED" ? "text-red-700"
+                : "text-amber-700"
+            }>{modelProvenance ? `${modelProvenance.rowsWithDigest}/${modelProvenance.drafts}` : "—"}</strong></span>
             <span>Current job: <strong className="text-foreground">{diagnostics.currentJob != null ? `#${String(diagnostics.currentJob)}` : "none"}</strong></span>
             <span>Oldest queued: <strong className="text-foreground">{diagnostics.oldestQueuedAt ? String(diagnostics.oldestQueuedAt) : "—"}</strong></span>
           </div>
@@ -388,6 +409,14 @@ export default function OvernightAiSettings() {
                 ? "text-[10px] text-red-700"
                 : "text-[10px] text-muted-foreground"}
             >{String(draftYield.verdictLabel)}</p>
+          ) : null}
+          {modelProvenance?.verdictLabel ? (
+            <p
+              data-testid="diagnostics-model-provenance-detail"
+              className={modelProvenance.verdict === "CHANGED" || modelProvenance.verdict === "DIGEST_LOST"
+                ? "text-[10px] text-red-700"
+                : "text-[10px] text-muted-foreground"}
+            >{String(modelProvenance.verdictLabel)}</p>
           ) : null}
           {diagnostics.workerDetail ? (
             <p className="text-[10px] text-muted-foreground">{String(diagnostics.workerDetail)}</p>
