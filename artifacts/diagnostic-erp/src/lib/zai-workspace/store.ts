@@ -1946,6 +1946,7 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
     // withdrawal is refused, the contradiction is flagged on the canvas rather than
     // left silent.
     let normalYieldRefusedByManual = false;
+    let instantMacroDerived = false;
     if (f === "impression" && (!opts?.source || opts.source === "manual")) {
       const systemNormal = findSystemNormalPatch(get().appliedPathologyPatches);
       if (
@@ -2003,6 +2004,11 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
         // already used.
         set({ activeMacroPrompt: { macro: atCaret.macro, field: f, startPos: atCaret.startPos } });
         get().applyMacroWithValues({});
+        // applyMacroWithValues now derives the Impression dependency itself. On
+        // this instant-expand path that derive is the same one below (no ownership
+        // rebase, no arm), so skip the redundant second pass — it would relabel a
+        // fresh report's "never-reconciled" as "findings-changed".
+        if (f === "findings" || f === "impression") instantMacroDerived = true;
       } else if (atCaret) {
         set({ activeMacroPrompt: { macro: atCaret.macro, field: f, startPos: atCaret.startPos } });
       } else if (get().activeMacroPrompt) {
@@ -2018,13 +2024,18 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       // proves nothing about the findings behind it.
       const ownsBoth =
         f === "impression" && !!opts?.source && opts.source !== "manual" && opts.source !== "ai-draft";
-      set(deriveImpressionDependency(get(), ownsBoth ? { rebase: true } : undefined, {
-        findingsJustChanged: f === "findings",
-        // The one case where the system normal stayed and the Conclusion now says two
-        // opposite things. Naming the reason is what puts the amber notice on the canvas;
-        // the alternative is a silent contradiction reaching signed paper.
-        arm: normalYieldRefusedByManual ? "impression-contradicts-findings" : undefined,
-      }));
+      // The instant-expand macro already derived the equivalent state above; only
+      // re-derive here when this pass would add something it did not — an ownership
+      // rebase or the refused-normal contradiction arm.
+      if (!(instantMacroDerived && !ownsBoth && !normalYieldRefusedByManual)) {
+        set(deriveImpressionDependency(get(), ownsBoth ? { rebase: true } : undefined, {
+          findingsJustChanged: f === "findings",
+          // The one case where the system normal stayed and the Conclusion now says two
+          // opposite things. Naming the reason is what puts the amber notice on the canvas;
+          // the alternative is a silent contradiction reaching signed paper.
+          arm: normalYieldRefusedByManual ? "impression-contradicts-findings" : undefined,
+        }));
+      }
     }
     const st = get().studies.find(s => s.id === get().activeStudyId);
     if (f === "findings" && st && shouldPreloadNext(v, st.modality, get().preloadTriggered)) set({ preloadTriggered: true });
@@ -6731,6 +6742,17 @@ const createWorkspaceStore: StateCreator<WorkspaceStore> = (set, get) => ({
       fieldProvenance: { ...get().fieldProvenance, [p.field]: reconciled },
       activeMacroPrompt: null,
     });
+    // The variable-popover Expand button calls this action DIRECTLY, not through
+    // setField, so the Impression dependency setField derives after a Findings
+    // write never ran on this path: a Findings macro changed the findings and left
+    // the Conclusion unflagged — the silent contradiction the derive exists to
+    // catch. Derive here from the text as it now stands, with no ownership rebase
+    // (a macro writes one field, proving nothing about the other), mirroring a
+    // hand-typed edit of the same field. setField's instant-expand path skips its
+    // own derive when this one has run, so that path stays single-derive.
+    if (p.field === "findings" || p.field === "impression") {
+      set(deriveImpressionDependency(get(), undefined, { findingsJustChanged: p.field === "findings" }));
+    }
     setTimeout(() => get().recomputeCopilot(), 0);
   },
   updateSignOffProfile: (m: Modality, n: string, c: string) => { const e = get().signOffProfiles.find((p: SignOffProfile) => p.modality === m); let ps: SignOffProfile[]; if (e) ps = get().signOffProfiles.map((p: SignOffProfile) => p.id === e.id ? { ...p, signerName: n, signerCredentials: c } : p); else ps = [...get().signOffProfiles, createProfile({ modality: m, signerName: n, signerCredentials: c, isDefault: true })]; saveProfiles(ps); set({ signOffProfiles: ps }); },
