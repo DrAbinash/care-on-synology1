@@ -498,13 +498,16 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
           Study, Verify) moved into the overflow menu — they stay reachable
           and keyboard-navigable without owning bar width on a laptop.
 
-          The remaining clusters are all `shrink-0`, so their widths add up:
-          measured at 1366 the header box is 1158px (the app nav owns 208px)
-          while its content is 1584px. A clipped control is still clickable,
-          but focusing it scrolls the overflow-hidden shell and pans the whole
-          workspace sideways. So the row wraps instead of clipping — one row
-          from ~1712px of column width, a second row for the layout controls
-          on a laptop. Nothing is ever off-screen, and nothing is hidden. */}
+          The header wraps instead of clipping: measured at 1366 the header box
+          is 1158px (the app nav owns 208px) while its content was 1584px, and a
+          clipped control is still clickable — focusing it scrolls the
+          overflow-hidden shell and pans the whole workspace sideways. So one
+          row from ~1712px of column width, a second row for the layout controls
+          on a laptop. The identity cluster is `min-w-0 flex-1` and the layout
+          cluster `shrink-0`; the clinical-actions cluster is neither — it has to
+          wrap on its own too (see `clinical-actions-cluster` below), because its
+          content alone was 1169.59px against that same 1158px box. Nothing is
+          ever off-screen, and nothing is hidden. */}
       <header className="flex flex-wrap items-center gap-x-2 gap-y-1.5 xl:gap-x-3 border-b border-emerald-200/60 px-3 xl:px-4 py-2.5 bg-gradient-to-r from-emerald-50/80 via-card to-card shadow-sm">
         <div className="flex items-center gap-2 shrink-0">
           <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-emerald-400 via-emerald-500 to-emerald-700 shadow-md shadow-emerald-500/30 ring-1 ring-emerald-300/50">
@@ -567,7 +570,7 @@ export function WorkspaceTopBar({ vm }: { vm: RadiologyWorkspaceVm }) {
         )}
         <div className="h-5 w-px bg-border mx-0.5 shrink-0" />
         {/* Clinical actions — navigation, dictation, voice, save */}
-        <div className="flex items-center gap-1.5 shrink-0" data-testid="clinical-actions-cluster">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full" data-testid="clinical-actions-cluster">
           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={goPrevStudy} title="Previous (history)">
             <ChevronLeft className="h-3.5 w-3.5 mr-0.5" /> Prev
           </Button>

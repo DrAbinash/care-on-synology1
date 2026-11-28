@@ -82,7 +82,7 @@ export default function VoiceCommandBar({
 
   const controls = (
       <div
-        className={`flex items-center gap-1 ${embedded ? "min-w-0" : "gap-1.5 px-3 py-1 flex-wrap"}`}
+        className={`flex items-center gap-1 ${embedded ? "min-w-0 flex-wrap" : "gap-1.5 px-3 py-1 flex-wrap"}`}
         data-testid="voice-command-bar"
       >
         {!embedded && <Mic size={12} className="text-muted-foreground shrink-0" />}
@@ -184,8 +184,13 @@ export default function VoiceCommandBar({
             <option value="clinicalHistory">→ History</option>
           </select>
         )}
-        {/* Live transcript — fills remaining space instead of leaving a dead gap */}
-        <span className={`text-muted-foreground italic truncate ${embedded ? "flex-1 min-w-[4rem] max-w-[18rem]" : "max-w-[280px]"}`} data-testid="voice-transcript">
+        {/* Live transcript — fills remaining space instead of leaving a dead gap.
+            `min-w-0`, not `min-w-[4rem]`: at rest this span holds no text at all, and
+            a 4rem floor made the empty slot own 64px of bar width. Measured at the
+            clinic laptop's 1366px, the clinical-actions cluster needed 1169.59px
+            against an 1158px header, so those 64 empty pixels were what pushed Save
+            off the right edge. */}
+        <span className={`text-muted-foreground italic truncate ${embedded ? "flex-1 min-w-0 max-w-[18rem]" : "max-w-[280px]"}`} data-testid="voice-transcript">
           {voice.interim || voice.lastTranscript || ""}
         </span>
         {voice.feedback && (
@@ -406,7 +411,13 @@ export default function VoiceCommandBar({
 
   if (embedded) {
     return (
-      <div className="min-w-0 flex-1 flex flex-col" data-testid="voice-bar">
+      // `grow`, not `flex-1`: with a zero flex-basis this column always "fits" the
+      // current line, so the cluster squeezed it instead of wrapping it. Measured at
+      // the clinic laptop's 1366px while listening, that left the live caption 176px
+      // wide — the screenshot showed "t…" for a whole sentence. With basis auto the
+      // column asks for its own content width (895px listening, 943px pending), the
+      // cluster moves it to a line of its own, and the caption keeps its 288px.
+      <div className="min-w-0 grow flex flex-col" data-testid="voice-bar">
         {controls}
         {extras}
       </div>
