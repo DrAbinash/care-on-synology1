@@ -27,25 +27,66 @@ import { toFhirBundle } from "./fhirMapping";
 import { compareAiVersions, type ComparableVersion } from "./aiComparison";
 import { buildAiTimeline } from "./aiTimelineShaping";
 import { buildFeedbackDataset } from "./feedbackDataset";
+import { decideInteropExport, draftCarriesContent, type ExportRefusalReason } from "./interopExportGate";
 
 // ── Build the canonical InteropReport for a study from the latest provisional ─
-// version + its evidence anchors + study identity. Returns null when there is
-// no validated provisional report for the study.
-export async function buildInteropReport(studyInstanceUid: string, version?: number): Promise<InteropReport | null> {
-  // Only VALIDATED drafts are exportable (honors this function's contract; an
-  // unvalidated/future draft must never be shipped as SR/FHIR — P5 fix).
-  const draftRows = await db
+// version + its evidence anchors + study identity.
+//
+// The return is a discriminated decision, not a nullable report, because the three
+// ways an export can be wrong need three different sentences. A caller that only
+// gets `null` cannot tell an operator whether the lane never drafted anything, or
+// drafted something the validation contract never accepted, or stored a validated
+// row that contains nothing. Every branch is decided by the pure
+// `interopExportGate`, so the rules are testable without a database.
+export type InteropBuild =
+  | { exportable: true; report: InteropReport; version: number; skippedEmpty: number; reason: null; detail: null }
+  | { exportable: false; report: null; version: null; skippedEmpty: 0; reason: ExportRefusalReason; detail: string };
+
+/** Bound on the versions scanned for a readable draft. A study regenerates a
+ *  handful of times; the cap only decides how far back the fallback looks. */
+const MAX_VERSIONS_SCANNED = 50;
+
+export async function buildInteropReport(
+  studyInstanceUid: string,
+  version?: number,
+): Promise<InteropBuild> {
+  // Only VALIDATED drafts are exportable, and a validated draft must also contain a
+  // report: the flag was fail-open by default (`add_ai_shadow_drafts_validated_fail_closed.sql`)
+  // and the writer set it unconditionally, so the flag alone is not evidence that
+  // anything was ever said.
+  //
+  // The study's whole version list is read even when a version is named, because the
+  // refusal for a version that was never drafted says how many versions DO exist. A
+  // query that selected only the named row could only ever answer "0", which is a
+  // different sentence about a study that has three.
+  const requested = version ?? null;
+  const rows = await db
     .select()
     .from(aiShadowDraftsTable)
-    .where(
-      version
-        ? and(eq(aiShadowDraftsTable.studyInstanceUid, studyInstanceUid), eq(aiShadowDraftsTable.version, version), eq(aiShadowDraftsTable.validated, true))
-        : and(eq(aiShadowDraftsTable.studyInstanceUid, studyInstanceUid), eq(aiShadowDraftsTable.validated, true)),
-    )
+    .where(eq(aiShadowDraftsTable.studyInstanceUid, studyInstanceUid))
     .orderBy(desc(aiShadowDraftsTable.version))
-    .limit(1);
-  const draft = draftRows[0];
-  if (!draft) return null;
+    .limit(MAX_VERSIONS_SCANNED);
+
+  const decision = decideInteropExport({
+    requestedVersion: requested,
+    drafts: rows.map((r) => ({
+      version: r.version,
+      validated: r.validated,
+      readable: draftCarriesContent(r.draftJson),
+    })),
+  });
+  if (!decision.exportable) {
+    return {
+      exportable: false,
+      report: null,
+      version: null,
+      skippedEmpty: 0,
+      reason: decision.reason,
+      detail: decision.detail,
+    };
+  }
+
+  const draft = rows.find((r) => r.version === decision.version)!;
 
   const evidence = await db.select().from(aiEvidenceTable).where(eq(aiEvidenceTable.draftId, draft.id));
   const evidenceByFinding = new Map<string, InteropFinding["evidence"]>();
@@ -82,16 +123,23 @@ export async function buildInteropReport(studyInstanceUid: string, version?: num
   }
 
   return {
-    studyInstanceUid,
-    accessionNumber,
-    patientId,
-    modality,
-    reportId: undefined,
-    findings: (dj.findings ?? []).map((f) => ({
-      key: f.key, text: f.text, laterality: f.laterality, evidence: evidenceByFinding.get(f.key) ?? [],
-    })),
-    measurements: dj.measurements ?? [],
-    impression: dj.impression ?? [],
+    exportable: true,
+    version: draft.version,
+    skippedEmpty: decision.skippedEmpty,
+    reason: null,
+    detail: null,
+    report: {
+      studyInstanceUid,
+      accessionNumber,
+      patientId,
+      modality,
+      reportId: undefined,
+      findings: (dj.findings ?? []).map((f) => ({
+        key: f.key, text: f.text, laterality: f.laterality, evidence: evidenceByFinding.get(f.key) ?? [],
+      })),
+      measurements: dj.measurements ?? [],
+      impression: dj.impression ?? [],
+    },
   };
 }
 
@@ -100,8 +148,14 @@ export async function exportStructuredReport(
   studyInstanceUid: string,
   actor?: { id?: number | null; name?: string | null },
 ): Promise<{ ok: boolean; srDocumentId?: number; queueId?: number; detail: string }> {
-  const report = await buildInteropReport(studyInstanceUid);
-  if (!report) return { ok: false, detail: "no validated provisional report for study" };
+  const built = await buildInteropReport(studyInstanceUid);
+  if (!built.exportable) return { ok: false, detail: `export refused — ${built.detail}` };
+  const report = built.report;
+  // Nothing above this line writes: a refused export leaves no SR document and no
+  // DIMSE queue row, so the study's status still reads honestly afterwards.
+  const skipped = built.skippedEmpty > 0
+    ? `; ${built.skippedEmpty} newer validated version(s) carried no report text and were skipped`
+    : "";
 
   const tree = buildSrContentTree(report);
   const [srDoc] = await db
@@ -142,16 +196,17 @@ export async function exportStructuredReport(
     ok: true,
     srDocumentId: srDoc.id,
     queueId,
-    detail: queueId
-      ? `SR content persisted (#${srDoc.id}) and enqueued for DIMSE export (#${queueId})`
-      : `SR content persisted (#${srDoc.id}); no linked radiology study to enqueue DIMSE export`,
+    detail: `SR content from validated version v${built.version} persisted (#${srDoc.id})${
+      queueId ? ` and enqueued for DIMSE export (#${queueId})` : "; no linked radiology study to enqueue DIMSE export"
+    }${skipped}`,
   };
 }
 
 // ── G17: build + persist FHIR resources (no external send) ───────────────────
 export async function exportFhir(studyInstanceUid: string): Promise<{ ok: boolean; count: number; detail: string }> {
-  const report = await buildInteropReport(studyInstanceUid);
-  if (!report) return { ok: false, count: 0, detail: "no validated provisional report for study" };
+  const built = await buildInteropReport(studyInstanceUid);
+  if (!built.exportable) return { ok: false, count: 0, detail: `export refused — ${built.detail}` };
+  const report = built.report;
   const bundle = toFhirBundle(report);
   const rows = bundle.map((b) => ({
     resourceType: b.resourceType,
@@ -160,7 +215,13 @@ export async function exportFhir(studyInstanceUid: string): Promise<{ ok: boolea
     resourceJson: b.resource as Record<string, unknown>,
   }));
   if (rows.length > 0) await db.insert(fhirExportLogTable).values(rows);
-  return { ok: true, count: rows.length, detail: `logged ${rows.length} FHIR resources` };
+  return {
+    ok: true,
+    count: rows.length,
+    detail: `logged ${rows.length} FHIR resources from validated version v${built.version}${
+      built.skippedEmpty > 0 ? ` (${built.skippedEmpty} newer validated version(s) carried no report text and were skipped)` : ""
+    }`,
+  };
 }
 
 // ── G19: immutable AI timeline ───────────────────────────────────────────────
