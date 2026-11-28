@@ -1834,6 +1834,73 @@ export async function probeOllamaReachable(
 }
 
 /**
+ * What a tag points at right now, as the server itself says it.
+ *
+ * `gemma3:12b` is a moving name: `ollama pull` replaces what it resolves to, and a
+ * re-pulled model is a different set of weights under the same label. A model name
+ * alone therefore cannot answer "which binary produced this draft", which is what
+ * the audit columns and `aiComparison`'s `modelChanged` need. The tags listing is
+ * the only local endpoint that reports it — `/api/show` does not carry a digest — so
+ * this is a `/api/tags` read with the entry matched, not guessed.
+ *
+ * Three outcomes, because "absent" and "could not ask" are different facts and a
+ * provenance field must not turn a failure into a claim: the entry reported a
+ * digest, the server said nothing about this tag, the probe itself failed. Never
+ * falls back to another model's digest, and never synthesises one.
+ *
+ * SECURITY: same hardened transport as the reachability probe — DNS pre-resolved,
+ * connection bound to the validated IP, redirects not followed.
+ */
+export type OllamaDigestProbe =
+  | { status: "pinned"; digest: string }
+  | { status: "not_reported"; reason: string }
+  | { status: "probe_failed"; reason: string };
+
+export async function probeOllamaModelDigest(
+  endpointUrl: string,
+  model: string,
+  timeoutMs = 3000,
+): Promise<OllamaDigestProbe> {
+  const name = (model || "").trim();
+  if (!name) return { status: "not_reported", reason: "no model was named" };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const rawUrl = `${(endpointUrl || "").replace(/\/$/, "")}/api/tags`;
+    const { response: resp } = await hardenedLocalRequest(rawUrl, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!resp.ok) return { status: "probe_failed", reason: `Ollama server returned ${resp.status}` };
+    const data = (await resp.json()) as {
+      models?: Array<{ name?: string; model?: string; digest?: unknown }>;
+    };
+    const models = data.models ?? [];
+    // An unqualified `gemma3` in config is the `gemma3:latest` tag on disk, so the
+    // bare name is a legitimate second key. It is still an exact match on a tag, not
+    // a prefix or a fuzzy read: `qwen3-vl:8b` must never borrow `qwen3-vl:8b-instruct`.
+    const match =
+      models.find((m) => m.name === name || m.model === name)
+      ?? models.find((m) => m.name === `${name}:latest`);
+    if (!match) {
+      return { status: "not_reported", reason: `no pulled model is tagged '${name}'` };
+    }
+    const digest = typeof match.digest === "string" ? match.digest.trim() : "";
+    if (!digest) {
+      return { status: "not_reported", reason: `the server reported no digest for '${name}'` };
+    }
+    return { status: "pinned", digest };
+  } catch (err: unknown) {
+    const msg = err instanceof Error
+      ? (err.name === "AbortError" ? `Timed out after ${timeoutMs}ms` : err.message)
+      : "Ollama unreachable";
+    return { status: "probe_failed", reason: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Real capability check via Ollama's /api/show, when the server reports a
  * `capabilities` array (Ollama 0.4+). Returns null (not false) when the
  * server doesn't report capabilities at all, so callers fall back to the
