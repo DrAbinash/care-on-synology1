@@ -404,12 +404,18 @@ export async function getFeedbackDataset(filter?: { studyInstanceUid?: string; a
 }
 
 // ── interop status summary (SR/PDF/MPPS/storage-commitment) ──────────────────
+// Ordered newest-first by `id`. Measured: with no ORDER BY these reads returned the same
+// three rows as [247, 250, 249] on one run and [247, 249, 250] on the next, so a card
+// could show the newest export anywhere in the list. `id` is the only column here that is
+// both unique and monotonic with insertion — a press writes its document and its queue row
+// in one transaction, and rows from the same transaction share `created_at` exactly.
+// Nothing downstream sorts these arrays, so this query's order is the whole contract.
 export async function getInteropStatus(studyInstanceUid: string) {
   const [sr, pdf, mpps, commits] = await Promise.all([
-    db.select().from(dicomSrDocumentsTable).where(eq(dicomSrDocumentsTable.studyInstanceUid, studyInstanceUid)),
-    db.select().from(encapsulatedPdfExportsTable).where(eq(encapsulatedPdfExportsTable.studyInstanceUid, studyInstanceUid)),
-    db.select().from(mppsEventsTable).where(eq(mppsEventsTable.studyInstanceUid, studyInstanceUid)),
-    db.select().from(storageCommitmentsTable).where(eq(storageCommitmentsTable.studyInstanceUid, studyInstanceUid)),
+    db.select().from(dicomSrDocumentsTable).where(eq(dicomSrDocumentsTable.studyInstanceUid, studyInstanceUid)).orderBy(desc(dicomSrDocumentsTable.id)),
+    db.select().from(encapsulatedPdfExportsTable).where(eq(encapsulatedPdfExportsTable.studyInstanceUid, studyInstanceUid)).orderBy(desc(encapsulatedPdfExportsTable.id)),
+    db.select().from(mppsEventsTable).where(eq(mppsEventsTable.studyInstanceUid, studyInstanceUid)).orderBy(desc(mppsEventsTable.id)),
+    db.select().from(storageCommitmentsTable).where(eq(storageCommitmentsTable.studyInstanceUid, studyInstanceUid)).orderBy(desc(storageCommitmentsTable.id)),
   ]);
   return {
     studyInstanceUid,

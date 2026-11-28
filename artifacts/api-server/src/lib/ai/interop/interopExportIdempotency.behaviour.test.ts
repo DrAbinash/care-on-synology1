@@ -307,9 +307,27 @@ SUITE("a repeated SR export press reuses what it already wrote", () => {
     // pressed — which is what it used to be.
     const docs = await docRows(uidLinked);
     const status = await getInteropStatus(uidLinked);
+    const ascending = docs.map((d) => d.id).sort((a, b) => a - b);
     expect(status.structuredReports.length).toBe(docs.length);
-    expect(status.structuredReports.map((r) => r.id)).toEqual(docs.map((d) => d.id));
+    // Same rows in the panel as in the table — compared as a set, because the point of
+    // this case is the COUNT, not the order.
+    expect([...status.structuredReports.map((r) => r.id)].sort((a, b) => a - b)).toEqual(ascending);
     expect(presses).toBeGreaterThan(docs.length);
+  });
+
+  it("lists the panel newest-first, and the same way twice in a row", async () => {
+    // Before this case the four status reads had no ORDER BY. Measured: one run returned
+    // [247, 250, 249] and the next returned [247, 249, 250] for the same rows, so the
+    // newest export could appear anywhere in the operator's list.
+    const first = await getInteropStatus(uidLinked);
+    const second = await getInteropStatus(uidLinked);
+    const ids = first.structuredReports.map((r) => r.id);
+    expect(ids.length).toBeGreaterThan(1);
+    expect(second.structuredReports.map((r) => r.id)).toEqual(ids);
+    expect(ids).toEqual([...ids].sort((a, b) => b - a));
+    for (const list of [first.pdfExports, first.mppsEvents, first.storageCommitments]) {
+      expect(list.map((r) => r.id)).toEqual([...list.map((r) => r.id)].sort((a, b) => b - a));
+    }
   });
 
   it("reuses the row a press wrote even when the actor differs", async () => {

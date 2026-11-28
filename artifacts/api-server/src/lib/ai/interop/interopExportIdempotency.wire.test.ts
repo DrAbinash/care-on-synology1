@@ -19,6 +19,7 @@ function readSrc(rel: string): string {
 const SERVICE = readSrc("./interopService.ts");
 const PURE = readSrc("./interopExportIdempotency.ts");
 const QUEUE_ROUTE = readSrc("../../../routes/smartRadiology.ts");
+const INTEROP_ROUTE = readSrc("../../../routes/aiInterop.ts");
 const QUEUE_CARD = readSrc("../../../../../diagnostic-erp/src/components/smartRadiology/SmartRadiologyCards.tsx");
 
 /** One exported function's source, so a pin cannot be satisfied by a different function
@@ -108,6 +109,27 @@ describe("the operator's sentence comes from the pure module", () => {
 
   it("keeps the no-linked-study sentence a caller can still match", () => {
     expect(PURE).toContain("; no linked radiology study to enqueue DIMSE export");
+  });
+});
+
+describe("the status panel lists every read newest-first", () => {
+  const STATUS = fnBody("getInteropStatus", SERVICE);
+
+  it("orders all four reads", () => {
+    // An unordered SELECT has no guaranteed row order. Measured: the same three document
+    // rows came back as [247, 250, 249] and then [247, 249, 250] on consecutive runs.
+    expect(count(STATUS, ".orderBy(desc(")).toBe(4);
+    for (const table of ["dicomSrDocumentsTable", "encapsulatedPdfExportsTable", "mppsEventsTable", "storageCommitmentsTable"]) {
+      expect(STATUS).toContain(`.orderBy(desc(${table}.id))`);
+    }
+  });
+
+  it("orders by the unique insertion key, not by a timestamp rows can share", () => {
+    expect(STATUS).not.toMatch(/orderBy\(desc\(\w+Table\.createdAt\)\)/);
+  });
+
+  it("still hands the array to the caller untouched, so the order is the contract", () => {
+    expect(INTEROP_ROUTE).toContain("res.json(await getInteropStatus(uid))");
   });
 });
 
