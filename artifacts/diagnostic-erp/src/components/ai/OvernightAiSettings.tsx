@@ -27,6 +27,18 @@ const MODALITY_OPTIONS: Array<{ code: string; label: string; hint: string }> = [
 
 type DraftTiming = "on_arrival" | "scheduled";
 
+/** `draftYield` from GET /api/ai/overnight-diagnostics (api-server `DraftYield`). */
+type DraftYieldView = {
+  drafts: number;
+  attested: number;
+  validated: number;
+  skippedValidation: number;
+  noUsableText: number;
+  inconsistent: number;
+  verdict: string;
+  verdictLabel: string;
+};
+
 const STUDY_AGE_OPTIONS: Array<{ id: string; label: string; hint: string }> = [
   { id: "all", label: "All eligible studies", hint: "No date filter (previous default)" },
   { id: "today", label: "Today / current day", hint: "IST calendar day — not the same as last 24 hours" },
@@ -160,6 +172,8 @@ export default function OvernightAiSettings() {
   const toggle = (code: string) => {
     setSelected((prev) => (prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]));
   };
+
+  const draftYield = (diagnostics?.draftYield ?? null) as DraftYieldView | null;
 
   if (loadingPolicies || loadingSched) {
     return (
@@ -355,11 +369,25 @@ export default function OvernightAiSettings() {
             <span>Last poll: <strong className="text-foreground">{diagnostics.lastPoll ? String(diagnostics.lastPoll) : "never"}</strong></span>
             <span>Last claim: <strong className="text-foreground">{diagnostics.lastClaimedJob != null ? `#${String(diagnostics.lastClaimedJob)}` : "none"}</strong></span>
             <span>Last success: <strong className="text-foreground">{diagnostics.lastSuccessfulDraftAt ? String(diagnostics.lastSuccessfulDraftAt) : "—"}</strong></span>
+            <span data-testid="diagnostics-draft-yield">Drafts validated (24 h): <strong className={
+              !draftYield || draftYield.drafts === 0 ? "text-muted-foreground"
+                : draftYield.validated > 0 && draftYield.validated === draftYield.drafts ? "text-foreground"
+                : draftYield.validated > 0 ? "text-amber-700"
+                : "text-red-700"
+            }>{draftYield ? `${draftYield.validated}/${draftYield.drafts}` : "—"}</strong></span>
             <span>Current job: <strong className="text-foreground">{diagnostics.currentJob != null ? `#${String(diagnostics.currentJob)}` : "none"}</strong></span>
             <span>Oldest queued: <strong className="text-foreground">{diagnostics.oldestQueuedAt ? String(diagnostics.oldestQueuedAt) : "—"}</strong></span>
           </div>
           {diagnostics.lastError ? (
             <p className="text-red-700 truncate">Last error: {String(diagnostics.lastError)}</p>
+          ) : null}
+          {draftYield?.verdictLabel ? (
+            <p
+              data-testid="diagnostics-draft-yield-detail"
+              className={draftYield.verdict === "NOT_VALIDATING" || draftYield.verdict === "NOT_ATTESTED"
+                ? "text-[10px] text-red-700"
+                : "text-[10px] text-muted-foreground"}
+            >{String(draftYield.verdictLabel)}</p>
           ) : null}
           {diagnostics.workerDetail ? (
             <p className="text-[10px] text-muted-foreground">{String(diagnostics.workerDetail)}</p>
