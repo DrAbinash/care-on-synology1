@@ -721,6 +721,15 @@ describe("ops.recovery_guard — is the unattended recovery still armed?", () =>
     expect(one.status).toBe("PASS");
     expect(one.message).toMatch(/standing down/i);
 
+    // Measured 2026-11-29: a routine deploy.sh held the lock for 14 consecutive
+    // blocked ticks (70 min), because the lock covers the whole build and not
+    // just the recreate. At the old bound of 6 this tile went red for the last
+    // hour of a healthy deploy — so the measured duration is pinned here as the
+    // bug report, and the bound cannot silently drop below it again.
+    const longDeploy = await run("ops.recovery_guard", guard(tick("3", 3, 14)));
+    expect(longDeploy.status).toBe("PASS");
+    expect(longDeploy.message).toMatch(/standing down/i);
+
     // A blocked guard still ticks and still rewrites its record, so the streak
     // is the only thing that can distinguish "deploy in progress" from "stale
     // lock, guard silently disabled".
@@ -728,6 +737,7 @@ describe("ops.recovery_guard — is the unattended recovery still armed?", () =>
     expect(stuck.status).toBe("FAIL");
     expect(stuck.message).toMatch(/stale lock/i);
     expect(stuck.recommendedAction).toContain("/tmp/care-deploy.lock");
+    expect(DEFAULT_THRESHOLDS.guardLockStuckTicks).toBeGreaterThan(14);
   });
 
   it("rc=3 AND quiet is a cron problem, not a lock problem", async () => {

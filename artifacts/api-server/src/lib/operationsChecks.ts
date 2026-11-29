@@ -51,8 +51,14 @@ export interface OpsThresholds {
   /**
    * Consecutive lock-blocked ticks that stop being "a deploy is running" and
    * start being "the lock is stale and has quietly disabled the guard". Mirrors
-   * LOCK_STUCK_AFTER in recover-guard.sh (default 6 = 30 min at a 5-minute
+   * LOCK_STUCK_AFTER in recover-guard.sh (default 20 = 100 min at a 5-minute
    * interval); if that default changes, this must change with it.
+   *
+   * It used to be 6 = 30 min, which made this tile red for the last hour of any
+   * real deploy: deploy.sh holds the lock across the whole build, and the builds
+   * measured on 2026-11-29 ran 70 min and 55+ min. A light that is guaranteed
+   * red during the operation it is reporting on gets dismissed, and then it
+   * misses the stale lock it exists to catch.
    */
   guardLockStuckTicks: number;
   /**
@@ -107,7 +113,7 @@ export const DEFAULT_THRESHOLDS: OpsThresholds = {
   diskWarnFreePercent: 10,
   syncDivergenceWindowHours: 48,
   guardStaleMinutes: 15,
-  guardLockStuckTicks: 6,
+  guardLockStuckTicks: 20,
   daemonStaleMinutes: 15,
   backupFreshnessStaleMinutes: 90,
   daemonIncidentNoticeHours: 24,
