@@ -33,7 +33,7 @@ import { geminiGenerate } from "@workspace/integrations-gemini-ai";
 // The SR export queue has two doors — this route and the AI interop service — and both
 // import the same decision module so a press cannot reach two different answers about the
 // same row. Zero database imports in that file, so the route keeps its own transaction.
-import { decideQueueHandoff, queueNote, MAX_CANDIDATES_SCANNED } from "../lib/ai/interop/interopExportIdempotency";
+import { decideQueueHandoff, queueNote, retryNote, retryMissingNote, RETRY_ID_HINT, MAX_CANDIDATES_SCANNED } from "../lib/ai/interop/interopExportIdempotency";
 
 const router = Router();
 
@@ -788,12 +788,34 @@ router.post("/dicom-sr-export", async (req, res) => {
 });
 
 router.patch("/dicom-sr-export/:id/retry", async (req, res) => {
+  // The path param is the only thing between an operator's press and an UPDATE that matches
+  // nothing. Measured here before the fix: an unknown id answered **200 with an empty body**
+  // (`res.json(undefined)`), because the UPDATE simply matched 0 rows and `row` was undefined;
+  // and a non-numeric id answered **500**, because `Number("not-a-row")` is NaN and Postgres
+  // refuses an integer called NaN. A press that did nothing has to say so.
+  if (!/^\d+$/.test(req.params.id)) { res.status(400).json({ error: RETRY_ID_HINT }); return; }
   const id = Number(req.params.id);
+
+  // No advisory lock, unlike the POST door: `export_attempt_count + 1` is a row-level UPDATE,
+  // so two presses in the same tick are serialised by the row itself and count 1 then 2. That
+  // is the wanted behaviour — an attempt count is how an exporter decides to stop after N tries,
+  // so de-duplicating a retry the way an export press is de-duplicated would defeat the backoff.
   const [row] = await db.update(dicomSrExportQueueTable).set({
     exportStatus: "retrying", exportAttemptCount: sql`${dicomSrExportQueueTable.exportAttemptCount} + 1`,
     lastAttemptedAt: new Date(), updatedAt: new Date(),
   }).where(eq(dicomSrExportQueueTable.id, id)).returning();
-  res.json(row);
+
+  if (!row) { res.status(404).json({ error: retryMissingNote(id) }); return; }
+
+  // The queue row records who *created* it, and a reused press deliberately does not rewrite
+  // that (PR #1513), so without this nothing anywhere says who asked for the second send.
+  await audit(req, {
+    studyId: row.studyId,
+    action: "sr_export_retried",
+    details: { queueRowId: row.id, exportStatus: row.exportStatus, exportAttemptCount: row.exportAttemptCount },
+  });
+
+  res.json({ ...row, note: retryNote(row) });
 });
 
 export default router;
