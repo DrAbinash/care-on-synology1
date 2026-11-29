@@ -54,4 +54,30 @@ describe("normalizeAiWorkspaceDraft", () => {
     expect(draft?.findings[0]?.evidence[0]?.confidence).toBe(0.9);
     expect(draft?.provenance.modelVersion).toBe("m1");
   });
+
+  // The reason sentence is the whole point of the panel leg: without this field the
+  // panel can only say "No grounded findings." and the pipeline's named cause is lost
+  // on the reporting surface.
+  it("carries the empty-reason sentence through to the workspace draft", () => {
+    const draft = normalizeAiWorkspaceDraft({
+      draftId: 5,
+      studyInstanceUid: "uid",
+      emptyReasonLabel: "The model replied with text that could not be read as a structured draft.",
+    });
+    expect(draft?.emptyReasonLabel).toBe("The model replied with text that could not be read as a structured draft.");
+  });
+
+  it("treats a missing, non-string or whitespace-only reason as absent", () => {
+    const absent = normalizeAiWorkspaceDraft({ draftId: 6, studyInstanceUid: "uid" });
+    expect(absent?.emptyReasonLabel).toBeNull();
+    const blank = normalizeAiWorkspaceDraft({ draftId: 7, studyInstanceUid: "uid", emptyReasonLabel: "   " });
+    expect(blank?.emptyReasonLabel).toBeNull();
+    const wrong = normalizeAiWorkspaceDraft({ draftId: 8, studyInstanceUid: "uid", emptyReasonLabel: 42 });
+    expect(wrong?.emptyReasonLabel).toBeNull();
+  });
+
+  it("trims the reason so it renders as prose, not as padded text", () => {
+    const draft = normalizeAiWorkspaceDraft({ draftId: 9, studyInstanceUid: "uid", emptyReasonLabel: "  The AI provider did not answer within the timeout.  " });
+    expect(draft?.emptyReasonLabel).toBe("The AI provider did not answer within the timeout.");
+  });
 });

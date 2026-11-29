@@ -15,7 +15,8 @@ import {
   getModalityPolicies, setModalityPolicy, setOvernightModalities, saveDraftAutomation, listFeaturePolicies, setFeaturePolicy,
 } from "../lib/ai/clinicalConfigService";
 import { scheduleStudy, getAiQueueDashboard, cancelAiJob, runNightBatch, runScheduledReprocessing, runLearningAggregation, previewNightBatch, getOvernightDiagnostics, queueSelectedStudies, cancelQueuedOvernightJobs, retryOvernightJobs } from "../lib/ai/schedulerService";
-import { getLatestDraftForStudy, recordDraftFeedback } from "../lib/ai/draftService";
+import { getLatestDraftForStudy, getWorklistDraftPointer, recordDraftFeedback } from "../lib/ai/draftService";
+import { shapeWorklistAiDraftViewer } from "../lib/ai/worklistAiDraftViewer";
 
 export const aiClinicalRouter = Router();
 
@@ -71,7 +72,23 @@ aiClinicalRouter.get("/draft", async (req, res) => {
   if (!enablement.visibleToRadiologist) { res.status(204).end(); return; } // AI off for this user — show nothing
   const draft = await getLatestDraftForStudy(studyInstanceUid);
   if (!draft) { res.status(204).end(); return; }
-  res.json(draft);
+  // The draft row records THAT it is empty and never WHY — `ai_shadow_drafts` has no
+  // reason column. The reason was computed and persisted beside the study, on the
+  // worklist pointer, which this route never read: every one of the 1,626 empty drafts
+  // the clinic has stored had a named cause the reporting panel could not show.
+  // Composing through `shapeWorklistAiDraftViewer` — the same call the worklist card
+  // makes at `routes/radiology.ts:1288` — keeps one vocabulary for "why is there
+  // nothing here" on both surfaces instead of inventing a second set of sentences.
+  const shaped = shapeWorklistAiDraftViewer({
+    stored: await getWorklistDraftPointer(studyInstanceUid),
+    shadow: draft,
+  });
+  res.json({
+    ...draft,
+    // A usable draft has nothing to explain, and a stale pointer could still be holding
+    // an old label for a study that has since been re-drafted.
+    emptyReasonLabel: shaped.usable ? null : shaped.emptyReasonLabel,
+  });
 });
 
 aiClinicalRouter.post("/generate", async (req, res) => {

@@ -38,6 +38,11 @@ export interface AiWorkspaceDraft {
   measurements: Array<{ id: string; value: number; unit: string }>;
   impression: string[];
   provenance: { modelVersion: string; promptVersion: string; rulesVersion: string; degraded: boolean; createdAt: string };
+  /**
+   * Why the draft is empty, in the pipeline's own sentence — null when it is usable.
+   * `/api/ai/draft` composes it from the worklist pointer (`routes/aiClinical.ts`).
+   */
+  emptyReasonLabel: string | null;
 }
 
 /**
@@ -75,6 +80,11 @@ export function normalizeAiWorkspaceDraft(raw: unknown): AiWorkspaceDraft | null
     impression: Array.isArray(d.impression)
       ? d.impression.filter((s): s is string => typeof s === "string")
       : [],
+    // Whitespace-only is absent: the panel renders this inline, and a blank string would
+    // show an empty line that reads as a broken label rather than as no reason.
+    emptyReasonLabel: typeof d.emptyReasonLabel === "string" && d.emptyReasonLabel.trim()
+      ? d.emptyReasonLabel.trim()
+      : null,
     provenance: {
       modelVersion: provenanceRaw.modelVersion ?? "unknown",
       promptVersion: provenanceRaw.promptVersion ?? "unknown",
