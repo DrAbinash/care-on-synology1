@@ -12,21 +12,38 @@
  * It exists because the export wrote unconditionally. `exportStructuredReport` inserted
  * a `dicom_sr_documents` row and a `dicom_sr_export_queue` row on every call and never
  * looked at what was already there, so pressing the button three times on one unchanged
- * AI draft produced — measured on this repo's own schema, three sequential calls and two
- * overlapping ones:
+ * AI draft produced — measured against a scratch Postgres built from this repo's own
+ * migrations, three sequential calls and two overlapping ones:
  *
  *   3 `dicom_sr_documents` rows, 1 distinct `content_json` (ids 24/25/26, all `pending`)
  *   3 `dicom_sr_export_queue` rows, 1 distinct `measurements_json` (ids 1/2/3, all `pending`)
  *   2 overlapping presses: 2 more documents and 2 more queue rows (queue 3 → 5)
  *
- * The queue rows are the part that leaves the database. The DICOM agent drains
- * `dicom_sr_export_queue` and C-STOREs whatever it finds, so three identical pending rows
- * are three SR instances stored onto the patient's study in PACS — a duplicate that
- * cannot be taken back by a re-press, and one the ERP's own "DICOM SR Export Queue" card
- * then shows as three separate exports of one report. The document rows break the other
- * direction: `getInteropStatus` lists every row, so "3 SR documents" after three presses
- * is indistinguishable from three genuinely different exports, and nothing says which of
- * them the agent advanced.
+ * What those rows cost is narrower than this file first said, and the correction is worth
+ * keeping in the file so nobody re-inflates it. Measured 2026-11-29:
+ *
+ *   - Nothing in this repository reads `dicom_sr_export_queue`. Its only code paths are the
+ *     two writers and one read-only count of failed rows (`operationsChecks.ts:1087`), so
+ *     the "(the DIMSE worker)" hand-off that `interopService` inherited from the original
+ *     comment has no in-tree sender behind it. That is what the repo's own handbook says
+ *     outright: "DICOM SR export currently has no consumer", the queue is "an inert stub"
+ *     (`CARE_RADIOLOGY_IMPLEMENTATION_GUIDE.md:2433`), and wiring it before a consumer
+ *     exists is a named anti-pattern (`:2436`).
+ *   - Production has never had a row to lose: `dicom_sr_export_queue` and
+ *     `dicom_sr_documents` both hold 0 rows, so no SR has ever been exported from this
+ *     clinic and no duplicate has ever reached a PACS. Whether an external agent drains the
+ *     queue is not measured — with 0 rows there is nothing that could show it either way.
+ *   - The two surfaces that would show the rows are not mounted: no ERP page imports
+ *     `DicomSrExportCard`, and no ERP file calls `/api/ai/interop/*` at all. The only
+ *     presses this lane can get are the ones `POST /api/ai/interop/export-sr` is handed.
+ *
+ * So the duplication is a real defect whose harm is deferred, not absent. A queue row is the
+ * durable record of a send, and the first sender that is ever wired — here, or by a PACS
+ * integration that names a destination — will take each pending row at face value and store
+ * it once. Five rows for one unchanged report is how five SR instances get made, from a
+ * press nobody watched. `dicom_sr_documents` is the same at one remove:
+ * `GET /api/ai/interop/status` lists every row, so "5 SR documents" after five presses of one
+ * draft is indistinguishable from five genuinely different exports.
  *
  * So a press is only allowed to write when it would carry information that is not
  * already on disk:
@@ -51,6 +68,13 @@ export type SrDocCandidate = {
   /** Postgres said this row's `content_json` equals the tree about to be written. */
   contentMatches: boolean;
 };
+
+/** How many existing rows one press looks at before it decides. The scan is bounded so a
+ *  study with a long export history cannot make every press read the whole table, and
+ *  newest-first so the bound cannot hide the row the card is showing. Exported because two
+ *  doors write this queue — the AI interop service and the SR export card's own route — and
+ *  they must ask the same question the same way. */
+export const MAX_CANDIDATES_SCANNED = 50;
 
 /** A candidate row from `dicom_sr_export_queue`, newest first.
  *
@@ -148,9 +172,10 @@ export function srClause(
 }
 
 /** The sentence about the DIMSE hand-off. `exported` needs its own wording because the
- *  next action differs: that content is in PACS, and re-pushing it is the queue card's
- *  retry control (`PATCH /api/smart-radiology/dicom-sr-export/:id/retry`), not a second
- *  press of the export button. */
+ *  next action differs: that content is recorded as with PACS, and asking for it again is
+ *  the queue's retry route (`PATCH /api/smart-radiology/dicom-sr-export/:id/retry`), not a
+ *  second press of an export button. Nothing sets `exported` in this repository — see the
+ *  header — so today this branch only appears on a row something outside the ERP advanced. */
 export function queueClause(
   decision: RowDecision<QueueCandidate> | null,
   createdId: number | null,
@@ -167,6 +192,32 @@ export function queueClause(
   return decision.delivered
     ? ` and already delivered to PACS as DIMSE queue row #${id} (${exportStatus}) — retry that row to send it again`
     : ` and already queued for DIMSE export as row #${id} (${exportStatus})`;
+}
+
+/** The whole line for a press whose ONLY work was the queue — `POST /api/smart-radiology/dicom-sr-export`,
+ *  which is what the "DICOM SR Export Queue" card would send if it were mounted (it is not:
+ *  no page imports `DicomSrExportCard`, so today the door is HTTP-only). `queueClause` is a
+ *  dependent clause: the AI lane prepends its SR-document sentence to it, and this door has
+ *  no document row to hang one on, so it needs a sentence that stands alone and still leads
+ *  with the row, because that row is the only thing anyone can act on. */
+export function queueNote(
+  decision: RowDecision<QueueCandidate>,
+  createdId: number,
+): string {
+  if (decision.action === "create") {
+    const head = `Queued for DIMSE export as row #${createdId}`;
+    if (decision.reason === "target_changed") {
+      return `${head} — an earlier row carries this content for a different PACS destination, so this is a separate send`;
+    }
+    if (decision.reason === "previous_failed") {
+      return `${head} — the earlier row for this send did not export, so this is a fresh attempt`;
+    }
+    return head;
+  }
+  const { id, exportStatus } = decision.candidate;
+  return decision.delivered
+    ? `Row #${id} (${exportStatus}) is already in PACS — use its retry control to send it again; this press wrote nothing`
+    : `Row #${id} (${exportStatus}) already holds this send — this press wrote nothing`;
 }
 
 

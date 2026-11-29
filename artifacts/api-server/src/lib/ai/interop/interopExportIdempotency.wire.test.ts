@@ -38,6 +38,15 @@ function count(hay: string, needle: string): number {
 const SR = fnBody("exportStructuredReport", SERVICE);
 const FHIR = fnBody("exportFhir", SERVICE);
 
+/** The queue card's own POST handler, so a pin cannot be satisfied by the retry route
+ *  that lives three lines below it. */
+function cardPost(): string {
+  const start = QUEUE_ROUTE.indexOf('router.post("/dicom-sr-export"');
+  if (start === -1) throw new Error('router.post("/dicom-sr-export") is gone');
+  const end = QUEUE_ROUTE.indexOf("router.patch(", start);
+  return QUEUE_ROUTE.slice(start, end === -1 ? QUEUE_ROUTE.length : end);
+}
+
 describe("the reuse decision wraps the write", () => {
   it("reads and writes inside one transaction", () => {
     // Without the transaction the advisory lock is a session lock that outlives the
@@ -168,6 +177,57 @@ describe("the recovery a reuse message names exists", () => {
   it("keeps the card button that calls it", () => {
     expect(QUEUE_CARD).toContain("/api/smart-radiology/dicom-sr-export/");
     expect(QUEUE_CARD).toContain("/retry");
+  });
+});
+
+describe("the card's own press goes through the same rule", () => {
+  const CARD = cardPost();
+
+  it("contends with the AI lane on one lock key", () => {
+    // Two doors write this queue. Different key strings would let a card press and an AI
+    // export for the same study read the same empty candidate list and both insert —
+    // which is the exact race the advisory lock exists to close.
+    expect(SERVICE).toContain("care_erp_sr_export:");
+    expect(CARD).toContain("care_erp_sr_export:");
+    expect(CARD).toMatch(/hashtext\(\$\{lockKey\}\)/);
+    // A study's UID is what both keys carry, so they collide on purpose.
+    expect(CARD).toContain("radiologyStudiesTable.studyInstanceUid");
+    // A study with no UID still gets a stable key that cannot be a real DICOM UID.
+    expect(CARD).toContain("db:${studyId}");
+  });
+
+  it("locks, reads, decides, and only then writes", () => {
+    expect(CARD).toContain("db.transaction(async (tx)");
+    expect(CARD.indexOf("pg_advisory_xact_lock")).toBeLessThan(CARD.indexOf(".insert(dicomSrExportQueueTable)"));
+    expect(CARD.indexOf("decideQueueHandoff(")).toBeLessThan(CARD.indexOf(".insert(dicomSrExportQueueTable)"));
+    expect(count(CARD, ".insert(dicomSrExportQueueTable)")).toBe(1);
+  });
+
+  it("reads the same bound, newest-first, from the same module", () => {
+    // One constant in the pure module, imported by both doors: two numbers would let a
+    // press behind a long history reach a different answer than a press in the other lane.
+    expect(SERVICE).toContain('} from "./interopExportIdempotency"');
+    expect(QUEUE_ROUTE).toContain('from "../lib/ai/interop/interopExportIdempotency"');
+    expect(SERVICE).not.toMatch(/const MAX_CANDIDATES_SCANNED/);
+    expect(count(CARD, ".limit(MAX_CANDIDATES_SCANNED)")).toBe(1);
+    expect(CARD).toContain(".orderBy(desc(dicomSrExportQueueTable.id))");
+  });
+
+  it("compares the send by content and destination, with NULLs matching", () => {
+    // Every one of these columns is nullable. With `=`, a default-archive press compares
+    // NULL against NULL, gets NULL, and never matches the row it is repeating.
+    for (const col of ["pacsDestinationAeTitle", "pacsDestinationHost", "pacsDestinationPort", "measurementsJson"]) {
+      expect(CARD).toContain(`${col}} IS NOT DISTINCT FROM`);
+    }
+    expect(CARD).not.toMatch(/measurementsJson} = /);
+  });
+
+  it("answers a reuse with a different status than a write, and takes its sentence from the module", () => {
+    // 201 for a press that wrote nothing is what made the card claim a second export.
+    expect(CARD).toContain("outcome.reused ? 200 : 201");
+    expect(CARD).toContain("queueNote(decision,");
+    expect(count(CARD, "queueNote(decision,")).toBe(2);
+    expect(CARD).not.toMatch(/note:\s*`/);
   });
 });
 

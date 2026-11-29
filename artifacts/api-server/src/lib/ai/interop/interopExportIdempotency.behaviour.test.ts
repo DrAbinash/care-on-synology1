@@ -27,10 +27,10 @@ const SUITE = hasDatabaseUrl() ? describe : describe.skip;
  * lock makes two presses fired in the same tick write one row, where the measured
  * behaviour before the lock was two documents and two queue rows.
  *
- * The consequence being prevented is outside this repository: every pending
- * `dicom_sr_export_queue` row is a DICOM C-STORE the agent performs against the
- * patient's real study, so three presses of one unchanged draft stored three SR
- * instances on the record.
+ * The rows are the durable record of a send, and a send is what a DICOM C-STORE is made
+ * from. Nothing in this repository drains the queue, and production holds 0 rows in it
+ * (measured 2026-11-29), so the harm these cases prevent is one a future sender would
+ * inherit — see the header of `interopExportIdempotency.ts` for all three measurements.
  */
 
 const PIXEL =

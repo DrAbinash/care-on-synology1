@@ -25,10 +25,15 @@ import {
   smartRoutingRulesTable, studyTatMetricsTable, reportAmendmentsTable,
   dicomSrExportQueueTable, dicomStudiesTable,
   dicomStudyAuditLogTable,
+  radiologyStudiesTable,
 } from "@workspace/db/schema";
 import { eq, and, desc, sql, asc } from "drizzle-orm";
 import type { StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { geminiGenerate } from "@workspace/integrations-gemini-ai";
+// The SR export queue has two doors — this route and the AI interop service — and both
+// import the same decision module so a press cannot reach two different answers about the
+// same row. Zero database imports in that file, so the route keeps its own transaction.
+import { decideQueueHandoff, queueNote, MAX_CANDIDATES_SCANNED } from "../lib/ai/interop/interopExportIdempotency";
 
 const router = Router();
 
@@ -706,12 +711,80 @@ router.post("/dicom-sr-export", async (req, res) => {
     pacsDestinationPort: z.number().optional(),
   }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.issues }); return; }
+  const { studyId, reportDraftId, measurementsJson, pacsDestinationAeTitle, pacsDestinationHost, pacsDestinationPort } = parsed.data;
   const s = staffOf(req);
-  const [row] = await db.insert(dicomSrExportQueueTable).values({
-    ...parsed.data,
-    requestedById: s.subjectId, requestedByName: s.subjectName,
-  } as any).returning();
-  res.status(201).json(row);
+
+  // One row per press used to mean one record of a send per press, which is what a DICOM
+  // sender will act on when one is wired: nothing in this repository drains this queue today
+  // and production holds 0 rows in it, so the duplication was latent, not live.
+  // The rules are the AI interop lane's (`interopExportIdempotency`), and so is the lock
+  // key: both doors write this one queue, so a press through either door has to see the
+  // other's uncommitted row, not race it. A study with no SOP Instance UID still needs one
+  // key per study, and a DICOM UID is digits and dots only, so the `db:` form cannot be
+  // mistaken for one.
+  const [study] = await db
+    .select({ uid: radiologyStudiesTable.studyInstanceUid })
+    .from(radiologyStudiesTable)
+    .where(eq(radiologyStudiesTable.id, studyId))
+    .limit(1);
+  const lockKey = `care_erp_sr_export:${study?.uid ?? `db:${studyId}`}`;
+
+  const outcome = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+
+    // Newest first, bounded, and decided by Postgres. `IS NOT DISTINCT FROM` rather than
+    // `=`: this door's columns are all nullable, and with plain `=` a NULL destination
+    // compared against NULL yields NULL, so the default-archive press would never see the
+    // default-archive row it is repeating — which is the common case, not an edge one.
+    //
+    // Content is compared as the TEXT it is stored as. A `::jsonb` cast would be broader
+    // (whitespace and key order), but the column takes free-form operator input, and a
+    // cast raises on any row that is not valid JSON — the press would fail because of
+    // something an old row says. Same choice the AI lane's queue read makes.
+    const queued = await tx
+      .select({
+        id: dicomSrExportQueueTable.id,
+        exportStatus: dicomSrExportQueueTable.exportStatus,
+        contentMatches: sql<boolean>`${dicomSrExportQueueTable.measurementsJson} IS NOT DISTINCT FROM ${measurementsJson ?? null}`,
+        targetMatches: sql<boolean>`${dicomSrExportQueueTable.pacsDestinationAeTitle} IS NOT DISTINCT FROM ${pacsDestinationAeTitle ?? null} AND ${dicomSrExportQueueTable.pacsDestinationHost} IS NOT DISTINCT FROM ${pacsDestinationHost ?? null} AND ${dicomSrExportQueueTable.pacsDestinationPort} IS NOT DISTINCT FROM ${pacsDestinationPort ?? null}`,
+      })
+      .from(dicomSrExportQueueTable)
+      .where(eq(dicomSrExportQueueTable.studyId, studyId))
+      .orderBy(desc(dicomSrExportQueueTable.id))
+      .limit(MAX_CANDIDATES_SCANNED);
+
+    const decision = decideQueueHandoff(queued);
+    if (decision.action === "reuse") {
+      // Nothing is written, so nothing is re-attributed either: the row keeps the press
+      // that created it, including its `report_draft_id`. The send is the same content to
+      // the same destination whoever asked for it first, and rewriting provenance to name
+      // the latest clicker would make the row describe a press that added nothing.
+      const [row] = await tx
+        .select()
+        .from(dicomSrExportQueueTable)
+        .where(eq(dicomSrExportQueueTable.id, decision.candidate.id))
+        .limit(1);
+      return { reused: true, row, note: queueNote(decision, decision.candidate.id) };
+    }
+
+    const [row] = await tx
+      .insert(dicomSrExportQueueTable)
+      .values({
+        studyId, reportDraftId: reportDraftId ?? null,
+        measurementsJson: measurementsJson ?? null,
+        pacsDestinationAeTitle: pacsDestinationAeTitle ?? null,
+        pacsDestinationHost: pacsDestinationHost ?? null,
+        pacsDestinationPort: pacsDestinationPort ?? null,
+        exportStatus: "pending",
+        requestedById: s.subjectId, requestedByName: s.subjectName,
+      } as any)
+      .returning();
+    return { reused: false, row, note: queueNote(decision, row.id) };
+  });
+
+  res.status(outcome.reused ? 200 : 201).json({
+    ...outcome.row, reused: outcome.reused, note: outcome.note,
+  });
 });
 
 router.patch("/dicom-sr-export/:id/retry", async (req, res) => {
