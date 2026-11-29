@@ -1,7 +1,7 @@
 import { Router } from "express";
-import { db, clinicSettingsTable, DEFAULT_BOOKING_TIME_SLOTS_JSON } from "@workspace/db";
+import { db, clinicSettingsTable, testsTable, DEFAULT_BOOKING_TIME_SLOTS_JSON } from "@workspace/db";
 import { usersTable } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { getCached, setCached, invalidateCached, TTL } from "../lib/ttlCache";
 import {
   hasCommissionAccess,
@@ -23,6 +23,25 @@ import {
 } from "../lib/voiceReportComposer/runtimeConfig";
 
 const CLINIC_SETTINGS_CACHE_KEY = "clinic-settings:v1";
+
+/**
+ * A saved quick-select slot is only a bare test id, so discontinuing a test
+ * silently turns its chip into one the Billing Desk can never bill — POST
+ * /api/orders rejects the id with "discontinued (inactive) tests" and the desk
+ * shows only "Invalid request". Re-check the array against the catalog on save.
+ */
+async function findUnbippableQuickTestIds(value: string): Promise<number[]> {
+  const ids = (JSON.parse(value) as (number | null)[]).filter(
+    (v): v is number => typeof v === "number",
+  );
+  if (ids.length === 0) return [];
+  const rows = await db
+    .select({ id: testsTable.id, isActive: testsTable.isActive })
+    .from(testsTable)
+    .where(inArray(testsTable.id, ids));
+  const billable = new Set(rows.filter((r) => r.isActive).map((r) => r.id));
+  return ids.filter((id) => !billable.has(id));
+}
 
 const clinicSettingsRouter = Router();
 
@@ -789,7 +808,20 @@ clinicSettingsRouter.put("/", async (req, res) => {
       res.status(400).json({ error: "quickTestIds must be an array of 8 or 12 entries (positive integer test id or null)" });
       return;
     }
-    update.quickTestIds = normalizeQuickSelectIdsJson(update.quickTestIds);
+    const normalizedQuickTestIds = normalizeQuickSelectIdsJson(update.quickTestIds);
+    update.quickTestIds = normalizedQuickTestIds;
+    const unbippable = await findUnbippableQuickTestIds(normalizedQuickTestIds);
+    if (unbippable.length > 0) {
+      console.warn("[PUT /api/clinic-settings] rejected 400:", `quickTestIds reference non-billable tests: ${unbippable.join(", ")}`, "| received body keys:", Object.keys(body));
+      res.status(400).json({
+        error: "quickTestIds must name billable tests",
+        details: unbippable.map((id) => ({
+          path: ["quickTestIds"],
+          message: `Test ${id} is discontinued or no longer exists, so a quick-select chip pointing at it can never be billed.`,
+        })),
+      });
+      return;
+    }
   } else if (typeof update.quickTestIds === "undefined") {
     // If quickTestIds is undefined (which happens when tabs send only their own fields),
     // don't validate it — let it pass through so it won't be overwritten to invalid state

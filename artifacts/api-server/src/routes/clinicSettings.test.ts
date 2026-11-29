@@ -17,12 +17,20 @@ import { describe, expect, test, vi, beforeEach } from "vitest";
 
 let currentRow: Record<string, unknown>;
 let updateSetCalls: Record<string, unknown>[];
+// Rows the mocked `diagnostic_tests` catalog returns for the quick-select
+// re-validation lookup, plus how often that lookup actually ran.
+let catalogRows: { id: number; isActive: boolean }[];
+let catalogQueries: number;
 
 vi.mock("@workspace/db", () => ({
   db: {
     select: () => ({
       from: () => ({
         limit: async () => [currentRow],
+        where: async () => {
+          catalogQueries += 1;
+          return catalogRows;
+        },
       }),
     }),
     update: () => ({
@@ -42,6 +50,7 @@ vi.mock("@workspace/db", () => ({
     }),
   },
   clinicSettingsTable: { id: "id" },
+  testsTable: { id: "id", isActive: "isActive" },
 }));
 
 function getPutHandler(router: any) {
@@ -475,5 +484,122 @@ describe("PUT /api/clinic-settings — billPrintSettingsJson (clinic-wide Billin
     await handler({ body: { bookingTimeSlots: JSON.stringify(slots) } }, res);
     expect(res.statusCode).toBe(200);
     expect(updateSetCalls[0]?.bookingTimeSlots).toBe(JSON.stringify(slots));
+  });
+});
+
+/**
+ * MEASURED 2026-11-29 on production.
+ *
+ * A Billing Desk quick-select slot is stored as a bare test id, so nothing
+ * about the row says whether that test can still be billed. CBC (id 105) was
+ * discontinued while slot 1 pointed at it; the chip kept its name and price,
+ * and POST /api/orders then refused the id with
+ * "One or more testIds refer to discontinued (inactive) tests: 105" — which the
+ * desk surfaced as nothing but "Invalid request". The counter had no way to
+ * know the chip was the problem.
+ *
+ * `isValidQuickSelectIds` only checks the *shape* of the array (6/8/12 entries
+ * of int|null), so the save sailed through. These tests pin the re-validation
+ * against the catalog, and — the part that matters for the counter — that a
+ * refused save writes nothing.
+ */
+describe("PUT /api/clinic-settings — quickTestIds must name billable tests", () => {
+  let warnSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    currentRow = { id: 1, name: "Care Diagnostics" };
+    updateSetCalls = [];
+    catalogQueries = 0;
+    // Other describes in this file spy on console.warn without restoring it, so
+    // a bare spyOn here inherits their call history and "not.toHaveBeenCalled"
+    // would be measuring the wrong thing.
+    vi.restoreAllMocks();
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  // A real desk payload is a full twelve-slot array; only the named slots are set.
+  const slots = (ids: number[]) =>
+    JSON.stringify([...ids, ...Array.from({ length: 12 - ids.length }, () => null)]);
+
+  test("a legacy eight-slot array whose tests are all active is accepted and padded to 12", async () => {
+    catalogRows = [
+      { id: 408, isActive: true },
+      { id: 208, isActive: true },
+    ];
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const handler = getPutHandler(clinicSettingsRouter);
+    const res = makeRes();
+    await handler({ body: { quickTestIds: JSON.stringify([408, 208, null, null, null, null, null, null]) } }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(warnSpy).not.toHaveBeenCalled();
+    const stored = JSON.parse(String(updateSetCalls[0]?.quickTestIds));
+    expect(stored).toHaveLength(12);
+    expect(stored.slice(0, 2)).toEqual([408, 208]);
+  });
+
+  test("REGRESSION: a slot pointing at a discontinued test is refused, names it, and writes nothing", async () => {
+    catalogRows = [
+      { id: 105, isActive: false }, // CBC — discontinued 2026-11-29
+      { id: 408, isActive: true }, // CBCPACKAGE — its active replacement
+    ];
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const handler = getPutHandler(clinicSettingsRouter);
+    const res = makeRes();
+    await handler({ body: { quickTestIds: slots([105, 408]) } }, res);
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).toEqual({
+      error: "quickTestIds must name billable tests",
+      details: [
+        {
+          path: ["quickTestIds"],
+          message:
+            "Test 105 is discontinued or no longer exists, so a quick-select chip pointing at it can never be billed.",
+        },
+      ],
+    });
+    expect(updateSetCalls).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "[PUT /api/clinic-settings] rejected 400:",
+      "quickTestIds reference non-billable tests: 105",
+      "| received body keys:",
+      ["quickTestIds"]
+    );
+  });
+
+  test("a slot whose test row was deleted outright is refused the same way", async () => {
+    catalogRows = [{ id: 408, isActive: true }];
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const handler = getPutHandler(clinicSettingsRouter);
+    const res = makeRes();
+    await handler({ body: { quickTestIds: slots([105, 408]) } }, res);
+
+    expect(res.statusCode).toBe(400);
+    expect((res.body as { details: { message: string }[] }).details[0].message).toContain("Test 105");
+    expect(updateSetCalls).toEqual([]);
+  });
+
+  test("an all-empty slot array is saved without consulting the catalog", async () => {
+    catalogRows = [];
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const handler = getPutHandler(clinicSettingsRouter);
+    const res = makeRes();
+    await handler({ body: { quickTestIds: JSON.stringify(Array.from({ length: 12 }, () => null)) } }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(catalogQueries).toBe(0);
+  });
+
+  test("a tab that sends no quickTestIds is untouched by the guard", async () => {
+    catalogRows = [{ id: 105, isActive: false }];
+    const { default: clinicSettingsRouter } = await import("./clinicSettings");
+    const handler = getPutHandler(clinicSettingsRouter);
+    const res = makeRes();
+    await handler({ body: { name: "Care Diagnostics" } }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(catalogQueries).toBe(0);
+    expect(updateSetCalls[0]).not.toHaveProperty("quickTestIds");
   });
 });

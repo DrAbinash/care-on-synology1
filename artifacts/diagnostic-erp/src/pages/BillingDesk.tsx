@@ -3,6 +3,7 @@ import "@/styles/billingDeskModern.css"; // Modern Pro skin (presentation only)
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import QRCode from "qrcode";
 import { api, isQueueableBillingError } from "@/lib/fetchApi";
+import { describeValidationFailure } from "@/lib/validationDetails";
 import {
   QUICK_SELECT_GRID_CLASS,
   QUICK_SELECT_SLOT_COUNT,
@@ -1967,7 +1968,12 @@ export default function BillingDesk() {
           variant: "destructive",
         });
       } else {
-        toast({ title: err.message || "Failed to generate bill", variant: "destructive" });
+        const why = describeValidationFailure(err);
+        toast({
+          title: err.message || "Failed to generate bill",
+          ...(why ? { description: why } : {}),
+          variant: "destructive",
+        });
       }
       try {
         printPopupRef.current?.close?.();
@@ -2107,11 +2113,23 @@ export default function BillingDesk() {
       return;
     }
     const t = allTests.find((x) => x.id === id);
-    if (t) addTest(t);
-    else {
+    if (!t) {
       toast({ title: "Saved test no longer exists — please reassign" });
       setQuickPickerSlot(slotIdx);
+      return;
     }
+    // A slot stores only the test id, so discontinuing that test leaves a chip
+    // the API will refuse to bill. Refuse here, where the name is still known.
+    if (t.isActive === false) {
+      toast({
+        title: `${t.name} is discontinued`,
+        description: "This chip cannot be billed. Reassign the slot to an active test.",
+        variant: "destructive",
+      });
+      setQuickPickerSlot(slotIdx);
+      return;
+    }
+    addTest(t);
   }
 
   // ── Quick Doctor slot save (server-synced, mirrors assignQuickSlot above).
@@ -2915,22 +2933,25 @@ export default function BillingDesk() {
                   <div className={QUICK_SELECT_GRID_CLASS} data-testid="billing-quick-tests">
                     {quickTestIds.map((slot, idx) => {
                       const test = slot != null ? allTests.find((t) => t.id === slot) : null;
+                      const dead = test?.isActive === false;
                       return (
                         <div key={idx} className="relative group">
                           <button
                             type="button"
                             onClick={() => handleQuickTabClick(idx)}
                             onContextMenu={(e) => { e.preventDefault(); setQuickPickerSlot(idx); }}
-                            title={test ? test.name : "Click to assign a test to this slot"}
+                            title={dead ? `${test.name} — discontinued, cannot be billed` : test ? test.name : "Click to assign a test to this slot"}
                             className={`w-full px-2 py-1.5 rounded-md text-[11px] font-semibold border transition-all truncate ${test ? "pr-6" : ""} ${
                               test
-                                ? selectedTestIds.has(test.id)
+                                ? dead
+                                  ? "bg-amber-50 border-amber-400 text-amber-700 hover:bg-amber-100"
+                                  : selectedTestIds.has(test.id)
                                   ? "bg-emerald-50 border-emerald-300 text-emerald-700 line-through opacity-70"
                                   : "bg-teal-50 border-teal-300 text-teal-700 hover:bg-teal-100 hover:border-teal-500 shadow-sm"
                                 : "bg-[#f4f6f9] border-dashed border-[#dde3ec] text-[#94a3b8] hover:border-teal-300 hover:text-teal-600"
                             }`}
                           >
-                            {test ? test.name : `+ Slot ${idx + 1}`}
+                            {test ? (dead ? `${test.name} ⚠` : test.name) : `+ Slot ${idx + 1}`}
                           </button>
                           {test && (
                             <button
