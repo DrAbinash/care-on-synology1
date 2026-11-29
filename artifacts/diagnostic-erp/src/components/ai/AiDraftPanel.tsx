@@ -5,10 +5,16 @@
  * Report Composer Apply culture — they do NOT write the report directly.
  * Apply (Composer / staged Apply) materializes text. AI never signs.
  */
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { Bot, Check, Pencil, X, ChevronDown, ChevronUp, ShieldCheck, AlertTriangle, Image as ImageIcon } from "lucide-react";
 import { aiClient, type AiEnablement, type AiWorkspaceDraft } from "../../lib/aiClient";
 import { describeAiGenerateFailure, describeAiGenerateOutcome } from "../../lib/aiDraftGenerateOutcome";
+import {
+  ARRIVAL_POLL_MS,
+  describeArrival,
+  judgeArrival,
+  type ArrivalVerdict,
+} from "../../lib/aiDraftArrival";
 import { formatFindingForInsertion, shouldStageOnAction, type DraftAction } from "../../lib/aiDraftBinding";
 
 interface Props {
@@ -50,6 +56,25 @@ export function AiDraftPanel({
   const [handled, setHandled] = useState<Record<string, DraftAction>>({});
   /** What the last "Generate Draft with AI" press actually did, in the server's own words. */
   const [generateNote, setGenerateNote] = useState<string | null>(null);
+  /** Where the watch for that press got to. Own state, because it must outlive `generateNote`. */
+  const [arrival, setArrival] = useState<{ kind: ArrivalVerdict["kind"]; text: string } | null>(null);
+  /** A draft that landed while another one was open, held back until the radiologist asks for it. */
+  const [newerDraft, setNewerDraft] = useState<AiWorkspaceDraft | null>(null);
+  const arrivalTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * Bumped whenever a watch stops owning the panel (study switch, modality switch,
+   * unmount, re-press). A poll that answers after that is about a film nobody is
+   * looking at, and writing it would put another patient's draft on this screen.
+   */
+  const arrivalToken = useRef(0);
+
+  const stopArrivalWatch = useCallback(() => {
+    arrivalToken.current += 1;
+    if (arrivalTimer.current != null) {
+      clearTimeout(arrivalTimer.current);
+      arrivalTimer.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (preferOpen === true || variant === "rail") setOpen(true);
@@ -87,6 +112,84 @@ export function AiDraftPanel({
     // study switch or the draft it was talking about.
     setGenerateNote(null);
   }, [studyInstanceUid, draft?.draftId]);
+
+  // Arrival belongs to the film it was pressed on, so it resets on the study — and only
+  // the study — not on `draft?.draftId`: the "has arrived" line is written in the same
+  // breath as the new draft, and clearing it on that id change would delete it instantly.
+  useEffect(() => {
+    setArrival(null);
+    setNewerDraft(null);
+    return stopArrivalWatch;
+  }, [studyInstanceUid, modality, stopArrivalWatch]);
+
+  /**
+   * Follow one successful enqueue through to the draft it promised. Started only when the
+   * server said `enqueued: true`, because that is the only answer that creates an obligation.
+   */
+  const watchForDraft = (shownDraftId: number | null, jobId: number | null, uid: string) => {
+    stopArrivalWatch();
+    const token = arrivalToken.current;
+    const startedAt = Date.now();
+    let pollErrors = 0;
+    const mine = () => arrivalToken.current === token;
+    // Which sentence this press owes depends on what was on screen when it happened: "no
+    // draft yet" is a true statement about an empty panel and a false one about a panel
+    // already showing an older version.
+    const hasDraft = shownDraftId != null;
+    const say = (verdict: ArrivalVerdict) =>
+      setArrival({
+        kind: verdict.kind,
+        text: describeArrival(verdict, { jobId, waitedMs: Date.now() - startedAt, pollErrors, hasDraft }),
+      });
+
+    const tick = async () => {
+      arrivalTimer.current = null;
+      let fetched: AiWorkspaceDraft | null = null;
+      try {
+        fetched = await aiClient.getDraft(uid, modality);
+      } catch {
+        // A poll that did not reach the server is not an answer about the draft. Keep the
+        // watch running, but count it so the line cannot read as three clean checks.
+        pollErrors += 1;
+      }
+      if (!mine()) return;
+      const verdict = judgeArrival({
+        shownDraftId,
+        fetchedDraftId: fetched?.draftId ?? null,
+        elapsedMs: Date.now() - startedAt,
+      });
+      if (verdict.kind === "arrived" && fetched) {
+        // Safe to place directly: an empty panel has nothing to disturb, and a panel with no
+        // draft cannot have staged anything (`act` returns early on `!draft`).
+        setDraft(fetched);
+        setNewerDraft(null);
+        say(verdict);
+        return;
+      }
+      if (verdict.kind === "newer_version" && fetched) {
+        // Held, not applied: `handled` resets when `draft?.draftId` moves, so swapping here
+        // would quietly un-accept the findings the radiologist has already worked through.
+        setNewerDraft(fetched);
+        say(verdict);
+        return;
+      }
+      say(verdict);
+      if (verdict.kind === "expired") return;
+      arrivalTimer.current = setTimeout(() => void tick(), ARRIVAL_POLL_MS);
+    };
+
+    setArrival({ kind: "waiting", text: describeArrival({ kind: "waiting" }, { jobId, hasDraft }) });
+    arrivalTimer.current = setTimeout(() => void tick(), ARRIVAL_POLL_MS);
+  };
+
+  const showNewerDraft = () => {
+    if (!newerDraft) return;
+    const shown = newerDraft;
+    setNewerDraft(null);
+    stopArrivalWatch();
+    setArrival(null);
+    setDraft(shown);
+  };
 
   const act = async (finding: { key: string; text: string; laterality?: string }, action: DraftAction) => {
     if (!draft) return;
@@ -126,6 +229,14 @@ export function AiDraftPanel({
     if (!studyInstanceUid) return;
     setBusy(true);
     setGenerateNote(null);
+    // A second press replaces the first watch rather than stacking on it: the newest press is
+    // the promise that is live, and two pollers would each write the same one line.
+    stopArrivalWatch();
+    const tokenAtPress = arrivalToken.current;
+    const shownAtPress = draft?.draftId ?? null;
+    const uid = studyInstanceUid;
+    setArrival(null);
+    setNewerDraft(null);
     // The server answers this call with `{ enqueued, reason }` and the reason is the
     // whole story — `schedulerService.ts` refuses with "master flag off", a duplicate
     // notice, or the scheduler's own deferral text, and `routes/aiClinical.ts:82,88`
@@ -133,9 +244,16 @@ export function AiDraftPanel({
     // answer, which is what this call used to do, left the spinner stopping on a
     // study that was never queued, so a refusal and a broken button looked identical.
     // The sentence itself lives in `lib/aiDraftGenerateOutcome.ts`, where every branch
-    // is tested; this component only decides where it appears.
+    // is tested; this component only decides where it appears — and, since this leg,
+    // whether an accepted press is then followed through by `watchForDraft`.
     try {
-      setGenerateNote(describeAiGenerateOutcome(await aiClient.generate(studyInstanceUid, modality)));
+      const outcome = await aiClient.generate(studyInstanceUid, modality);
+      setGenerateNote(describeAiGenerateOutcome(outcome));
+      // Only `enqueued: true` buys a watch. A refusal has nothing arriving, and polling
+      // after one would end in "still no AI draft" on top of the real answer.
+      if (outcome?.enqueued && arrivalToken.current === tokenAtPress) {
+        watchForDraft(shownAtPress, outcome.jobId ?? null, uid);
+      }
     } catch (e) {
       setGenerateNote(describeAiGenerateFailure(e));
     } finally {
@@ -193,6 +311,33 @@ export function AiDraftPanel({
               className="mb-2 rounded bg-neutral-100 px-2 py-1.5 text-[11px] text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
             >
               {generateNote}
+            </div>
+          )}
+
+          {arrival && (
+            <div
+              data-testid="ai-draft-arrival"
+              data-arrival={arrival.kind}
+              className={`mb-2 rounded px-2 py-1.5 text-[11px] ${
+                arrival.kind === "arrived"
+                  ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+                  : arrival.kind === "newer_version"
+                    ? "border border-fuchsia-300 bg-fuchsia-50 text-fuchsia-800 dark:border-fuchsia-800 dark:bg-fuchsia-950 dark:text-fuchsia-200"
+                    : arrival.kind === "expired"
+                      ? "bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-200"
+                      : "bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
+              }`}
+            >
+              {arrival.text}
+              {newerDraft && (
+                <button
+                  data-testid="ai-draft-show-newer"
+                  onClick={showNewerDraft}
+                  className="mt-1 block w-full rounded border border-fuchsia-400 bg-white px-2 py-1 text-[11px] font-semibold text-fuchsia-800 hover:bg-fuchsia-100 dark:border-fuchsia-700 dark:bg-neutral-900 dark:text-fuchsia-200"
+                >
+                  Show the newer draft
+                </button>
+              )}
             </div>
           )}
 
