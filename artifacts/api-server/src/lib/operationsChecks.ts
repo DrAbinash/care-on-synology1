@@ -102,6 +102,25 @@ export interface OpsThresholds {
    * exists to make impossible.
    */
   deskBillFailAfterMinutes: number;
+  /**
+   * Shortest remaining life, in days, that still counts as healthy for a LAN
+   * certificate. 21 d = three of the weekly cycles this box runs, so the light
+   * goes red while the fix is still "look at the Cloudflare token" rather than
+   * "the bill desk is showing a certificate error at 08:30".
+   *
+   * Mirrors CERT_WARN_DAYS_LEFT in recover-guard.sh, which is the number that
+   * decides the guard's own log line; move them together or the tile and the
+   * cron log disagree about the same certificate.
+   */
+  certWarnDaysLeft: number;
+  /**
+   * How old the renewal job's record may be before its reassuring number stops
+   * meaning anything. The job is weekly (DSM Task Scheduler id=3, Sun 04:30 IST,
+   * measured 2026-11-29), so 240 h is that cycle plus three days for a missed
+   * Sunday — past that the record is a claim about last month and the schedule
+   * has to be treated as gone until proved otherwise.
+   */
+  certRenewStaleHours: number;
 }
 
 export const DEFAULT_THRESHOLDS: OpsThresholds = {
@@ -119,6 +138,8 @@ export const DEFAULT_THRESHOLDS: OpsThresholds = {
   daemonIncidentNoticeHours: 24,
   deskBillGraceMinutes: DEFAULT_ANNOUNCE_GRACE_MINUTES,
   deskBillFailAfterMinutes: 240,
+  certWarnDaysLeft: 21,
+  certRenewStaleHours: 240,
 };
 
 /**
@@ -353,6 +374,112 @@ export function parseBackupFreshnessState(text: string): OpsBackupFreshnessState
   return { atSeconds: Number(at), rc: Number(rc), limitHours: Number(limit), apps };
 }
 
+/** The verdicts recover-guard.sh's cert leg is allowed to write. */
+export type OpsCertStatus =
+  | "ok"
+  | "low-days"
+  | "bad-verdict"
+  | "no-verdicts"
+  | "no-record"
+  | "stale-record"
+  | "unknown-time";
+
+/** One certificate row in that record. */
+export interface OpsCertName {
+  /** The renewal job's own installed-vs-served comparison for this name. */
+  verdict: "OK" | "FAIL";
+  /**
+   * Days left as the job measured them. Null is its `unknown`, which it writes
+   * when its own TLS handshake returned no certificate at all — the absence of
+   * the fact, never a zero.
+   */
+  daysLeft: number | null;
+}
+
+export interface OpsCertFreshnessState {
+  /** When the guard leg wrote this record. */
+  atSeconds: number;
+  /** The leg's own one-word summary, kept for cross-checking the rows below. */
+  status: OpsCertStatus;
+  renewAtSeconds: number | null;
+  /** `record` = the timestamp inside the file, `mtime` = the filesystem's claim. */
+  renewAtSource: "record" | "mtime" | "unknown";
+  /** Hours between the renewal cycle and this record. Null = not establishable. */
+  renewAgeHours: number | null;
+  /** Keyed by the FQDN the renewal job scored, not by a list written here. */
+  names: Record<string, OpsCertName>;
+  namesCount: number;
+  badCount: number;
+}
+
+/**
+ * The `key=value` record recover-guard.sh renames into the deploy-log directory
+ * every tick, derived from the renewal job's own verdict file.
+ *
+ * Strict in the same way as parseGuardState and parseDaemonState, on three
+ * things: `at`, `status`, and the `names`/`bad` tallies agreeing with the rows
+ * they summarise. A file that carries a status word this script never writes, or
+ * that claims three names while naming two, is not this record — and a light that
+ * guessed in that case would be reporting the instrument rather than the clinic.
+ *
+ * The names are read from the file rather than matched against a fixed list, so
+ * adding a fourth hostname to the renewal job needs no change here; the price is
+ * that a name silently REMOVED from that job cannot be caught by this file alone.
+ * The PASS message therefore lists what it saw, so the omission stays visible.
+ */
+export function parseCertFreshnessState(text: string): OpsCertFreshnessState | null {
+  const fields = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) fields.set(line.slice(0, eq), line.slice(eq + 1));
+  }
+
+  const at = fields.get("at");
+  if (at === undefined || !/^\d+$/.test(at) || Number(at) <= 0) return null;
+  const STATUS_WORDS = ["ok", "low-days", "bad-verdict", "no-verdicts", "no-record", "stale-record", "unknown-time"] as const;
+  const status = fields.get("status");
+  if (status === undefined || !(STATUS_WORDS as readonly string[]).includes(status)) return null;
+
+  const src = fields.get("renew_at_src");
+  if (src !== undefined && src !== "record" && src !== "mtime" && src !== "unknown") return null;
+  const renewAtRaw = fields.get("renew_at");
+  // Same convention as the daemon probe's `ev_at=0`: zero is the leg's own word
+  // for "no timestamp", and reading it as an instant would date a renewal to 1970.
+  const renewAtSeconds = renewAtRaw && /^\d+$/.test(renewAtRaw) && Number(renewAtRaw) > 0 ? Number(renewAtRaw) : null;
+  const ageRaw = fields.get("renew_age_h");
+  const renewAgeHours = ageRaw && /^\d+$/.test(ageRaw) ? Number(ageRaw) : null;
+
+  const names: Record<string, OpsCertName> = {};
+  for (const [key, value] of fields) {
+    if (!key.endsWith("_verdict")) continue;
+    if (value !== "OK" && value !== "FAIL") return null;
+    const host = key.slice(0, -"_verdict".length);
+    if (!host) return null;
+    const daysRaw = fields.get(`${host}_days_left`);
+    const daysLeft = daysRaw !== undefined && /^-?\d+$/.test(daysRaw) ? Number(daysRaw) : null;
+    names[host] = { verdict: value, daysLeft };
+  }
+
+  // The tally fields must agree with the rows, or the record was assembled by
+  // something other than this leg.
+  const namesCount = Number(fields.get("names") ?? "-1");
+  const badCount = Number(fields.get("bad") ?? "-1");
+  const computedBad = Object.values(names).filter((n) => n.verdict === "FAIL" || n.daysLeft === null).length;
+  if (!Number.isInteger(namesCount) || namesCount !== Object.keys(names).length) return null;
+  if (!Number.isInteger(badCount) || badCount !== computedBad) return null;
+
+  return {
+    atSeconds: Number(at),
+    status: status as OpsCertStatus,
+    renewAtSeconds,
+    renewAtSource: (src ?? "unknown") as OpsCertFreshnessState["renewAtSource"],
+    renewAgeHours,
+    names,
+    namesCount,
+    badCount,
+  };
+}
+
 export interface OpsCtx {
   now: Date;
   mode: "server" | "cli";
@@ -410,6 +537,15 @@ export interface OpsCtx {
    * container rather than a deleted schedule; the check's wording says which.
    */
   backupFreshness: (() => OpsBackupFreshnessState | null) | null;
+  /**
+   * Reads the recovery guard's certificate-freshness record, or null when this
+   * host has no mounted deploy-log directory at all (local dev, CI) — SKIPPED,
+   * not an alarm. This one is the only light on the page about the LAN HTTPS path
+   * the desks are pinned to, and that path has no fallback: a pinned PC with an
+   * expired certificate gets a hard TLS error rather than quietly reaching the
+   * tunnel, so an unreadable record here cannot be treated as a non-event.
+   */
+  certFreshness: (() => OpsCertFreshnessState | null) | null;
   thresholds: OpsThresholds;
 }
 
@@ -1681,6 +1817,145 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
         default:
           return { status: "UNKNOWN", message: `guard last ticked ${humanAge(ageMinutes)} ago with unexpected rc=${s.rc}`, metadata };
       }
+    },
+  },
+
+  // ── LAN CERTIFICATE EXPIRY (the guard's own leg; still section H) ──────────
+  // WHY THIS LIGHT EXISTS WHEN A RENEWAL JOB ALREADY RUNS WEEKLY
+  // The renewal writes a verdict file whose verdict is OK or FAIL, and FAIL only
+  // means "nginx is not serving the file on disk". `want` is read from the copied
+  // certificate and `got` from a live handshake, so if the Cloudflare token dies
+  // then acme.sh renews nothing, the copy step copies the SAME old certificate,
+  // installed still equals served, and the record reads
+  // hope.caredeoghar.com=OK(4 d) — a green word over a cert four days from
+  // expiry. Nothing on the page read the number in the brackets, and nothing read
+  // the age of the file it was written in. This light reads both.
+  //
+  // WHY THE PIN MAKES THIS WORSE THAN A NORMAL EXPIRY
+  // The desk PCs resolve these names to the NAS through their own hosts file, so
+  // a dead certificate here is not a redirect or a slow fallback — it is a hard
+  // TLS error on a machine that can no longer find the tunnel. That is why this
+  // light FAILs on a number rather than warning on a word.
+  {
+    id: "ops.cert_freshness", name: "LAN certificate expiry", category: "storage_backup", required: false,
+    run: async (ctx) => {
+      if (!ctx.certFreshness) {
+        return { status: "SKIPPED", message: "no cert-freshness record directory on this host (this light is for the NAS deploy)" };
+      }
+      const s = ctx.certFreshness();
+      if (!s) {
+        return {
+          status: "UNKNOWN",
+          message: "the deploy-log directory is mounted but holds no readable cert-freshness record — the recover-guard.sh on this box predates this leg, or its cert block could not write",
+          recommendedAction: "As root on the NAS: ls -l /volume1/docker/care-deploy-logs/cert-freshness-state /volume1/docker/hope-lan/last-renew-status.txt, then git -C /volume1/docker/care-erp-github/care-on-synology1 log --oneline -1 -- recover-guard.sh. The guard cron runs a SYMLINK into that checkout, so a branch that was never fetched simply has no cert leg to run.",
+        };
+      }
+      const nowS = Math.round(ctx.now.getTime() / 1000);
+      const legAgeMinutes = Math.max(0, Math.round((nowS - s.atSeconds) / 60));
+      const entries = Object.entries(s.names);
+      const numeric = entries.map(([, v]) => v.daysLeft).filter((d): d is number => d !== null);
+      const shortest = numeric.length ? Math.min(...numeric) : null;
+      const badNames = entries.filter(([, v]) => v.verdict === "FAIL" || v.daysLeft === null);
+      const lowNames = entries.filter(([, v]) => v.daysLeft !== null && v.daysLeft < ctx.thresholds.certWarnDaysLeft);
+      const show = (list: Array<[string, OpsCertName]>) =>
+        list.map(([h, v]) => `${h}=${v.verdict === "FAIL" ? "FAIL" : "OK"}(${v.daysLeft ?? "unknown"} d)`).join(", ");
+      const metadata = {
+        legAgeMinutes,
+        legStatus: s.status,
+        renewAgeHours: s.renewAgeHours,
+        renewAtSource: s.renewAtSource,
+        shortestDaysLeft: shortest,
+        warnDaysLeft: ctx.thresholds.certWarnDaysLeft,
+        staleHours: ctx.thresholds.certRenewStaleHours,
+        names: Object.fromEntries(entries.map(([h, v]) => [h, `${v.verdict}:${v.daysLeft ?? "unknown"}`])),
+      };
+
+      // The leg lives inside the guard's own 5-minute tick, so it goes quiet for
+      // exactly the reason the guard light already reports. UNKNOWN rather than
+      // FAIL here: two reds for one dead crontab line makes one outage look like
+      // two faults, and a stale cert number must never be shown as a current one.
+      if (legAgeMinutes > ctx.thresholds.guardStaleMinutes) {
+        return {
+          status: "UNKNOWN",
+          message: `the cert leg has not written a record in ${humanAge(legAgeMinutes)}, so the expiry number it last stored is from ${humanAge(legAgeMinutes)} ago rather than from now — the recovery guard's own crontab entry is the thing that died`,
+          recommendedAction: "As root on the NAS: grep recover-guard /etc/crontab, re-add the */5 line, then synosystemctl restart crond. DSM rewrites /etc/crontab whenever a Task Scheduler job is saved, which is how this entry has gone missing twice already.",
+          metadata,
+        };
+      }
+
+      if (entries.length === 0) {
+        return {
+          status: "FAIL",
+          message: s.status === "no-record"
+            ? "the renewal job has never written its verdict file, so nothing on this box proves any LAN certificate is still valid — the hope-lan directory is there and the record is not"
+            : "the renewal record exists but scores no certificate, which means the job wrote its app-answer rows and never finished the installed-versus-served comparison for any name — the certificate question is unanswered, not answered well",
+          recommendedAction: "As root on the NAS: synoschedtask --get id=3, then tail -40 /volume1/docker/hope-lan/renew.log. To run the cycle now: synoschedtask --run id=3 check_time=0 check_status=0 — without those two flags the command returns 0 and does nothing, which is how a dead schedule stays invisible for a month.",
+          metadata,
+        };
+      }
+
+      // A FAIL row is a different fault from a short life, and it is the more
+      // urgent one: the renewal may have succeeded perfectly into the file while
+      // DSM keeps serving the old certificate from the store nobody rewrote.
+      //
+      // The sentence is built from which kind of bad row this is, because they
+      // need opposite answers. `FAIL` means the job compared two certificates and
+      // they differed; an `unknown` life means its own handshake got nothing back,
+      // which is nginx not answering for that name rather than a stale install.
+      // Saying "serves something other than the file on disk" over the second
+      // shape would send him to the certificate stores to fix a listener.
+      if (badNames.length) {
+        const unserved = badNames.filter(([, v]) => v.verdict === "FAIL").map(([h]) => h);
+        const unmeasured = badNames.filter(([, v]) => v.daysLeft === null).map(([h]) => h);
+        const fault = [
+          unserved.length
+            ? `what nginx serves for ${unserved.join(", ")} is not what is on disk`
+            : "",
+          unmeasured.length
+            ? `${unmeasured.join(", ")} gave the job's own handshake no certificate, so it has no measurable life here at all`
+            : "",
+        ].filter(Boolean).join("; ");
+        return {
+          status: "FAIL",
+          message: `${show(badNames)} — ${fault}${shortest === null ? "" : ` (the shortest measurable life elsewhere is ${shortest} d)`}, so the desk is trusting a certificate this box cannot prove`,
+          recommendedAction: "DSM keeps a reverse-proxy certificate in TWO stores that must both be rewritten; getting this box's identifiers without guessing: grep -n 'SRV=\\|ARC=\\|U=' /volume1/docker/hope-lan/renew-certs.sh, compare the served date with echo | openssl s_client -connect 127.0.0.1:443 -servername <name> 2>/dev/null | openssl x509 -noout -enddate, then re-run the whole job rather than the install by hand: synoschedtask --run id=3 check_time=0 check_status=0. A `unknown d` row instead means its own handshake returned nothing at all, which is nginx not serving that name, not a certificate problem.",
+          metadata,
+        };
+      }
+
+      if (lowNames.length) {
+        return {
+          status: "FAIL",
+          message: `${show(lowNames)} — under the ${ctx.thresholds.certWarnDaysLeft} d bound, which is three of this box's weekly renewal cycles, so renewals have been silently not happening. A pinned desk does not fall back when this expires: it stops loading, with a certificate error`,
+          recommendedAction: "As root on the NAS: sh /volume1/docker/hope-lan/renew-certs.sh && cat /volume1/docker/hope-lan/last-renew-status.txt — that script issues, installs into both DSM stores and reloads nginx, so running it whole is the fix rather than acme.sh alone. If the days do not move, the token in /volume1/docker/hope-lan/.cf-token is the thing that died: test it against the Cloudflare API before touching acme.sh, and never print its contents.",
+          metadata,
+        };
+      }
+
+      // The numbers are fine and the evidence is old: this is the shape where a
+      // deleted schedule reads as a healthy clinic for exactly 10 more days.
+      if (s.renewAgeHours === null) {
+        return {
+          status: "WARNING",
+          message: `${show(entries)} all clear, but the record carries no usable timestamp (source: ${s.renewAtSource}), so nothing here proves when the renewal last ran`,
+          recommendedAction: "As root on the NAS: head -1 /volume1/docker/hope-lan/last-renew-status.txt — the leading stamp is what this light reads, and ls -l shows whether the file itself has a sane mtime.",
+          metadata,
+        };
+      }
+      if (s.renewAgeHours > ctx.thresholds.certRenewStaleHours) {
+        return {
+          status: "FAIL",
+          message: `every certificate in the record looks fine (${show(entries)}) but the renewal job last finished ${humanAge(Math.round(s.renewAgeHours * 60))} ago, past its own weekly cycle plus slack — a schedule that stopped cannot renew a certificate that has not expired yet, and this number is a claim about the past`,
+          recommendedAction: "As root on the NAS: synoschedtask --get id=3 (read Next Trigger — a past one with no new record is the proof), then synoschedtask --run id=3 check_time=0 check_status=0 to force a cycle. Plain --run id=3 answers rc=0 and skips the job.",
+          metadata,
+        };
+      }
+
+      return {
+        status: "PASS",
+        message: `${entries.length} LAN certificate(s) clear the ${ctx.thresholds.certWarnDaysLeft} d bound — ${show(entries)}, shortest ${shortest} d, measured ${humanAge(Math.round((s.renewAgeHours ?? 0) * 60))} ago by the renewal job`,
+        metadata,
+      };
     },
   },
 ];
