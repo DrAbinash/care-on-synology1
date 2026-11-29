@@ -1154,3 +1154,103 @@ that is on **Backup & Replication**, set in Settings → Clinic Info → Backup 
 0: absence is not freshness.
 
 
+
+
+## 18. `recover-guard.sh`'s cert leg — what the "LAN Certs" light reads
+
+The renewal job has written its own verdict file every Sunday since the LAN path
+went up, and nothing read it. Worse, its `OK` does not mean what it looks like:
+`ok` there is a string comparison between the certificate **installed** in DSM and
+the one a live handshake **served**, and it never reads `acme.sh`'s exit code. If
+the Cloudflare token dies, `--renew` changes nothing, the copy step copies the same
+old certificate, installed still equals served, and the record keeps reading:
+
+```
+/volume1/docker/hope-lan/last-renew-status.txt:2026-11-28T23:00:20Z hope.caredeoghar.com=OK(89 d) ohif.caredeoghar.com=OK(89 d) caredeoghar.com=OK(89 d) hope.caredeoghar.com=200 caredeoghar.com=200
+```
+
+Verbatim from the box on 2026-11-29. The only signal in that line is the number in
+brackets, and it is the difference between a quiet morning and three counter PCs
+showing a hard TLS error — a pinned `hosts` entry has no fallback address to
+degrade to.
+
+So every 5-minute tick — and **before** the guard's own disarm gate, because a
+certificate does not stop expiring because the guard is disarmed — the leg parses
+that file and renames a summary into the same directory §16 and §17 already use,
+which `care-api` already mounts read-only. No compose change, no new secret, no
+socket in the container, and `rc` is never touched: this block reads two files and
+writes one record.
+
+```
+at=1795975220
+status=ok
+record=/volume1/docker/hope-lan/last-renew-status.txt
+renew_at=1795906820
+renew_at_src=record
+renew_age_h=19
+names=3
+bad=0
+min_days_left=89
+hope.caredeoghar.com_verdict=OK
+hope.caredeoghar.com_days_left=89
+ohif.caredeoghar.com_verdict=OK
+ohif.caredeoghar.com_days_left=89
+caredeoghar.com_verdict=OK
+caredeoghar.com_days_left=89
+```
+
+`renew_at_src` is `record` when the leg could read the UTC stamp inside the file —
+which it prefers, because an `mtime` moves if the file is ever copied — and
+`mtime` when it had to fall back to the filesystem. `unknown` means neither worked,
+and the light then says so instead of dating the renewal to 1970.
+
+| record | light | why |
+|---|---|---|
+| no `hope-lan` directory, so no record file | grey **SKIPPED** | a dev box never had the LAN certificate job |
+| directory mounted, no parsable record | amber **UNKNOWN** | the guard here predates the leg, or its cert block could not write |
+| the guard's own tick older than 15 min | amber **UNKNOWN** | the same dead crontab the Auto-Recovery light is already red for — deliberately not a second red for one fault |
+| any name under 21 d | red **FAIL** | three of this box's weekly cycles have now failed; the fix is the token, not the certificate |
+| a `FAIL` row | red **FAIL** | nginx serves something other than the file on disk — the two-store trap |
+| a row with `unknown` days | red **FAIL** | its own handshake returned nothing, which is a listener that does not answer, not an expiry |
+| every name clear but `renew_age_h` over 240 h | red **FAIL** | 89 days is a claim about a certificate measured last month; a schedule that stopped cannot renew |
+| names clear, timed inside this cycle | green **PASS** | lists the names it saw and the shortest, so an omission stays visible |
+
+The two numbers the light judges are configurable in one place each and mirrored in
+the other: `CERT_WARN_DAYS_LEFT` / `CERT_RECORD_STALE_HOURS` in this script,
+`certWarnDaysLeft` / `certRenewStaleHours` in `DEFAULT_THRESHOLDS`. 21 d is three
+weekly cycles against a 90-day certificate, and 240 h is the weekly cycle plus
+three days of slack for a missed Sunday.
+
+**Check it by hand**, as `abinash` on the NAS:
+
+```sh
+cat /volume1/docker/care-deploy-logs/cert-freshness-state
+cat /volume1/docker/hope-lan/last-renew-status.txt
+tail -40 /volume1/docker/hope-lan/renew.log
+sudo synoschedtask --get id=3
+```
+
+`synoschedtask --get id=3` is the proof the schedule is alive at all: read **Next
+Trigger**, because a past one with no new record is exactly the failure the
+staleness row above catches. To run a cycle now:
+
+```sh
+sudo synoschedtask --run id=3 check_time=0 check_status=0
+```
+
+Without those two flags the command answers 0 and skips the job, which is how a
+dead schedule survived a month of confident hand-checking. To renew one name
+directly, the command the panel prints is the one this box uses:
+
+```sh
+sh /volume1/docker/care-pacs/acme-host/acme.sh --home /volume1/docker/hope-lan/acme.sh --renew -d <name> --ecc --force
+/usr/syno/bin/synosystemctl reload --no-block nginx
+```
+
+**Honest limit.** This leg can only speak about the names the renewal job scored,
+so a hostname quietly removed from `renew-certs.sh` leaves no row here and no
+alarm — that is what the PASS message's explicit list is for. It proves the job
+believed installed==served at `renew_at`, and the days left at that instant; it
+does not re-verify DSM's stores itself. And it never renews anything: swapping the
+TLS material every desk PC is pinned to does not belong inside a root cron whose
+other job is restarting containers.

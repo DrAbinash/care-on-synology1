@@ -19,10 +19,12 @@ import {
   parseGuardState,
   parseDaemonState,
   parseBackupFreshnessState,
+  parseCertFreshnessState,
   type OpsCtx,
   type OpsGuardState,
   type OpsDaemonState,
   type OpsBackupFreshnessState,
+  type OpsCertFreshnessState,
   type ProbeFn,
   type ProbeResult,
   type QueryFn,
@@ -274,6 +276,33 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
       }
     : null;
 
+  // The recovery guard's cert-freshness leg, through the SAME read-only bind as
+  // the three records above, so this too ships without a docker-compose.yml
+  // change. Its producer is the guard's own root cron tick, which is the point:
+  // the renewal job's verdict file is a self-report ("installed equals served")
+  // that stays green over a certificate nobody renewed, so the number that
+  // matters is read out of it by something that is not that job.
+  // Separate directory test again, for the same reason as the lights above — a
+  // host with no cert leg configured must say SKIPPED, not borrow the guard's
+  // answer about a file it has never written.
+  const certFreshnessFile =
+    env.CARE_CERT_FRESHNESS_STATE || "/volume1/docker/care-deploy-logs/cert-freshness-state";
+  let certFreshnessDirPresent = false;
+  try {
+    certFreshnessDirPresent = statSync(dirname(certFreshnessFile)).isDirectory();
+  } catch {
+    certFreshnessDirPresent = false;
+  }
+  const certFreshness = certFreshnessDirPresent
+    ? (): OpsCertFreshnessState | null => {
+        try {
+          return parseCertFreshnessState(readFileSync(certFreshnessFile, "utf8"));
+        } catch {
+          return null;
+        }
+      }
+    : null;
+
   return {
     now: input.now,
     mode: input.mode,
@@ -301,6 +330,7 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
     guardState,
     daemonState,
     backupFreshness,
+    certFreshness,
     thresholds: DEFAULT_THRESHOLDS,
   };
 }

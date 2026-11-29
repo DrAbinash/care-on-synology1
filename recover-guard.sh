@@ -257,6 +257,203 @@ catch_dockerd_journal() {
 }
 catch_dockerd_journal
 
+# ── the LAN certificates' own expiry, read from the renewal job's record ─────
+# WHY THIS LEG EXISTS WHEN A RENEWAL JOB ALREADY RUNS
+# The renewal writes a verdict file, and its verdict is OK/FAIL — but FAIL means
+# only "what nginx serves is not what is on disk". Look at how it is produced:
+# `want` comes from the copied file, `got` from a live handshake, and `ok` is
+# their string equality. If the Cloudflare token dies, acme.sh --renew changes
+# nothing, the copy step copies the SAME old certificate, and installed still
+# equals served, so the record reads hope.caredeoghar.com=OK(4 d) and every
+# human who has ever looked at it saw OK. The number in the brackets is the
+# whole signal and nothing was reading it. Measured 2026-11-29 on the live
+# record: three names, all OK, all 89 d, written 2026-11-29 04:30 IST by the
+# weekly DSM task — which is also the proof that the only thing between this
+# clinic and an expired LAN certificate is a number nobody reads.
+#
+# WHY IT ALSO TIMES THE RECORD
+# A record that says 89 d but is 60 days old is a claim about April. The job can
+# stop without any light knowing: DSM rewrites /etc/crontab when a Task Scheduler
+# entry is saved, and this same family already lost its guard that way twice. So
+# the record's own age is a second, independent fact, and it is the one that
+# catches a schedule that is simply gone.
+#
+# WHY THIS IS READ-ONLY AND CANNOT CHANGE rc
+# Renewing a certificate is a mutation of the TLS material every desk PC is
+# pinned to; doing it from a 5-minute root cron that also restarts containers
+# would make an unattended cert swap a side effect of a database outage. So this
+# block reads two files, writes one record, and never touches rc. A dead cert is
+# a morning's work with a paste-ready command; it is not something to fix at 02:00
+# while the daemon is also down.
+#
+# WHY IT RUNS BEFORE THE DISARM GATE
+# The disarm block below exits 0 and stops the tick when the last recovery
+# FAILED. That stop is about container restarts, and a certificate does not stop
+# expiring because the guard is disarmed — the worst case of these two faults
+# landing together is exactly the one where the guard has been off for a week and
+# the cert is quietly at 3 d. Same reasoning as the journal dump above it.
+CERT_DIR="${CERT_DIR:-/volume1/docker/hope-lan}"
+RENEW_STATUS="${RENEW_STATUS:-$CERT_DIR/last-renew-status.txt}"
+CERT_STATE="${CERT_STATE:-$GUARD_DIR/cert-freshness-state}"
+# 21 d = three of the weekly cycles this box actually runs. The certificate
+# itself lasts 90 d, so this is not "it expires soon" so much as "three renewal
+# attempts have now failed and a person has to look at the token."
+CERT_WARN_DAYS_LEFT="${CERT_WARN_DAYS_LEFT:-21}"
+# 240 h = the weekly cycle plus 3 days of slack for a missed Sunday.
+CERT_RECORD_STALE_HOURS="${CERT_RECORD_STALE_HOURS:-240}"
+
+# One "name verdict days" row per certificate the renewal record scored.
+#
+# Field-split rather than a key=value map, and that is the load-bearing detail:
+# the record writes the SAME name twice — hope.caredeoghar.com=OK(89 d) for the
+# certificate and hope.caredeoghar.com=200 for the app answering through it — so
+# a map keyed on the name takes whichever one it sees last and reports an HTTP
+# status as an expiry verdict. Splitting on spaces keeps them apart because only
+# the certificate token carries "=OK(" or "=FAIL(".
+#
+# It also fixes the trap the three names would otherwise set: caredeoghar.com is
+# a suffix of hope.caredeoghar.com, so any substring search for the apex name
+# finds the hope row first and would grade the wrong certificate. Whole-field
+# comparison cannot make that mistake.
+cert_rows() {
+  awk '
+    {
+      for (f = 1; f <= NF; f++) {
+        t = $f
+        if (t !~ /=OK\(/ && t !~ /=FAIL\(/) continue
+        eq = index(t, "=")
+        if (eq < 2) continue
+        name = substr(t, 1, eq - 1)
+        verdict = (index(t, "=OK(") > 0) ? "OK" : "FAIL"
+        n = t
+        sub(/^.*=\(/, "", n)
+        gsub(/[^0-9-]/, "", n)
+        print name, verdict, (n == "" ? "unknown" : n)
+      }
+    }
+  ' "$RENEW_STATUS" 2>/dev/null
+}
+
+catch_cert_freshness() {
+  if [ ! -d "$CERT_DIR" ]; then
+    # No hope-lan directory means this host never had the LAN certificate job,
+    # which is a developer box or a fresh install — NOT an expired cert. Write
+    # nothing, so the panel light says SKIPPED instead of inventing an alarm.
+    return 0
+  fi
+  now="$(date +%s)"
+  rows=""
+  [ -f "$RENEW_STATUS" ] && rows="$(cert_rows)"
+
+  # Read the last tick's verdict BEFORE this one replaces the file: "it went back
+  # to ok" and "it has been ok for a fortnight" are the same silence otherwise,
+  # and only the first one is worth a log line.
+  was=""
+  [ -f "$CERT_STATE" ] && was="$(sed -n 's/^status=//p' "$CERT_STATE" 2>/dev/null | head -1)"
+
+  names="0"
+  bad="0"
+  min_days="unknown"
+  if [ -n "$rows" ]; then
+    # One pass answers all three questions the light asks: how many names were
+    # scored, how many of them are unusable (FAIL, or the `unknown` days the
+    # record writes when its own openssl handshake returned nothing), and the
+    # shortest life among the ones that do carry a number.
+    set -- $(printf '%s\n' "$rows" | awk '
+      { n++
+        if ($2 == "FAIL" || $3 == "unknown") b++
+        if ($3 != "unknown" && (min == "" || $3 + 0 < min + 0)) min = $3 }
+      END { printf "%d %d %s\n", n, b + 0, (min == "" ? "unknown" : min) }')
+    names="${1:-0}"
+    bad="${2:-0}"
+    min_days="${3:-unknown}"
+  fi
+
+  # The record's own claim about when its cycle finished, because mtime moves if
+  # the file is ever copied and this number is the difference between "the job
+  # ran" and "the job exists". `date -d` is GNU and is proven on this box by the
+  # renewal script itself, which could not compute days_left without it; when it
+  # refuses, fall back to mtime and SAY which was used, so a reader is never
+  # shown an age whose source they cannot tell.
+  renew_iso="$(awk '
+    { for (f = 1; f <= NF; f++)
+        if (match($f, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z/)) {
+          print substr($f, RSTART, RLENGTH); exit } }
+  ' "$RENEW_STATUS" 2>/dev/null)"
+  renew_at=""
+  renew_src="unknown"
+  if [ -n "$renew_iso" ]; then
+    renew_at="$(date -d "$renew_iso" +%s 2>/dev/null || true)"
+    [ -n "$renew_at" ] && renew_src="record"
+  fi
+  if [ -z "$renew_at" ]; then
+    renew_at="$(stat -c %Y "$RENEW_STATUS" 2>/dev/null | head -1)"
+    [ -n "$renew_at" ] && renew_src="mtime"
+  fi
+  case "$renew_at" in ''|*[!0-9]*) renew_at="" ;; esac
+
+  age_h="unknown"
+  [ -n "$renew_at" ] && age_h=$(( (now - renew_at + 3599) / 3600 ))
+  # A record stamped in the future is a clock fault, not a fresh sample, and a
+  # negative age would read as the freshest evidence on the page.
+  [ "$age_h" != "unknown" ] && [ "$age_h" -lt 0 ] && age_h=0
+
+  # One ordered pick, so a single word tells an operator which shape of file this
+  # is — and no fault can hide behind another. The missing/broken record comes
+  # first because there is no such thing as a healthy expiry number in a record
+  # that was never written or names no certificate. `unknown-time` is its own
+  # case: a record whose age cannot be established cannot be called fresh.
+  #
+  # The panel does not trust this word for its verdict; it recomputes from the
+  # facts below, which is the same division the daemon probe uses with `ping`.
+  status="ok"
+  if [ ! -f "$RENEW_STATUS" ]; then
+    status="no-record"
+  elif [ "$names" = "0" ]; then
+    status="no-verdicts"
+  elif [ "$bad" != "0" ]; then
+    status="bad-verdict"
+  elif [ "$min_days" != "unknown" ] && [ "$min_days" -lt "$CERT_WARN_DAYS_LEFT" ]; then
+    status="low-days"
+  elif [ "$age_h" = "unknown" ]; then
+    status="unknown-time"
+  elif [ "$age_h" -gt "$CERT_RECORD_STALE_HOURS" ]; then
+    status="stale-record"
+  fi
+
+  TMP="${CERT_STATE}.tmp.$$"
+  {
+    printf 'at=%s\n' "$now"
+    printf 'status=%s\n' "$status"
+    printf 'record=%s\n' "$RENEW_STATUS"
+    printf 'renew_at=%s\n' "${renew_at:-0}"
+    printf 'renew_at_src=%s\n' "$renew_src"
+    printf 'renew_age_h=%s\n' "$age_h"
+    printf 'names=%s\n' "$names"
+    printf 'bad=%s\n' "$bad"
+    printf 'min_days_left=%s\n' "$min_days"
+    printf '%s\n' "$rows" | awk 'NF == 3 { printf "%s_verdict=%s\n%s_days_left=%s\n", $1, $2, $1, $3 }'
+  } > "$TMP" 2>/dev/null
+  if [ -s "$TMP" ] && mv -f "$TMP" "$CERT_STATE" 2>/dev/null; then
+    :
+  else
+    rm -f "$TMP" 2>/dev/null
+    log "CERT — cannot write $CERT_STATE, so the panel keeps its last verdict."
+  fi
+
+  # Loud only when something is wrong, plus once on the way back to ok: 288
+  # identical healthy lines a day is how a log stops being read. `was` came from
+  # the file before this tick replaced it, so a recovery is announced exactly
+  # once instead of never.
+  if [ "$status" != "ok" ]; then
+    log "CERT — $status: shortest life ${min_days} d across $names name(s), record ${age_h} h old (source: $renew_src). A FAIL row means nginx serves something other than the file on disk, which is the DSM two-store trap; low days means the renewal has been silently not happening, because this job's OK/FAIL only compares installed against served and never reads acme.sh's exit code. To renew one name now as root: sh /volume1/docker/care-pacs/acme-host/acme.sh --home $CERT_DIR/acme.sh --renew -d <name> --ecc --force. Proof the schedule is alive at all: synoschedtask --get id=3, then tail -30 $CERT_DIR/renew.log"
+  elif [ -n "$was" ] && [ "$was" != "ok" ]; then
+    log "CERT — back to ok: shortest life ${min_days} d, record ${age_h} h old."
+  fi
+  return 0
+}
+catch_cert_freshness
+
 if [ ! -x "$SCRIPT" ]; then
   log "ERROR — $SCRIPT is missing or not executable; nothing to guard. Re-arm the task only after it is installed."
   exit 1

@@ -1,8 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   CHECK_DEFS, buildOperationsReport, DEFAULT_THRESHOLDS, parseDaemonState, parseGuardState,
-  parseBackupFreshnessState,
+  parseBackupFreshnessState, parseCertFreshnessState,
   type OpsCtx, type OpsDaemonState, type OpsGuardState, type OpsBackupFreshnessState,
+  type OpsCertFreshnessState,
   type ProbeResult,
 } from "./operationsChecks";
 import { runOneCheck, type OpsCheck } from "./operationsHealth";
@@ -39,6 +40,7 @@ function ctx(overrides: Partial<OpsCtx> = {}): OpsCtx {
     guardState: null,
     daemonState: null,
     backupFreshness: null,
+    certFreshness: null,
     thresholds: DEFAULT_THRESHOLDS,
     ...overrides,
   };
@@ -1312,5 +1314,310 @@ describe("parseBackupFreshnessState — only the gate's own record counts as a c
 
   it("tolerates CRLF, because the record is written by sh and read in a container", () => {
     expect(parseBackupFreshnessState(freshnessSample({ rc: 1 }).replace(/\n/g, "\r\n"))?.rc).toBe(1);
+  });
+});
+
+/**
+ * The exact shape /volume1/docker/care-deploy-logs/cert-freshness-state holds
+ * once recover-guard.sh's cert block renames its temp into place: the record's
+ * own metadata, then one `<host>_verdict` / `<host>_days_left` pair per name the
+ * renewal job scored. The `names`/`bad` tallies are written by the same awk that
+ * read the rows, so they must track the rows below them — the parser cross-checks
+ * them and discards a record that lies.
+ */
+function certSample(over: Record<string, string | number> = {}): string {
+  const f: Record<string, string | number> = {
+    at: SAMPLE_AT,
+    status: "ok",
+    record: "/volume1/docker/hope-lan/last-renew-status.txt",
+    renew_at: SAMPLE_AT - 19 * 3600,
+    renew_at_src: "record",
+    renew_age_h: 19,
+    names: 3,
+    bad: 0,
+    min_days_left: 89,
+    "hope.caredeoghar.com_verdict": "OK",
+    "hope.caredeoghar.com_days_left": 89,
+    "ohif.caredeoghar.com_verdict": "OK",
+    "ohif.caredeoghar.com_days_left": 89,
+    "caredeoghar.com_verdict": "OK",
+    "caredeoghar.com_days_left": 89,
+    ...over,
+  };
+  return Object.entries(f).map(([k, v]) => `${k}=${v}\n`).join("");
+}
+
+describe("ops.cert_freshness — is the LAN certificate the pinned desks trust still good?", () => {
+  const cert = (over: Record<string, string | number> = {}): OpsCtx =>
+    ctx({ certFreshness: (): OpsCertFreshnessState | null => parseCertFreshnessState(certSample(over)) });
+
+  it("no record directory on this host → SKIPPED (a dev box has no DSM certificates)", async () => {
+    const c = await run("ops.cert_freshness", ctx({ certFreshness: null }));
+    expect(c.status).toBe("SKIPPED");
+    expect(c.message).toMatch(/this light is for the NAS deploy/);
+  });
+
+  // A guard that predates this leg has no cert block to run, which is a different
+  // fact from a cert that is fine, and must not borrow the PASS wording.
+  it("mounted but no parsable record → UNKNOWN naming the guard, not the certificate", async () => {
+    const c = await run("ops.cert_freshness", ctx({ certFreshness: () => null }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.recommendedAction).toContain("recover-guard.sh");
+    expect(c.message).not.toMatch(/certificate is|clear the/);
+  });
+
+  it("three names well clear of the bound → PASS quoting the shortest and when it was measured", async () => {
+    const c = await run("ops.cert_freshness", cert());
+    expect(c.status).toBe("PASS");
+    expect(c.message).toMatch(/3 LAN certificate\(s\) clear the 21 d bound/);
+    expect(c.message).toContain("caredeoghar.com=OK(89 d)");
+    expect(c.message).toMatch(/shortest 89 d, measured 19h ago by the renewal job/);
+    expect(c.metadata).toMatchObject({ legAgeMinutes: 0, shortestDaysLeft: 89, warnDaysLeft: 21, staleHours: 240 });
+    expect(c.metadata?.names).toMatchObject({ "caredeoghar.com": "OK:89" });
+  });
+
+  // The trap this whole leg exists for. The renewal job's OK means only
+  // "installed == served"; it never reads acme.sh's exit code, so a dead token
+  // keeps printing OK while the number in brackets walks toward zero. A light
+  // that trusted the word would have stayed green through the 4-day state.
+  it("the job's own OK over a 4-day life → FAIL on the number, not the word", async () => {
+    const c = await run("ops.cert_freshness", cert({ "hope.caredeoghar.com_days_left": 4, min_days_left: 4 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("hope.caredeoghar.com=OK(4 d)");
+    expect(c.message).toMatch(/under the 21 d bound/);
+    expect(c.message).toMatch(/stops loading, with a certificate error/);
+    expect(c.recommendedAction).toContain("renew-certs.sh");
+  });
+
+  // 21 d is three of this box's weekly cycles. At exactly the bound there are
+  // still three cycles left, so the light stays green — the threshold has to be
+  // load-bearing here or the whole leg is decoration.
+  it("the bound is the boundary, not decoration: 21 d still passes", async () => {
+    const at = await run("ops.cert_freshness", cert({ "hope.caredeoghar.com_days_left": 21, min_days_left: 21 }));
+    expect(at.status).toBe("PASS");
+    const under = await run("ops.cert_freshness", cert({ "hope.caredeoghar.com_days_left": 20, min_days_left: 20 }));
+    expect(under.status).toBe("FAIL");
+  });
+
+  // An expired certificate is the same branch but the message must say so with
+  // the real negative number rather than rounding it up to "expired recently".
+  it("a negative life is quoted as a negative number, never as zero days left", async () => {
+    const c = await run("ops.cert_freshness", cert({ "hope.caredeoghar.com_days_left": -3, min_days_left: -3 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("hope.caredeoghar.com=OK(-3 d)");
+    expect(c.message).not.toMatch(/0 d|unknown d/);
+  });
+
+  // A FAIL row is a different fault from a short life: the renewal may have
+  // written a brand-new file while DSM serves the old one from a store the job
+  // never rewrote. Urgency outranks the calendar, and the action must be the
+  // two-store investigation rather than "renew it".
+  it("a FAIL row outranks every healthy number and names the two-store trap", async () => {
+    const c = await run("ops.cert_freshness", cert({ "hope.caredeoghar.com_verdict": "FAIL", bad: 1, status: "bad-verdict" }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("hope.caredeoghar.com=FAIL(89 d)");
+    expect(c.message).toMatch(/not what is on disk/);
+    expect(c.message).toMatch(/the shortest measurable life elsewhere is 89 d/);
+    expect(c.recommendedAction).toMatch(/TWO stores/);
+    expect(c.recommendedAction).toContain("grep -n");
+  });
+
+  // `unknown d` is the job's own word for a handshake that returned nothing —
+  // nginx not serving that name at all. Absence of the fact, so it must not be
+  // rendered as a 0-day expiry nor quietly dropped from the count.
+  it("a row with no measurable life reports the absence, not a zero-day certificate", async () => {
+    const c = await run("ops.cert_freshness", cert({
+      "hope.caredeoghar.com_verdict": "FAIL", "hope.caredeoghar.com_days_left": "unknown",
+      bad: 1, min_days_left: 89, status: "bad-verdict",
+    }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("hope.caredeoghar.com=FAIL(unknown d)");
+    expect(c.message).toMatch(/is not what is on disk/);
+    expect(c.message).toMatch(/gave the job's own handshake no certificate/);
+    expect(c.message).not.toMatch(/\(0 d\)|shortest 0 d/);
+    expect(c.recommendedAction).toMatch(/handshake returned nothing at all/);
+    expect(c.metadata).toMatchObject({ shortestDaysLeft: 89 });
+  });
+
+  // The shape where a deleted schedule reads as a healthy clinic: 89 days of
+  // life is a claim about a certificate measured 10 days ago, and if the weekly
+  // job died, that number only decays. Staleness of the EVIDENCE is its own FAIL.
+  it("healthy numbers from a renewal that stopped weeks ago → FAIL, and the action forces a cycle", async () => {
+    const c = await run("ops.cert_freshness", cert({ renew_age_h: 241 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/every certificate in the record looks fine/);
+    expect(c.message).toMatch(/last finished 241h ago/);
+    expect(c.recommendedAction).toContain("synoschedtask --get id=3");
+  });
+
+  // Without these two flags `synoschedtask --run id=3` answers rc=0 and does
+  // nothing, which is how a dead schedule survives a month of confident
+  // hand-checking. Every staleness recommendation has to carry them.
+  it("the force-run it recommends is the one that actually runs the job", async () => {
+    const stale = await run("ops.cert_freshness", cert({ renew_age_h: 241 }));
+    expect(stale.recommendedAction).toContain("synoschedtask --run id=3 check_time=0 check_status=0");
+    const empty = await run("ops.cert_freshness", ctx({
+      certFreshness: (): OpsCertFreshnessState => ({
+        atSeconds: SAMPLE_AT, status: "no-verdicts", renewAtSeconds: SAMPLE_AT - 19 * 3600,
+        renewAtSource: "record", renewAgeHours: 19, names: {}, namesCount: 0, badCount: 0,
+      }),
+    }));
+    expect(empty.status).toBe("FAIL");
+    expect(empty.message).toMatch(/scores no certificate/);
+    expect(empty.recommendedAction).toContain("check_status=0");
+  });
+
+  it("the stale-record threshold is the boundary, not decoration: 240 h is still this cycle", async () => {
+    expect((await run("ops.cert_freshness", cert({ renew_age_h: DEFAULT_THRESHOLDS.certRenewStaleHours }))).status).toBe("PASS");
+  });
+
+  // Days are fine and the record is current, but the leg could not date the
+  // renewal at all. That is not a PASS with a hole in it and not a FAIL with
+  // nothing broken, so it sits alone as a WARNING.
+  it("a record that carries no usable renewal timestamp → WARNING, never a green with a gap", async () => {
+    const c = await run("ops.cert_freshness", cert({
+      renew_age_h: "unknown", renew_at: 0, renew_at_src: "unknown", status: "unknown-time",
+    }));
+    expect(c.status).toBe("WARNING");
+    expect(c.message).toMatch(/all clear, but the record carries no usable timestamp \(source: unknown\)/);
+    expect(c.recommendedAction).toContain("last-renew-status.txt");
+  });
+
+  // Ordering inside the low-days branch: rows beat the leg's own summary word,
+  // because the failure this panel guards is the summary being wrong.
+  it("a status word of ok over a 4-day row still FAILs — the panel recomputes from facts", async () => {
+    const c = await run("ops.cert_freshness", cert({ status: "ok", "hope.caredeoghar.com_days_left": 4, min_days_left: 4 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.metadata).toMatchObject({ legStatus: "ok", shortestDaysLeft: 4 });
+  });
+
+  // Same ordering the guard and daemon lights use: bad rows outrank a stale
+  // record, because "renew now" is the answer to a short life and a dead
+  // schedule is only the reason it got short.
+  it("a short life outranks a dead schedule, so one fault reads as one line", async () => {
+    const c = await run("ops.cert_freshness", cert({ renew_age_h: 900, "hope.caredeoghar.com_days_left": 4, min_days_left: 4 }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/under the 21 d bound/);
+    expect(c.message).not.toMatch(/last finished/);
+  });
+
+  // A record nobody refreshed cannot describe the certificates now, however
+  // green it reads inside. UNKNOWN and not FAIL: this leg ticks inside the
+  // guard's own cron line, so a stale cert record means the guard light is
+  // already red for the same dead crontab entry — two reds would make one
+  // fault look like two.
+  it("a leg that stopped ticking → UNKNOWN quoting the guard's crontab, not a second red", async () => {
+    const c = await run("ops.cert_freshness", cert({ at: SAMPLE_AT - 16 * 60 }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/has not written a record in 16 min/);
+    expect(c.message).toMatch(/the recovery guard's own crontab entry is the thing that died/);
+    expect(c.message).not.toMatch(/OK\(89 d\)/);
+  });
+
+  it("the leg's staleness threshold is the guard's, at its boundary: 15 min is current", async () => {
+    const c = await run("ops.cert_freshness", cert({ at: SAMPLE_AT - DEFAULT_THRESHOLDS.guardStaleMinutes * 60 }));
+    expect(c.status).toBe("PASS");
+  });
+
+  it("a record with no scored names splits its wording between no file and an unfinished job", async () => {
+    const bare = (status: OpsCertFreshnessState["status"]) => ctx({
+      certFreshness: (): OpsCertFreshnessState => ({
+        atSeconds: SAMPLE_AT, status, renewAtSeconds: SAMPLE_AT - 19 * 3600,
+        renewAtSource: "record", renewAgeHours: 19, names: {}, namesCount: 0, badCount: 0,
+      }),
+    });
+    const never = await run("ops.cert_freshness", bare("no-record"));
+    expect(never.status).toBe("FAIL");
+    expect(never.message).toMatch(/has never written its verdict file/);
+
+    const half = await run("ops.cert_freshness", bare("no-verdicts"));
+    expect(half.message).toMatch(/scores no certificate/);
+    expect(half.message).not.toMatch(/has never written/);
+  });
+});
+
+describe("parseCertFreshnessState — only the leg's own record counts as a measurement", () => {
+  it("accepts the file the guard renames into place", () => {
+    expect(parseCertFreshnessState(certSample())).toMatchObject({
+      atSeconds: SAMPLE_AT,
+      status: "ok",
+      renewAtSeconds: SAMPLE_AT - 19 * 3600,
+      renewAtSource: "record",
+      renewAgeHours: 19,
+      namesCount: 3,
+      badCount: 0,
+      names: {
+        "hope.caredeoghar.com": { verdict: "OK", daysLeft: 89 },
+        "caredeoghar.com": { verdict: "OK", daysLeft: 89 },
+      },
+    });
+  });
+
+  // The apex is a substring of its own subdomains, so a name-based map built by
+  // searching would let one row answer for three. A fourth hostname proves the
+  // rows are read from the file rather than matched against a list written here.
+  it("reads names from the record, so a fourth hostname needs no code change", () => {
+    const s = parseCertFreshnessState(certSample({
+      names: 4, bad: 0,
+      "desk.caredeoghar.com_verdict": "OK", "desk.caredeoghar.com_days_left": 40,
+    }));
+    expect(Object.keys(s?.names ?? {})).toEqual([
+      "hope.caredeoghar.com", "ohif.caredeoghar.com", "caredeoghar.com", "desk.caredeoghar.com",
+    ]);
+    expect(s?.names["desk.caredeoghar.com"]).toEqual({ verdict: "OK", daysLeft: 40 });
+  });
+
+  it("parses the file written when the renewal job has never run", () => {
+    const s = parseCertFreshnessState(
+      `at=${SAMPLE_AT}\nstatus=no-record\nrecord=/volume1/docker/hope-lan/last-renew-status.txt\n` +
+      "renew_at=0\nrenew_at_src=unknown\nrenew_age_h=unknown\nnames=0\nbad=0\nmin_days_left=unknown\n",
+    );
+    expect(s).toMatchObject({
+      status: "no-record", namesCount: 0, badCount: 0,
+      renewAtSeconds: null, renewAgeHours: null, renewAtSource: "unknown",
+    });
+    expect(s?.names).toEqual({});
+  });
+
+  // at/status are load-bearing: without them the record cannot be dated or
+  // attributed, and the tallies are the only way to tell a complete rename from
+  // a truncated one. Each rejection below is the same failure this panel exists
+  // to prevent — a confident green over evidence that was never there.
+  it("rejects a record that is missing or lies about anything load-bearing", () => {
+    for (const bad of [
+      "",
+      "status=ok\nnames=3\nbad=0",                                                  // undateable
+      "at=0\nstatus=ok\nnames=0\nbad=0",                                            // 1970 is not a tick
+      "at=abc\nstatus=ok\nnames=0\nbad=0",
+      `at=${SAMPLE_AT}\nnames=0\nbad=0`,                                            // no verdict at all
+      `at=${SAMPLE_AT}\nstatus=sort-of-ok\nnames=0\nbad=0`,                          // a word this leg never writes
+      `at=${SAMPLE_AT}\nstatus=ok\nbad=0\nhope.caredeoghar.com_verdict=OK\nhope.caredeoghar.com_days_left=89`, // names not stated
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=2\nbad=0\nhope.caredeoghar.com_verdict=OK\nhope.caredeoghar.com_days_left=89`, // claims 2, names 1
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=1\nbad=1\nhope.caredeoghar.com_verdict=OK\nhope.caredeoghar.com_days_left=89`, // calls a healthy row bad
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=1\nbad=0\nhope.caredeoghar.com_verdict=OK`, // its days line never made it
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=1\nbad=0\nhope.caredeoghar.com_verdict=sort-of-OK\nhope.caredeoghar.com_days_left=89`,
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=1\nbad=0\n_verdict=OK\n_days_left=89`,      // a row with no name
+      `at=${SAMPLE_AT}\nstatus=ok\nnames=0\nbad=0\nrenew_at_src=maybe`,
+    ]) {
+      expect(parseCertFreshnessState(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("reads the leg's unknown days as the absence of a measurement, not an expiry", () => {
+    const s = parseCertFreshnessState(certSample({
+      names: 3, bad: 1, min_days_left: "unknown",
+      "hope.caredeoghar.com_verdict": "OK", "hope.caredeoghar.com_days_left": "unknown",
+    }));
+    expect(s?.names["hope.caredeoghar.com"]).toEqual({ verdict: "OK", daysLeft: null });
+    expect(s?.names["caredeoghar.com"].daysLeft).toBe(89);
+  });
+
+  it("tolerates a negative life, which is the fact the panel most needs", () => {
+    expect(parseCertFreshnessState(certSample({ "hope.caredeoghar.com_days_left": -3, min_days_left: -3 }))
+      ?.names["hope.caredeoghar.com"].daysLeft).toBe(-3);
+  });
+
+  it("tolerates CRLF, because the record is written by sh and read in a container", () => {
+    expect(parseCertFreshnessState(certSample({ status: "low-days" }).replace(/\n/g, "\r\n"))?.status).toBe("low-days");
   });
 });

@@ -79,6 +79,17 @@ export const INFRASTRUCTURE_PULSE_ITEMS: PulseItemConfig[] = [
     checkIds: ["ops.recovery_guard"],
     detailsHref: "/radiology/operational-health",
   },
+  {
+    key: "certificate",
+    label: "LAN Certs",
+    // A pinned desk has no fallback address, so an expired LAN certificate is a
+    // hard TLS error on the counter's screen rather than a redirect. The renewal
+    // job's own OK only proves installed==served and never reads acme.sh's exit
+    // code, so this reads the days left and how old that measurement is from the
+    // guard's tick record — the number, not the word.
+    checkIds: ["ops.cert_freshness"],
+    detailsHref: "/radiology/operational-health",
+  },
   { key: "ollama", label: "Local AI", checkIds: ["ai.ollama"], detailsHref: "/settings/radiology?tab=reporting" },
   { key: "ocr", label: "OCR", checkIds: ["integ.ocr_worker"], detailsHref: "/settings/radiology?tab=reporting" },
   {

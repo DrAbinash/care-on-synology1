@@ -178,4 +178,35 @@ describe("infrastructurePulse", () => {
     expect(keys.indexOf("backup")).toBeLessThan(keys.indexOf("backup_freshness"));
     expect(keys.indexOf("backup_freshness")).toBeLessThan(keys.indexOf("docker_daemon"));
   });
+
+  // The cert light is deliberately NOT grey-by-absent: on a host with no record
+  // directory it SKIPPEDs, which is the honest answer for a dev box, while the
+  // clinic's NAS either proves the days or goes red. UNKNOWN is amber because a
+  // guard that stopped ticking tells him nothing about the certificate.
+  it("LAN Certs pill: days clear green, no timestamp amber, silence grey, short life red", () => {
+    const pill = (status: "PASS" | "WARNING" | "FAIL" | "SKIPPED" | "UNKNOWN") =>
+      buildInfrastructurePulse([
+        { id: "ops.cert_freshness", status, message: "hope.caredeoghar.com=OK(4 d) — under the 21 d bound" },
+      ]).find((p) => p.key === "certificate");
+
+    expect(pill("PASS")?.tone).toBe("green");
+    expect(pill("WARNING")?.tone).toBe("amber");
+    expect(pill("UNKNOWN")?.tone).toBe("amber");
+    expect(pill("SKIPPED")?.tone).toBe("grey");
+    const dying = pill("FAIL");
+    expect(dying?.tone).toBe("red");
+    expect(dying?.shouldBlink).toBe(true);
+    expect(dying?.label).toBe("LAN Certs");
+    expect(dying?.detailsHref).toBe("/radiology/operational-health");
+    expect(dying?.message).toContain("under the 21 d bound");
+  });
+
+  // Beside Auto-Recovery, because both verdicts come out of the same 5-minute
+  // guard tick: when that crontab line dies the two pills go amber together, and
+  // reading them as neighbours is what points at the one cause.
+  it("LAN Certs follows Auto-Recovery and precedes the integration tiles", () => {
+    const keys = buildInfrastructurePulse([]).map((p) => p.key);
+    expect(keys.indexOf("recovery_guard")).toBeLessThan(keys.indexOf("certificate"));
+    expect(keys.indexOf("certificate")).toBeLessThan(keys.indexOf("ollama"));
+  });
 });
