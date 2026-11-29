@@ -90,6 +90,19 @@ export const INFRASTRUCTURE_PULSE_ITEMS: PulseItemConfig[] = [
     checkIds: ["ops.cert_freshness"],
     detailsHref: "/radiology/operational-health",
   },
+  {
+    key: "container_pins",
+    label: "Container Pins",
+    // The Docker Daemon tile says the daemon is wedged; this says whether the ERP
+    // will notice. Its static addresses and per-container /etc/hosts entries are
+    // what keep the api on Postgres when dockerd cannot serve DNS, and compose
+    // drops them silently the moment anything runs it with a -f argument — no
+    // warning, no error, and every HTTP surface stays green while it lasts.
+    // Measured 2026-11-29: one such recreate left care-api and care-web unpinned
+    // for a day, with the config_files label as the only trace.
+    checkIds: ["ops.static_addressing"],
+    detailsHref: "/radiology/operational-health",
+  },
   { key: "ollama", label: "Local AI", checkIds: ["ai.ollama"], detailsHref: "/settings/radiology?tab=reporting" },
   { key: "ocr", label: "OCR", checkIds: ["integ.ocr_worker"], detailsHref: "/settings/radiology?tab=reporting" },
   {

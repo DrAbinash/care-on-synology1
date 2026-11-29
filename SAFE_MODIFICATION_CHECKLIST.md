@@ -422,7 +422,13 @@ git push origin main
 
 # 3. Deploy to production
 # (Synology Docker service restarts)
-docker-compose -f docker-compose.yml up -d --build
+bash deploy.sh
+# The only supported NAS path. It runs `docker compose -p care-erp-github` with NO
+# -f argument, which is what makes compose merge docker-compose.override.yml — the
+# file carrying the static addresses and the per-container /etc/hosts entries. Any
+# `-f docker-compose.yml` drops those silently and the ERP keeps answering 200 until
+# the daemon serving its DNS wedges (2026-11-22, 27 minutes of 502). See
+# docs/CARE_ERP_DEPLOYMENT_RUNBOOK.md §14d.
 
 # 4. Health check
 curl http://localhost:8080/api/health
@@ -443,7 +449,13 @@ git checkout main
 git revert -n deployment/mri-v1~1..deployment/mri-v1
 git commit -m "Rollback MRI deployment"
 git push origin main
-docker-compose -f docker-compose.yml up -d --build
+bash deploy.sh
+# The only supported NAS path. It runs `docker compose -p care-erp-github` with NO
+# -f argument, which is what makes compose merge docker-compose.override.yml — the
+# file carrying the static addresses and the per-container /etc/hosts entries. Any
+# `-f docker-compose.yml` drops those silently and the ERP keeps answering 200 until
+# the daemon serving its DNS wedges (2026-11-22, 27 minutes of 502). See
+# docs/CARE_ERP_DEPLOYMENT_RUNBOOK.md §14d.
 ```
 
 ---
@@ -479,8 +491,14 @@ If something breaks:
 git checkout deployment/mri-v1~1
 
 # 2. Rebuild and restart
-docker-compose -f docker-compose.yml down
-docker-compose -f docker-compose.yml up -d --build
+docker compose -p care-erp-github down     # no -f: the override must merge
+bash deploy.sh
+# The only supported NAS path. It runs `docker compose -p care-erp-github` with NO
+# -f argument, which is what makes compose merge docker-compose.override.yml — the
+# file carrying the static addresses and the per-container /etc/hosts entries. Any
+# `-f docker-compose.yml` drops those silently and the ERP keeps answering 200 until
+# the daemon serving its DNS wedges (2026-11-22, 27 minutes of 502). See
+# docs/CARE_ERP_DEPLOYMENT_RUNBOOK.md §14d.
 
 # 3. Verify recovery
 curl http://localhost:8080/api/health

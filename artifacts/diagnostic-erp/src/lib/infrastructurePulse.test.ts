@@ -209,4 +209,42 @@ describe("infrastructurePulse", () => {
     expect(keys.indexOf("recovery_guard")).toBeLessThan(keys.indexOf("certificate"));
     expect(keys.indexOf("certificate")).toBeLessThan(keys.indexOf("ollama"));
   });
+
+  // The pill that would have caught 2026-11-29: a recreate through a `-f` command
+  // took every extra_hosts entry off care-api and care-web, the ERP answered 200
+  // across the whole day, and nothing else on this strip moved. So it reads the
+  // container config through the guard's record and goes red on a dropped pin,
+  // while an instrument fault (no daemon answer, no record) stays amber rather
+  // than claiming the stack is unpinned.
+  it("Container Pins pill: addresses on the containers green, no comparison amber, dropped pins red", () => {
+    const pill = (status: "PASS" | "WARNING" | "FAIL" | "SKIPPED" | "UNKNOWN") =>
+      buildInfrastructurePulse([
+        {
+          id: "ops.static_addressing",
+          status,
+          message: "5 of 7 pin(s) the override file declares are absent from the running containers (api/HOST/db)",
+        },
+      ]).find((p) => p.key === "container_pins");
+
+    expect(pill("PASS")?.tone).toBe("green");
+    expect(pill("WARNING")?.tone).toBe("amber");
+    expect(pill("UNKNOWN")?.tone).toBe("amber");
+    expect(pill("SKIPPED")?.tone).toBe("grey");
+    const dropped = pill("FAIL");
+    expect(dropped?.tone).toBe("red");
+    expect(dropped?.shouldBlink).toBe(true);
+    expect(dropped?.label).toBe("Container Pins");
+    expect(dropped?.detailsHref).toBe("/radiology/operational-health");
+    expect(dropped?.message).toContain("absent from the running containers");
+  });
+
+  // This pill is deliberately the neighbour of LAN Certs rather than of the
+  // recovery guard: both come out of the same 5-minute tick, so when that crontab
+  // line dies the two go amber together, and reading them side by side is what
+  // points at the one cause instead of two faults.
+  it("Container Pins follows LAN Certs and precedes the integration tiles", () => {
+    const keys = buildInfrastructurePulse([]).map((p) => p.key);
+    expect(keys.indexOf("certificate")).toBeLessThan(keys.indexOf("container_pins"));
+    expect(keys.indexOf("container_pins")).toBeLessThan(keys.indexOf("ollama"));
+  });
 });
