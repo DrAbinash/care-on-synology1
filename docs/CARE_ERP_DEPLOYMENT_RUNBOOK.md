@@ -780,11 +780,22 @@ to *that* project's runtime and is not performed by anything in this repository.
 1. `node scripts/hope-route-probe.mjs --container care-api` — record the blocked verdict
    you are starting from.
 2. Preview: `docker compose -p care-erp-github -f docker-compose.yml -f
-   deploy/synology/care-hope-network.override.yml config --quiet` — must exit 0. This
-   applies nothing.
-3. With approval, apply it through Container Manager (or `docker compose … up -d` from
-   the deploy directory). CARE restarts; Bill Desk and Accounting are down for the length
+   docker-compose.override.yml -f deploy/synology/care-hope-network.override.yml
+   config --quiet` — must exit 0. This applies nothing. The second `-f` is load
+   bearing: compose stops auto-loading `docker-compose.override.yml` once any `-f`
+   is passed, and that file carries the static addresses and the per-container
+   `/etc/hosts` entries §14d explains. Without it, this command previews a stack
+   that has already lost them.
+3. With approval, apply it through Container Manager (or the same command from the
+   deploy directory with `up -d` in place of `config`, and all three `-f`
+   arguments). CARE restarts; Bill Desk and Accounting are down for the length
    of that restart, so this is a clinic-hours decision, not a maintenance one.
+3b. Prove the pins survived the recreate before trusting anything else here:
+   `docker inspect --format '{{.HostConfig.ExtraHosts}}' care-api` must print
+   `db:192.168.112.3 redis:192.168.112.2`, and the Container Pins tile on
+   `/radiology/operational-health` must read green. An empty list means whatever ran
+   used a `-f` without the override file, and the stack is one wedged dockerd away
+   from the 2026-11-22 outage.
 4. Attach HOPE: `docker network connect care_hope_net hope_hospital_app`.
 5. `docker exec care-api getent hosts hope_hospital_app` — the name must resolve.
 6. Re-run step 1 with `--dns hope_hospital_app --dns-port 5000`. The candidate must read
@@ -827,6 +838,99 @@ that can fail because a pre-launch peer is unreachable must never be able to sto
 release — §2 of the deployment policy puts it that way round. The row is still emitted
 unarmed, as NOT_APPLICABLE with the flag that would measure it, because an omitted check
 is invisible and a declined one is visible.
+
+---
+
+## 14d. `docker-compose.override.yml` stops being read the moment anyone types `-f`
+
+The pins that keep the ERP off Docker's embedded DNS live in
+`docker-compose.override.yml`, not in `docker-compose.yml`, and the reason is
+documented in that file's own header: `docs/CARE_HOPE_CREDENTIAL_ROTATION_RUNBOOK.md`
+cites the base file by line number and `scripts/credentialRotationReadiness.test.mjs`
+asserts those citations, so editing the base file near the api's environment block
+breaks a check someone relies on mid-incident.
+
+That separation is only safe while compose merges the file. Compose auto-loads it
+**until any `-f` is passed** — after that, only the files named on the command line
+are read, and nothing warns you. Measured on the NAS 2026-11-30, same directory,
+same daemon (compose 2.20.1), counting lines in `config` output rather than trusting
+anyone's reading of it:
+
+| `docker compose -p care-erp-github …` | `ipv4_address` | `extra_hosts` blocks | name→address entries |
+| --- | --- | --- | --- |
+| `config` (no `-f`) | **4** | **4** | **5** |
+| `-f docker-compose.yml config` | **0** | **0** | **0** |
+
+The file declares six `extra_hosts` entries but only five render, because `migrate`
+carries `profiles: [manual]` in the base file and `config` omits a profile-gated
+service unless asked for it. That is a detail of the count, not of the failure: the
+plain form pins every address the stack uses and the `-f` form pins none.
+
+### What that cost, and how it hides
+
+A deploy on 2026-11-29 at 21:19 IST recreated `care-api` and `care-web` through the
+second form and every pin came off. Nothing noticed, because a container with no
+`extra_hosts` simply asks Docker's embedded DNS, and that works — until the daemon
+serving it wedges, which is the 2026-11-22 outage where nginx returned 502 for 27
+minutes against a container `docker ps` called healthy.
+
+The proof survives in a label compose writes on every container it builds, so this
+is checkable rather than arguable:
+
+```
+care-db    …docker-compose.yml,docker-compose.override.yml   2026-11-26 02:44
+care-api   …docker-compose.yml                               2026-11-29 21:19
+```
+
+`com.docker.compose.project.config_files` records the exact `-f` list that built the
+container. Compare it against `docker inspect --format '{{.HostConfig.ExtraHosts}}'
+care-api`, which was `[]` for that whole day.
+
+The offender was not `deploy.sh` — its `dc()` runs compose with no `-f` (line 611),
+which is why the 11-26 containers carry both files. It was an ad-hoc script left in
+`/volume1/docker/care-deploy-logs/deploy-20261129T152615Z.sh`, which sets
+`COMPOSE="$REPO/docker-compose.yml"` and passes `-f "$COMPOSE"` seven times. Any
+hand-written deploy path has the same defect, which is why the fix below is an
+assertion rather than a warning in a document.
+
+### Use one of these three forms
+
+```bash
+# 1. preferred — no -f at all, so the override merges automatically
+bash deploy.sh
+
+# 2. a hand-run compose command from the deploy directory
+cd /volume1/docker/care-erp-github/care-on-synology1
+docker compose -p care-erp-github up -d --no-deps api web
+
+# 3. if a -f is genuinely required, name ALL THREE files, base then override
+docker compose -p care-erp-github \
+  -f docker-compose.yml -f docker-compose.override.yml \
+  -f deploy/synology/care-hope-network.override.yml config
+```
+
+### How the box now catches it
+
+`recover-guard.sh` runs a read-only pin leg every 5 minutes (root cron, so it can
+see container config the api container cannot). It parses the pins out of
+`docker-compose.override.yml`, reads what the containers actually hold from
+`docker ps` + `docker inspect`, and writes
+`/volume1/docker/care-deploy-logs/static-pins-state`. The Operational-health page
+turns that into a **Container Pins** tile and `ops.static_addressing` names each
+absent pin as `service/TYPE/name`. It grades only services that have a container, so
+the three one-shot helpers (`db-patch-v2`, `schema-verify`, `migrate`) do not hold a
+permanent red on an idle stack.
+
+Nothing in the leg recreates a container. Re-applying a dropped pin is a recreate,
+which is a clinic-hours decision — take the deploy lock first, then use form 2 above,
+then re-read the tile.
+
+### Undo
+
+Removing the pins does not need this section: delete
+`docker-compose.override.yml` from the deploy directory and re-deploy with form 2, and
+the stack returns to dynamic addresses and embedded-DNS resolution — the state that
+produced the 2026-11-22 outage.
 
 ---
 

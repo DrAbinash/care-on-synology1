@@ -36,9 +36,29 @@
 #   commands that verify it worked before any report depends on it.
 #
 # HOW IT IS USED (the operator's step, not an automated one)
-#   docker compose -p care-erp-github -f docker-compose.yml \
+#   docker compose -p care-erp-github \
+#     -f docker-compose.yml -f docker-compose.override.yml \
 #     -f deploy/synology/care-hope-network.override.yml config   # first: preview only
 #   …and then, with approval, the same command with `up -d` in place of `config`.
+#
+#   THE MIDDLE -f IS NOT OPTIONAL. Compose stops auto-loading docker-compose
+#   .override.yml as soon as ANY -f is passed, and that file carries the static
+#   addresses and the per-container /etc/hosts entries the ERP depends on. Measured
+#   on the NAS 2026-11-30, same directory, two forms, counting config output:
+#
+#     docker compose -p care-erp-github config
+#         → 4 ipv4_address, 4 extra_hosts blocks, 5 name→address entries
+#     docker compose -p care-erp-github -f docker-compose.yml …
+#         → 0, 0, 0
+#
+#   So the command as first written here would have applied this network AND
+#   removed those pins in one step, silently. That is not hypothetical: a `-f`
+#   recreate of care-api at 21:19 on 2026-11-29 did exactly that, and the panel
+#   stayed green because every HTTP surface answers fine on the DNS fallback — until
+#   the daemon serving that DNS wedges, which is the 2026-11-22 outage this whole
+#   file exists to prevent. recover-guard.sh now reads the live container config
+#   against the override file every 5 minutes and the operational-health page shows
+#   a Container Pins tile, so the next time it happens it is loud.
 #
 #   The override is additive: it adds one network membership to `api`. It changes no
 #   image, no volume, no port, no environment value, and nothing about the database.

@@ -454,6 +454,237 @@ catch_cert_freshness() {
 }
 catch_cert_freshness
 
+# ── the static addresses this stack is supposed to run on ────────────────────
+# WHY THIS LEG EXISTS
+# docker-compose.override.yml pins each service's address and writes an /etc/hosts
+# entry into each container, so a wedged dockerd cannot take Postgres, Redis or the
+# api away from the ERP — its header carries the 2026-11-22 outage where nginx
+# returned 502 for 27 minutes against a healthy container. Those pins exist only in
+# the config compose RENDERS, and compose stops auto-loading that file the moment
+# any -f is passed. Measured on the NAS 2026-11-30, both forms, same directory,
+# counting config output:
+#
+#   docker compose -p care-erp-github config
+#       → 4 ipv4_address, 4 extra_hosts blocks, 5 name→address entries
+#   docker compose -p care-erp-github -f docker-compose.yml …
+#       → 0, 0, 0
+#
+# Any command carrying -f has this defect, and this repository's own runbooks
+# carried it in three places until this change. The one that actually bit was a
+# hand-written script left in the deploy-logs directory —
+# deploy-20261129T152615Z.sh, COMPOSE="$REPO/docker-compose.yml", seven -f uses —
+# while deploy.sh's own dc() passes none, which is why the 11-26 containers kept
+# their pins and the 11-29 ones lost theirs. The file can therefore be present,
+# correct and committed while the RUNNING containers hold none of it, and nothing on
+# the box says so: a care-api recreate at 21:19 on 2026-11-29 dropped every
+# extra_hosts entry from care-api and care-web and the panel stayed green until the
+# next daemon fault.
+#
+# WHY THE FILE AND NOT THE RENDER
+# The expectation is read out of the override file itself rather than from `compose
+# config`, because rendering costs a compose run against a daemon on a mirror this
+# box measures at 82–87 % md2 utilisation, and the file is the thing a human edits.
+# The live side is one timed `docker ps` plus one timed `docker inspect` per
+# container. Every docker call here carries `timeout`, because the fault this guard
+# exists for is a daemon that accepts the connection and never answers (rc=11 above)
+# — an untimed call in a 5-minute tick would be the thing that stops the tick.
+#
+# Read-only, and it never touches rc. Applying a dropped pin means recreating the
+# container, which is a clinic-hours decision, not a 02:00 one.
+PIN_FILE="${PIN_FILE:-/volume1/docker/care-erp-github/care-on-synology1/docker-compose.override.yml}"
+PIN_STATE="${PIN_STATE:-$GUARD_DIR/static-pins-state}"
+PIN_PROJECT="${PIN_PROJECT:-care-erp-github}"
+DOCKER_BIN="${DOCKER_BIN:-docker}"
+# Same guard the journal dump above uses for the same reason: `timeout` is GNU
+# coreutils, and a host without it must degrade to an untimed call rather than lose
+# every docker invocation in this leg to command-not-found and report nothing.
+if command -v timeout >/dev/null 2>&1; then
+  pin_tmo() { timeout "$@"; }
+else
+  pin_tmo() { shift; "$@"; }
+fi
+
+# One `svc HOST name ip` or `svc IP - ip` row per declared pin.
+#
+# Block-style YAML only, which is the shape the file ships in. A flow-style rewrite
+# (`networks: { default: { ipv4_address: … } }`) yields no rows, and the caller
+# reports no-expectations instead of reading an empty list as a clean stack. The
+# extra_hosts split takes the FIRST colon, so an IPv6 entry would land its address
+# in the name slot and be counted as missing — no such entry exists today, and
+# scripts/recoverGuardPinLeg.test.mjs pins the empty-file case.
+pins_declared() {
+  awk '
+    /^services:[ \t]*$/ { ins = 1; next }
+    # Any other column-0 key (`networks:`) closes the block. The regex requires a
+    # character there, so blank lines between services do NOT — they matched a bare
+    # negated-space test in an earlier draft and cut the parse after the first
+    # service, which then graded 1 pin out of 10 and called the stack clean.
+    ins && /^[^ \t]/     { ins = 0 }
+    ins && /^  [A-Za-z0-9_-]+:[ \t]*$/ { svc = $1; sub(/:$/, "", svc); eh = 0; next }
+    ins && /^    extra_hosts:/ { eh = 1; next }
+    ins && eh && /^[ \t]+-[ \t]*/ {
+      t = $0; sub(/^[ \t]+-[ \t]*/, "", t); gsub(/"/, "", t); gsub(/[ \t]+$/, "", t)
+      c = index(t, ":")
+      if (c > 1) print svc, "HOST", substr(t, 1, c - 1), substr(t, c + 1)
+      next
+    }
+    ins && eh && !/^[ \t]+-[ \t]*/ { eh = 0 }
+    ins && /^        ipv4_address:/ {
+      t = $2; gsub(/"/, "", t)
+      if (t ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) print svc, "IP", "-", t
+    }
+  ' "$PIN_FILE" 2>/dev/null
+}
+
+# The same four-field rows, rebuilt from what the containers actually hold, so the
+# comparison below is one shape on both sides. Service names come from compose's own
+# label rather than the container name, because `care-api` is an operator's naming
+# choice while `api` is what the override file keys on.
+pins_live() {
+  while IFS='|' read -r cname svc state; do
+    [ -n "$cname" ] || continue
+    case "$svc" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+    info="$(pin_tmo 20 "$DOCKER_BIN" inspect --format \
+      '{{range .HostConfig.ExtraHosts}}{{.}} {{end}}|{{range $k,$v := .NetworkSettings.Networks}}{{if $v.IPAMConfig}}{{$v.IPAMConfig.IPv4Address}} {{end}}{{end}}' \
+      "${cname#/}" 2>/dev/null)" || continue
+    hosts="${info%%|*}"
+    ipam="${info#*|}"
+    for h in $hosts; do
+      [ "$h" = "host-gateway" ] && continue
+      c="${h%%:*}"; a="${h#*:}"
+      [ "$c" != "$h" ] && printf '%s HOST %s %s\n' "$svc" "$c" "$a"
+    done
+    for ip in $ipam; do
+      printf '%s IP - %s\n' "$svc" "$ip"
+    done
+  done <<EOF
+$1
+EOF
+}
+
+catch_static_pins() {
+  now="$(date +%s)"
+  # Last tick's verdict, read before this one replaces the file: "the pin came
+  # back" and "it never left" are the same silence otherwise, and only the first
+  # is worth a line in a log that is read during an incident.
+  was=""
+  [ -f "$PIN_STATE" ] && was="$(sed -n 's/^status=//p' "$PIN_STATE" 2>/dev/null | head -1)"
+
+  status=""
+  declared=""
+  if [ ! -f "$PIN_FILE" ]; then
+    status="no-file"
+  else
+    declared="$(pins_declared)"
+    [ -z "$declared" ] && status="no-expectations"
+  fi
+
+  containers="0"
+  live=""
+  if [ -z "$status" ]; then
+    live="$(pin_tmo 20 "$DOCKER_BIN" ps -a \
+      --filter "label=com.docker.compose.project=$PIN_PROJECT" \
+      --format '{{.Names}}|{{.Label "com.docker.compose.service"}}|{{.State}}' 2>/dev/null)"
+    if [ -z "$live" ]; then
+      # A daemon that answers nothing and a project that was never deployed look
+      # the same from here, and neither is a pin fault — so this reaches the panel
+      # as UNKNOWN rather than red.
+      status="docker-unavailable"
+    else
+      containers="$(printf '%s\n' "$live" | grep -c '|')"
+    fi
+  fi
+
+  rows="0"; missing="0"; wrong="0"; skipped="0"; miss_rows=""; wrong_rows=""
+  if [ -z "$status" ]; then
+    # Three sections through one join, split by sentinel lines rather than by files,
+    # because the live side is built in a subshell: mode 0 collects the declared
+    # rows, mode 1 which services have a container at all, mode 2 what those
+    # containers actually hold.
+    #
+    # The middle section is what stops a permanent red. Three of the ten pins this
+    # file declares belong to one-shot helpers (db-patch-v2, schema-verify, migrate)
+    # that exist only while a deploy is running them, so grading them against an
+    # idle stack reports 3 missing on a perfectly healthy box. A declared service
+    # with no container is SKIPPED, and the count is written out so the panel can
+    # say how much of the file it actually looked at. An actual-only entry is never
+    # a fault: a container may hold a host the file does not declare.
+    tally="$(printf '%s\n%s\n%s\n%s\n%s\n' \
+        "$declared" '@@SERVICES' "$(printf '%s\n' "$live" | cut -d'|' -f2)" \
+        '@@LIVE' "$(pins_live "$live")" | awk '
+      NF == 1 && $1 == "@@SERVICES" { mode = 1; next }
+      NF == 1 && $1 == "@@LIVE"     { mode = 2; next }
+      mode == 1 && NF >= 1 { if ($1 != "") have[$1] = 1; next }
+      NF == 4 {
+        k = $1 SUBSEP $2 SUBSEP $3
+        if (mode == 0) { want[k] = $4; if (!(k in seen)) { seen[k] = 1; order[++n] = k } }
+        else act[k] = $4
+      }
+      END {
+        m = 0; w = 0; s = 0; t = 0; mi = ""; wo = ""
+        for (i = 1; i <= n; i++) {
+          k = order[i]
+          split(k, p, SUBSEP)
+          if (!(p[1] in have)) { s++; continue }
+          t++
+          if (!(k in act)) { m++; mi = mi (mi == "" ? "" : ",") k; continue }
+          if (want[k] != act[k]) { w++; wo = wo (wo == "" ? "" : ",") k }
+        }
+        gsub(SUBSEP, "/", mi); gsub(SUBSEP, "/", wo)
+        printf "%d %d %d %d\n%s\n%s\n", t, m, w, s, mi, wo
+      }')"
+    { IFS=' ' read -r rows missing wrong skipped; IFS= read -r miss_rows; IFS= read -r wrong_rows; } <<TALLY
+$tally
+TALLY
+    # A tally the awk never printed must not read as "0 declared pins", because zero
+    # is the number that makes every verdict below pass. Non-numeric says so as its
+    # own status.
+    case "$rows$missing$wrong$skipped" in
+      ''|*[!0-9]*) status="no-tally"; rows=0; missing=0; wrong=0; skipped=0 ;;
+    esac
+    if [ -z "$status" ]; then
+      if [ "$missing" != "0" ]; then
+        status="unpinned"
+      elif [ "$wrong" != "0" ]; then
+        status="wrong-address"
+      elif [ "$rows" = "0" ]; then
+        status="no-running-pins"
+      else
+        status="ok"
+      fi
+    fi
+  fi
+
+  TMP="${PIN_STATE}.tmp.$$"
+  {
+    printf 'at=%s\n' "$now"
+    printf 'status=%s\n' "$status"
+    printf 'file=%s\n' "$PIN_FILE"
+    printf 'project=%s\n' "$PIN_PROJECT"
+    printf 'containers=%s\n' "$containers"
+    printf 'rows=%s\n' "$rows"
+    printf 'skipped=%s\n' "$skipped"
+    printf 'missing=%s\n' "$missing"
+    printf 'wrong=%s\n' "$wrong"
+    printf 'missing_rows=%s\n' "$miss_rows"
+    printf 'wrong_rows=%s\n' "$wrong_rows"
+  } > "$TMP" 2>/dev/null
+  if [ -s "$TMP" ]; then
+    mv -f "$TMP" "$PIN_STATE" 2>/dev/null || log "PINS — cannot write $PIN_STATE, so the panel keeps its last verdict."
+  else
+    rm -f "$TMP" 2>/dev/null
+    log "PINS — cannot build $PIN_STATE, so the panel keeps its last verdict."
+  fi
+
+  if [ "$status" != "ok" ]; then
+    log "PINS — $status: $missing of $rows graded pin(s) absent, $wrong with a different address, $skipped declared pin(s) skipped for services with no container, across $containers container(s) in project $PIN_PROJECT. A dropped pin means something ran compose with a -f argument, which stops docker-compose.override.yml being merged at all — the plain form is  docker compose -p $PIN_PROJECT up -d --no-deps api web, and that is the form deploy.sh uses. Live proof:  docker inspect --format '{{.HostConfig.ExtraHosts}}' care-api. What the gap costs: every service name is then resolved by Docker's embedded DNS, which dockerd itself serves, so the 2026-11-22 wedged-daemon 502 comes back."
+  elif [ -n "$was" ] && [ "$was" != "ok" ]; then
+    log "PINS — back to ok: all $rows graded pin(s) present across $containers container(s), $skipped declared pin(s) skipped for absent services."
+  fi
+  return 0
+}
+catch_static_pins
+
 if [ ! -x "$SCRIPT" ]; then
   log "ERROR — $SCRIPT is missing or not executable; nothing to guard. Re-arm the task only after it is installed."
   exit 1

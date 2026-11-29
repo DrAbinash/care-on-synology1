@@ -480,6 +480,111 @@ export function parseCertFreshnessState(text: string): OpsCertFreshnessState | n
   };
 }
 
+/**
+ * What recover-guard.sh's pin leg found when it compared
+ * docker-compose.override.yml against the containers compose actually built.
+ *
+ * The failure this describes is invisible from every other angle on the box: the
+ * file is committed, `docker ps` is green, and the ERP answers, because a
+ * container that never received its `extra_hosts` simply falls back to Docker's
+ * embedded DNS and keeps working — right up to the tick dockerd wedges, which is
+ * the exact event the file exists to survive. So the light reads the container
+ * config, not the file and not the HTTP surface.
+ */
+export interface OpsStaticPinsState {
+  /** When the guard leg wrote this record. */
+  atSeconds: number;
+  /** The leg's own one-word summary, kept for cross-checking the counts below. */
+  status: OpsPinStatus;
+  /** The override file the expectations were read out of. */
+  file: string;
+  project: string;
+  /** Containers the project has, running or not — the denominator of coverage. */
+  containers: number;
+  /** Declared pins whose service HAS a container, i.e. the graded set. */
+  rows: number;
+  /** Declared pins for services with no container at all (the one-shot helpers). */
+  skipped: number;
+  missing: number;
+  wrong: number;
+  /** `service/TYPE/name` for each absent pin, in the file's own order. */
+  missingRows: string[];
+  wrongRows: string[];
+}
+
+const PIN_STATUS_WORDS = [
+  "ok",
+  "unpinned",
+  "wrong-address",
+  "no-file",
+  "no-expectations",
+  "no-running-pins",
+  "docker-unavailable",
+  "no-tally",
+] as const;
+export type OpsPinStatus = (typeof PIN_STATUS_WORDS)[number];
+
+function pinList(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  const t = raw.trim();
+  return t === "" ? [] : t.split(",").filter(Boolean);
+}
+
+/**
+ * Strict in the same way as parseCertFreshnessState, and for the same reason: a
+ * record this script cannot recognise must produce UNKNOWN, not a guess. Three
+ * cross-checks carry the weight — `at` must be a real instant, `status` must be a
+ * word the leg writes, and the two counts must match the two lists beside them.
+ * The last one is what catches the drift that matters: if the shell starts
+ * emitting `missing=5` with three names in `missing_rows`, a light that trusted
+ * the number would hide two dropped pins behind a red that still names them.
+ */
+export function parseStaticPinsState(text: string): OpsStaticPinsState | null {
+  const fields = new Map<string, string>();
+  for (const line of text.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) fields.set(line.slice(0, eq), line.slice(eq + 1));
+  }
+
+  const at = fields.get("at");
+  if (at === undefined || !/^\d+$/.test(at) || Number(at) <= 0) return null;
+  const status = fields.get("status");
+  if (status === undefined || !(PIN_STATUS_WORDS as readonly string[]).includes(status as OpsPinStatus)) {
+    return null;
+  }
+
+  const whole = (key: string): number | null => {
+    const raw = fields.get(key);
+    return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
+  };
+  const containers = whole("containers");
+  const rows = whole("rows");
+  const skipped = whole("skipped");
+  const missing = whole("missing");
+  const wrong = whole("wrong");
+  if (containers === null || rows === null || skipped === null || missing === null || wrong === null) {
+    return null;
+  }
+
+  const missingRows = pinList(fields.get("missing_rows"));
+  const wrongRows = pinList(fields.get("wrong_rows"));
+  if (missingRows.length !== missing || wrongRows.length !== wrong) return null;
+
+  return {
+    atSeconds: Number(at),
+    status: status as OpsPinStatus,
+    file: fields.get("file") ?? "",
+    project: fields.get("project") ?? "",
+    containers,
+    rows,
+    skipped,
+    missing,
+    wrong,
+    missingRows,
+    wrongRows,
+  };
+}
+
 export interface OpsCtx {
   now: Date;
   mode: "server" | "cli";
@@ -546,6 +651,17 @@ export interface OpsCtx {
    * tunnel, so an unreadable record here cannot be treated as a non-event.
    */
   certFreshness: (() => OpsCertFreshnessState | null) | null;
+  /**
+   * The guard's read-only pin leg, which diffs docker-compose.override.yml against
+   * the container config every tick. Null on a host with no deploy-log mount, which
+   * is any box that never runs the CARE stack.
+   *
+   * This is the only light about how the containers were BUILT, as opposed to what
+   * they answer. Every other probe on the page returns 200 across a stack that lost
+   * its static addressing, because the fallback to embedded DNS works — until the
+   * daemon that serves that DNS wedges, which is the fault the pins exist to survive.
+   */
+  staticPins: (() => OpsStaticPinsState | null) | null;
   thresholds: OpsThresholds;
 }
 
@@ -1954,6 +2070,131 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
       return {
         status: "PASS",
         message: `${entries.length} LAN certificate(s) clear the ${ctx.thresholds.certWarnDaysLeft} d bound — ${show(entries)}, shortest ${shortest} d, measured ${humanAge(Math.round((s.renewAgeHours ?? 0) * 60))} ago by the renewal job`,
+        metadata,
+      };
+    },
+  },
+  {
+    // The pins in docker-compose.override.yml are the only thing standing between a
+    // wedged dockerd and an ERP that cannot find its own database. Compose stops
+    // merging that file the moment any -f argument is passed, so any hand-run
+    // recreate through that form silently removes them while the file stays
+    // committed, correct and right there in the deploy directory. Measured on the
+    // NAS 2026-11-30: the plain form renders 4 pinned addresses and 4 extra_hosts
+    // blocks, `-f docker-compose.yml` renders none of either — and a care-api
+    // recreate at 21:19 on 2026-11-29, from an ad-hoc script that passed exactly
+    // that, left both containers with an empty ExtraHosts list nothing reported for
+    // a day.
+    //
+    // FAIL on a dropped pin rather than warning: the ERP answers normally across
+    // the gap, so this light is the only place the fault surfaces at all, and the
+    // outage it is preventing took 27 minutes off the billing desk last time.
+    id: "ops.static_addressing",
+    name: "Static container addressing",
+    // The same group the other four host-side lights are in: this is a fact about
+    // the NAS deploy box, not about a patient-visible service.
+    category: "storage_backup",
+    required: false,
+    run: async (ctx) => {
+      if (!ctx.staticPins) {
+        return {
+          status: "SKIPPED",
+          message: "no deploy-log record directory on this host, so there is no pin record to read (this light is for the NAS deploy)",
+        };
+      }
+      const s = ctx.staticPins();
+      if (!s) {
+        return {
+          status: "UNKNOWN",
+          message: "the deploy-log directory is mounted but holds no readable static-pins record — the recover-guard.sh on this box predates this leg, or its pin block could not write",
+          recommendedAction: "As root on the NAS: ls -l /volume1/docker/care-deploy-logs/static-pins-state, then git -C /volume1/docker/care-erp-github/care-on-synology1 log --oneline -1 -- recover-guard.sh. The guard cron runs a SYMLINK into that checkout, so a branch that was never fetched has no pin leg to run.",
+        };
+      }
+      const nowS = Math.round(ctx.now.getTime() / 1000);
+      const legAgeMinutes = Math.max(0, Math.round((nowS - s.atSeconds) / 60));
+      const metadata = {
+        legAgeMinutes,
+        legStatus: s.status,
+        file: s.file,
+        project: s.project,
+        containers: s.containers,
+        graded: s.rows,
+        skipped: s.skipped,
+        missing: s.missing,
+        wrong: s.wrong,
+        missingRows: s.missingRows,
+        wrongRows: s.wrongRows,
+      };
+
+      // Same division the cert leg makes: one dead crontab line must not become two
+      // reds, and a stale pin sample is not a current one.
+      if (legAgeMinutes > ctx.thresholds.guardStaleMinutes) {
+        return {
+          status: "UNKNOWN",
+          message: `the pin leg has not written a record in ${humanAge(legAgeMinutes)}, so the addressing it last stored describes a state from ${humanAge(legAgeMinutes)} ago rather than now — the recovery guard's own crontab entry is the thing that died`,
+          recommendedAction: "As root on the NAS: grep recover-guard /etc/crontab, re-add the */5 line, then synosystemctl restart crond.",
+          metadata,
+        };
+      }
+
+      // Instrument faults first, and none of them is a clinic red: the leg could not
+      // establish the comparison, so it has no verdict to fail on.
+      if (s.status === "docker-unavailable") {
+        return {
+          status: "UNKNOWN",
+          message: `the pin leg could not list any container for project ${s.project || "unknown"}, so it compared nothing — on this box that is usually the daemon being wedged rather than the project being gone, which the daemon light above reports on its own`,
+          recommendedAction: `As the deploy user: docker ps -a --filter label=com.docker.compose.project=${s.project || "care-erp-github"} --format '{{.Names}}'. If that answers, the leg timed out rather than found nothing.`,
+          metadata,
+        };
+      }
+      if (s.status === "no-expectations" || s.status === "no-tally") {
+        return {
+          status: "UNKNOWN",
+          message: `the override file at ${s.file || "the deploy path"} yielded ${s.rows} pin(s) for the leg to grade, which means it was unreadable or reshaped rather than emptied — the leg refuses to read an empty expectation list as a healthy stack`,
+          recommendedAction: `As the deploy user: ls -l ${s.file}, then grep -n 'ipv4_address\\|extra_hosts' ${s.file}. The leg parses block-style YAML, so a flow-style rewrite of the networks map reads as no pins at all.`,
+          metadata,
+        };
+      }
+      if (s.status === "no-running-pins") {
+        return {
+          status: "UNKNOWN",
+          message: `the override file declares pins but no container in project ${s.project || "?"} belongs to any of those services, so there was nothing to grade — either the stack is not deployed under this project name or the leg is pointed at the wrong project`,
+          recommendedAction: `As the deploy user: docker ps -a --filter label=com.docker.compose.project=${s.project || "care-erp-github"} --format '{{.Names}} {{.Label "com.docker.compose.service"}}'.`,
+          metadata,
+        };
+      }
+      if (s.status === "no-file") {
+        return {
+          status: "FAIL",
+          message: `docker-compose.override.yml is not at ${s.file || "the deploy path"} at all, so nothing on this box declares the static addresses or the per-container /etc/hosts entries — every service name is going through Docker's embedded DNS, which is served by dockerd`,
+          recommendedAction: "As the deploy user: ls -l /volume1/docker/care-erp-github/care-on-synology1/, then git -C /volume1/docker/care-erp-github/care-on-synology1 status --short docker-compose.override.yml. It is a tracked file, so a missing copy comes back with git checkout -- docker-compose.override.yml, and it only takes effect through the plain compose form: docker compose -p care-erp-github up -d --no-deps api web.",
+          metadata,
+        };
+      }
+
+      const listed = (rows: string[]) => rows.join(", ");
+      if (s.missing > 0) {
+        return {
+          status: "FAIL",
+          message: `${s.missing} of ${s.rows} pin(s) the override file declares are absent from the running containers (${listed(s.missingRows)}), so those names resolve through Docker's embedded DNS — which dockerd serves, and which is what failed on 2026-11-22 while the api container itself stayed healthy. The ERP looks normal right now; that is the trap.`,
+          recommendedAction: `From ${s.file.replace(/\/[^/]+$/, "")} as the deploy user, the PLAIN form with no -f argument: docker compose -p ${s.project || "care-erp-github"} up -d --no-deps api web. Any -f argument stops docker-compose.override.yml being merged, which is how the pins came off. Take the deploy lock first (mkdir /tmp/care-deploy.lock), and prove it after with: docker inspect --format '{{.HostConfig.ExtraHosts}}' care-api`,
+          metadata,
+        };
+      }
+      if (s.wrong > 0) {
+        return {
+          status: "FAIL",
+          message: `${s.wrong} pin(s) are present in the containers but carry a different address than the override file declares (${listed(s.wrongRows)}) — one of the two has moved, and a container resolving a peer to an address nobody holds fails the same way a missing pin does, later and less obviously`,
+          recommendedAction: `Decide which side is authoritative, then make them agree: cat ${s.file} against docker inspect --format '{{range .HostConfig.ExtraHosts}}{{.}} {{end}}' care-api. If the file is right, re-apply with the plain compose form (no -f). If the file is wrong, it is stale relative to the network and the next recreate will pin the wrong address.`,
+          metadata,
+        };
+      }
+
+      return {
+        status: "PASS",
+        message: `all ${s.rows} graded pin(s) are present in ${s.containers} container(s) of project ${s.project}, so no ERP request needs Docker's DNS${
+          s.skipped > 0 ? ` (${s.skipped} declared for one-shot services with no container right now)` : ""
+        }`,
         metadata,
       };
     },

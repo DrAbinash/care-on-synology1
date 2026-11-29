@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   CHECK_DEFS, buildOperationsReport, DEFAULT_THRESHOLDS, parseDaemonState, parseGuardState,
-  parseBackupFreshnessState, parseCertFreshnessState,
+  parseBackupFreshnessState, parseCertFreshnessState, parseStaticPinsState,
   type OpsCtx, type OpsDaemonState, type OpsGuardState, type OpsBackupFreshnessState,
-  type OpsCertFreshnessState,
+  type OpsCertFreshnessState, type OpsStaticPinsState,
   type ProbeResult,
 } from "./operationsChecks";
 import { runOneCheck, type OpsCheck } from "./operationsHealth";
@@ -41,6 +41,7 @@ function ctx(overrides: Partial<OpsCtx> = {}): OpsCtx {
     daemonState: null,
     backupFreshness: null,
     certFreshness: null,
+    staticPins: null,
     thresholds: DEFAULT_THRESHOLDS,
     ...overrides,
   };
@@ -1619,5 +1620,221 @@ describe("parseCertFreshnessState — only the leg's own record counts as a meas
 
   it("tolerates CRLF, because the record is written by sh and read in a container", () => {
     expect(parseCertFreshnessState(certSample({ status: "low-days" }).replace(/\n/g, "\r\n"))?.status).toBe("low-days");
+  });
+});
+
+// ── ops.static_addressing ────────────────────────────────────────────────────
+
+/**
+ * The exact field set catch_static_pins writes, in its own order. Seven graded
+ * pins with three skipped is the live shape of the shipped override file: ten
+ * declarations, three of them for one-shot helpers that have no container while
+ * the stack sits idle.
+ */
+function pinSample(over: Record<string, string | number> = {}): string {
+  const f: Record<string, string | number> = {
+    at: SAMPLE_AT,
+    status: "ok",
+    file: "/volume1/docker/care-erp-github/care-on-synology1/docker-compose.override.yml",
+    project: "care-erp-github",
+    containers: 9,
+    rows: 7,
+    skipped: 3,
+    missing: 0,
+    wrong: 0,
+    missing_rows: "",
+    wrong_rows: "",
+    ...over,
+  };
+  return Object.entries(f).map(([k, v]) => `${k}=${v}\n`).join("");
+}
+
+describe("ops.static_addressing — are the override file's addresses actually on the containers?", () => {
+  const pins = (over: Record<string, string | number> = {}): OpsCtx =>
+    ctx({ staticPins: (): OpsStaticPinsState | null => parseStaticPinsState(pinSample(over)) });
+
+  it("no record directory on this host → SKIPPED (a dev box has no compose stack)", async () => {
+    const c = await run("ops.static_addressing", ctx({ staticPins: null }));
+    expect(c.status).toBe("SKIPPED");
+    expect(c.message).toMatch(/this light is for the NAS deploy/);
+  });
+
+  // A guard that predates this leg has no pin block, which is a different fact
+  // from a stack that is pinned, and the fix is different too (fetch + the
+  // symlink, not compose).
+  it("mounted but no parsable record → UNKNOWN naming the guard, not the containers", async () => {
+    const c = await run("ops.static_addressing", ctx({ staticPins: () => null }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.recommendedAction).toContain("recover-guard.sh");
+    expect(c.recommendedAction).toContain("SYMLINK");
+    expect(c.message).not.toMatch(/containers?\s+(are|hold)/);
+  });
+
+  it("every declared pin present → PASS, quoting the graded set and naming the skipped ones", async () => {
+    const c = await run("ops.static_addressing", pins());
+    expect(c.status).toBe("PASS");
+    expect(c.message).toMatch(/all 7 graded pin\(s\) are present in 9 container\(s\) of project care-erp-github/);
+    expect(c.message).toContain("3 declared for one-shot services with no container right now");
+    expect(c.metadata).toMatchObject({ legStatus: "ok", graded: 7, skipped: 3, missing: 0, wrong: 0 });
+  });
+
+  // Nothing in the PASS sentence should be invented when the file declares no
+  // one-shot services at all — the clause is conditional on the count.
+  it("leaves the one-shot clause off the message when nothing was skipped", async () => {
+    const c = await run("ops.static_addressing", pins({ skipped: 0 }));
+    expect(c.status).toBe("PASS");
+    expect(c.message).not.toMatch(/one-shot/);
+  });
+
+  // This is the state the leg was written for: care-api recreated at 21:19 on
+  // 2026-11-29 through a `-f docker-compose.yml` command, which silently stops
+  // compose merging the override. The ERP answered 200 across the whole gap and
+  // every other light stayed green, so FAIL is the only honest verdict — and the
+  // action has to name the plain command form, since re-running the command that
+  // caused it is the obvious wrong fix.
+  it("the 2026-11-29 shape → FAIL that names each dropped pin and the command form that restores it", async () => {
+    const c = await run("ops.static_addressing", pins({
+      status: "unpinned", rows: 7, missing: 5,
+      missing_rows: "api/HOST/db,api/HOST/redis,web/HOST/db,api/IP/-/192.168.112.5,web/IP/-/192.168.112.4",
+    }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("5 of 7 pin(s)");
+    expect(c.message).toContain("api/HOST/db");
+    expect(c.message).toContain("Docker's embedded DNS");
+    expect(c.message).toMatch(/The ERP looks normal right now; that is the trap/);
+    expect(c.recommendedAction).toContain("docker compose -p care-erp-github up -d --no-deps api web");
+    expect(c.recommendedAction).toMatch(/no -f argument/);
+    expect(c.recommendedAction).toContain("care-deploy.lock");
+  });
+
+  it("a pin that exists with a different address → FAIL, because a wrong name is as dead as no name", async () => {
+    const c = await run("ops.static_addressing", pins({
+      status: "wrong-address", wrong: 1, wrong_rows: "api/HOST/db",
+    }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("1 pin(s) are present in the containers but carry a different address");
+    expect(c.message).toContain("api/HOST/db");
+    expect(c.recommendedAction).toMatch(/which side is authoritative/);
+  });
+
+  // The override file is tracked, so an absent copy is a repairable fact about the
+  // checkout rather than the running stack — and it means nothing on the box
+  // declares the addresses at all, which is worse than a stale declaration.
+  it("no override file at all → FAIL with the checkout that restores it", async () => {
+    const c = await run("ops.static_addressing", pins({
+      status: "no-file", rows: 0, skipped: 0, containers: 9,
+    }));
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toMatch(/is not at .* at all/);
+    expect(c.recommendedAction).toContain("git checkout -- docker-compose.override.yml");
+  });
+
+  // ── instrument faults: each of these means the leg compared nothing, and a red
+  //    for a fault the clinic cannot act on would train the desk to ignore the
+  //    light that fires when the pins are genuinely gone.
+  it("a daemon that answered nothing → UNKNOWN saying it compared nothing", async () => {
+    const c = await run("ops.static_addressing", pins({ status: "docker-unavailable", containers: 0, rows: 0, skipped: 0 }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/compared nothing/);
+    expect(c.recommendedAction).toContain("--filter label=com.docker.compose.project=care-erp-github");
+  });
+
+  it("an override file the parser read no pins out of → UNKNOWN, never a clean pass", async () => {
+    const c = await run("ops.static_addressing", pins({ status: "no-expectations", rows: 0, skipped: 0 }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/refuses to read an empty expectation list as a healthy stack/);
+    expect(c.recommendedAction).toContain("flow-style");
+  });
+
+  it("a stack with none of the declared services running → UNKNOWN, not ok", async () => {
+    const c = await run("ops.static_addressing", pins({ status: "no-running-pins", rows: 0, skipped: 10, containers: 2 }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/nothing to grade/);
+  });
+
+  it("a record the leg stopped writing is the guard's failure, not the stack's", async () => {
+    const c = await run("ops.static_addressing", pins({ at: SAMPLE_AT - 16 * 3600 }));
+    expect(c.status).toBe("UNKNOWN");
+    expect(c.message).toMatch(/has not written a record in 16h/);
+    expect(c.recommendedAction).toContain("/etc/crontab");
+  });
+
+  // One dead crontab line must not light up two reds, and a stale pin sample
+  // cannot prove the containers are wrong right now — so the guard's own staleness
+  // outranks the status word stored inside the record.
+  it("staleness outranks the verdict: an old unpinned record is UNKNOWN, not FAIL", async () => {
+    const stale = await run("ops.static_addressing", pins({
+      at: SAMPLE_AT - (DEFAULT_THRESHOLDS.guardStaleMinutes + 1) * 60,
+      status: "unpinned", missing: 5, missing_rows: "api/HOST/db,api/HOST/redis,web/HOST/db,api/IP/-/1,web/IP/-/2",
+    }));
+    expect(stale.status).toBe("UNKNOWN");
+    expect(stale.message).not.toMatch(/embedded DNS — which dockerd serves/);
+
+    // Exactly at the bound the record is still the guard's own current tick.
+    const at = await run("ops.static_addressing", pins({
+      at: SAMPLE_AT - DEFAULT_THRESHOLDS.guardStaleMinutes * 60,
+    }));
+    expect(at.status).toBe("PASS");
+  });
+
+  it("refuses a record whose counts disagree with its lists, so the light cannot hide pins", async () => {
+    const c = await run("ops.static_addressing", ctx({
+      staticPins: (): OpsStaticPinsState | null => parseStaticPinsState(pinSample({ missing: 5, missing_rows: "api/HOST/db" })),
+    }));
+    expect(c.status).toBe("UNKNOWN");
+  });
+});
+
+describe("parseStaticPinsState — only the leg's own record counts as a comparison", () => {
+  it("reads the live record shape into fields the light can grade", () => {
+    const s = parseStaticPinsState(pinSample({
+      status: "unpinned", missing: 2, missing_rows: "api/HOST/db,web/HOST/db",
+    }));
+    expect(s).toMatchObject({
+      atSeconds: SAMPLE_AT,
+      status: "unpinned",
+      project: "care-erp-github",
+      containers: 9,
+      rows: 7,
+      skipped: 3,
+      missing: 2,
+      wrong: 0,
+    });
+    expect(s?.missingRows).toEqual(["api/HOST/db", "web/HOST/db"]);
+    expect(s?.wrongRows).toEqual([]);
+  });
+
+  it("accepts every status word the leg writes, and rejects the ones it does not", () => {
+    for (const st of ["ok", "unpinned", "wrong-address", "no-file", "no-expectations",
+      "no-running-pins", "docker-unavailable", "no-tally"]) {
+      expect(parseStaticPinsState(pinSample({ status: st })), st).not.toBeNull();
+    }
+    expect(parseStaticPinsState(pinSample({ status: "fine" }))).toBeNull();
+    expect(parseStaticPinsState(pinSample({ status: "OK" }))).toBeNull();
+  });
+
+  it("refuses a record it cannot cross-check", () => {
+    for (const bad of [
+      "",
+      "at=0\nstatus=ok\ncontainers=9\nrows=7\nskipped=3\nmissing=0\nwrong=0",       // 1970 is not a tick
+      `at=${SAMPLE_AT}\ncontainers=9\nrows=7\nskipped=3\nmissing=0\nwrong=0`,        // no verdict at all
+      `at=${SAMPLE_AT}\nstatus=ok\nrows=7\nskipped=3\nmissing=0\nwrong=0`,           // no denominator
+      `at=${SAMPLE_AT}\nstatus=ok\ncontainers=x\nrows=7\nskipped=3\nmissing=0\nwrong=0`,
+      `at=${SAMPLE_AT}\nstatus=ok\ncontainers=9\nrows=-1\nskipped=3\nmissing=0\nwrong=0`,
+      `at=${SAMPLE_AT}\nstatus=ok\ncontainers=9\nrows=7\nskipped=3\nmissing=5\nwrong=0\nmissing_rows=api/HOST/db`,
+      `at=${SAMPLE_AT}\nstatus=ok\ncontainers=9\nrows=7\nskipped=3\nmissing=0\nwrong=2\nwrong_rows=api/IP/-/192.168.112.5`,
+    ]) {
+      expect(parseStaticPinsState(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+
+  it("treats an empty list field as the zero it is paired with", () => {
+    const s = parseStaticPinsState(pinSample());
+    expect(s?.missing).toBe(0);
+    expect(s?.missingRows).toEqual([]);
+  });
+
+  it("tolerates CRLF, because the record is written by sh and read in a container", () => {
+    expect(parseStaticPinsState(pinSample({ status: "unpinned" }).replace(/\n/g, "\r\n"))?.status).toBe("unpinned");
   });
 });

@@ -20,11 +20,13 @@ import {
   parseDaemonState,
   parseBackupFreshnessState,
   parseCertFreshnessState,
+  parseStaticPinsState,
   type OpsCtx,
   type OpsGuardState,
   type OpsDaemonState,
   type OpsBackupFreshnessState,
   type OpsCertFreshnessState,
+  type OpsStaticPinsState,
   type ProbeFn,
   type ProbeResult,
   type QueryFn,
@@ -303,6 +305,24 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
       }
     : null;
 
+  // The pin leg's record, from the same directory and for the same reason as the
+  // one above: its producer is the guard's root cron tick, because the api
+  // container cannot see the container config it is meant to report on. Reading
+  // `docker inspect` from inside the thing being inspected would have the light
+  // certify its own plumbing, and the whole point is that the plumbing was changed
+  // by something outside it.
+  const staticPinsFile =
+    env.CARE_STATIC_PINS_STATE || "/volume1/docker/care-deploy-logs/static-pins-state";
+  const staticPins = certFreshnessDirPresent
+    ? (): OpsStaticPinsState | null => {
+        try {
+          return parseStaticPinsState(readFileSync(staticPinsFile, "utf8"));
+        } catch {
+          return null;
+        }
+      }
+    : null;
+
   return {
     now: input.now,
     mode: input.mode,
@@ -331,6 +351,7 @@ export async function buildOpsContext(input: BuildCtxInput): Promise<OpsCtx> {
     daemonState,
     backupFreshness,
     certFreshness,
+    staticPins,
     thresholds: DEFAULT_THRESHOLDS,
   };
 }
