@@ -37,6 +37,8 @@ import {
 } from "./overnightDraftQueue";
 import { compareOvernightDraftRows } from "./overnightAiDraftStatus";
 import { classifyOvernightDraftYield, type DraftYield } from "./overnightDraftYield";
+import { classifyOvernightModelProvenance, type ModelProvenance } from "./overnightModelProvenance";
+import { cachedOllamaModelDigest } from "./ollamaModelDigest";
 import {
   probeOllamaReachable,
   getProviderEndpointUrl,
@@ -612,6 +614,73 @@ export async function readOvernightDraftYield(
   );
 }
 
+/**
+ * Which model binary the overnight lane is running, against the binaries its drafts
+ * recorded. Counted in the database for the same reason the yield is: the answer
+ * must not depend on how many studies a night produces.
+ *
+ * `endpointUrl` is passed in rather than resolved here, so the question is asked of
+ * the endpoint the lane will actually use (`effectiveInferenceEndpoint`) and not of
+ * `OLLAMA_BASE_URL`, which on the clinic box can name a different machine. A probe
+ * failure arrives as a null digest and reads as BOX_SILENT, never as an error: the
+ * panel's job is to say what is known, and an unreachable box is one of the answers.
+ *
+ * `probeDigest` is the test seam — the cached reader itself hits the network.
+ */
+export async function readOvernightModelProvenance(options: {
+  tag: string;
+  endpointUrl: string | null;
+  windowHours?: number;
+  studyInstanceUids?: string[];
+  probeDigest?: (endpointUrl: string | null, model: string) => Promise<string | null>;
+}): Promise<ModelProvenance> {
+  const windowHours = options.windowHours ?? 24;
+  const tag = (options.tag || "").trim();
+  const since = new Date(Date.now() - windowHours * 3_600_000);
+  const digestCol = aiShadowDraftsTable.modelDigest;
+  const hasDigest = and(sql`${digestCol} is not null`, sql`${digestCol} <> ''`);
+  const scoped = options.studyInstanceUids && options.studyInstanceUids.length > 0
+    ? and(gte(aiShadowDraftsTable.createdAt, since), inArray(aiShadowDraftsTable.studyInstanceUid, options.studyInstanceUids))
+    : gte(aiShadowDraftsTable.createdAt, since);
+
+  const [agg] = await db
+    .select({
+      drafts: sql<number>`count(*)::int`,
+      rowsWithDigest: sql<number>`count(*) filter (where ${hasDigest})::int`,
+      distinctDigests: sql<number>`count(distinct ${digestCol}) filter (where ${hasDigest})::int`,
+    })
+    .from(aiShadowDraftsTable)
+    .where(scoped);
+
+  // `id` breaks a created_at tie so "newest" is one row, not whichever the planner
+  // returns first when a night writes two drafts in the same second.
+  const [newest] = await db
+    .select({ modelDigest: digestCol, createdAt: aiShadowDraftsTable.createdAt })
+    .from(aiShadowDraftsTable)
+    .where(scoped)
+    .orderBy(desc(aiShadowDraftsTable.createdAt), desc(aiShadowDraftsTable.id))
+    .limit(1);
+
+  let currentDigest: string | null = null;
+  if (tag) {
+    const probe = options.probeDigest ?? ((endpoint, model) => cachedOllamaModelDigest(endpoint, model));
+    currentDigest = await probe(options.endpointUrl, tag);
+  }
+
+  return classifyOvernightModelProvenance(
+    {
+      tag,
+      drafts: agg?.drafts ?? 0,
+      rowsWithDigest: agg?.rowsWithDigest ?? 0,
+      distinctDigests: agg?.distinctDigests ?? 0,
+      lastDraftDigest: newest?.modelDigest ?? null,
+      lastDraftAt: newest?.createdAt ?? null,
+      currentDigest,
+    },
+    windowHours,
+  );
+}
+
 /** Compact overnight diagnostics — consumer heartbeat + queue truth, not Ollama health. */
 export async function getOvernightDiagnostics() {
   let cfg = DEFAULT_SCHEDULER;
@@ -728,6 +797,19 @@ export async function getOvernightDiagnostics() {
   } catch (err) {
     logger.warn({ err }, "overnight diagnostics: draft yield unreadable");
   }
+  // Which binary the drafts came from, and whether it is still that one. Probed
+  // against the endpoint the lane would use; a null digest is a verdict (BOX_SILENT),
+  // not a failure, so an unreachable box reads as unproven instead of unchanged.
+  let modelProvenance: ModelProvenance | null = null;
+  try {
+    modelProvenance = await readOvernightModelProvenance({
+      tag: model,
+      endpointUrl: effectiveInferenceEndpoint,
+      windowHours: 24,
+    });
+  } catch (err) {
+    logger.warn({ err }, "overnight diagnostics: model provenance unreadable");
+  }
   return {
     timezone: "Asia/Kolkata",
     scheduler: schedulersOn ? "running" : "not_running",
@@ -762,6 +844,7 @@ export async function getOvernightDiagnostics() {
     oldestQueuedAt: stats.oldestQueuedAt,
     lastSuccessfulDraftAt: stats.lastSuccessfulDraftAt,
     draftYield,
+    modelProvenance,
     lastError: stats.lastError,
     lastErrorAt: stats.lastErrorAt,
     lastHeartbeat: hb.lastCronTickAt,
