@@ -44,7 +44,11 @@ describe("AI draft generate outcome is stated, not swallowed", () => {
   // panel calls the tested wording instead of dropping the response the way it did.
   it("is the panel's own path, and it no longer discards the response", () => {
     const src = readFileSync(resolve(import.meta.dirname, "../components/ai/AiDraftPanel.tsx"), "utf8");
-    expect(src).toContain("describeAiGenerateOutcome(await aiClient.generate(");
+    // The arrival watch had to name the awaited response, so the pin is the pair in order
+    // rather than one nested call: what came back is still what the sentence reads.
+    expect(src).toMatch(
+      /const outcome = await aiClient\.generate\(studyInstanceUid, modality\);[\s\S]{0,40}setGenerateNote\(describeAiGenerateOutcome\(outcome\)\);/,
+    );
     expect(src).toContain("describeAiGenerateFailure(e)");
     expect(src).toContain('data-testid="ai-generate-outcome"');
     expect(src).not.toMatch(/try\s*\{\s*await aiClient\.generate\([^)]*\);\s*\}\s*finally/);

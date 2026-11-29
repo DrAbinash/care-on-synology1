@@ -116,8 +116,12 @@ export const aiClient = {
         `/api/ai/draft?studyInstanceUid=${encodeURIComponent(studyInstanceUid)}${modality ? `&modality=${encodeURIComponent(modality)}` : ""}`,
       ),
     ),
+  // `scheduleStudy` answers `{ enqueued, reason, jobId? }` and the route passes it through
+  // verbatim (`res.json(result)` at `routes/aiClinical.ts:109`), so `jobId` is on the wire
+  // today — declaring it is what lets the panel tie a follow-up watch to the job it queued
+  // rather than to a guess.
   generate: (studyInstanceUid: string, modality?: string | null) =>
-    api.post<{ enqueued: boolean; reason: string }>(`/api/ai/generate`, { studyInstanceUid, modality }),
+    api.post<{ enqueued: boolean; reason: string; jobId?: number | null }>(`/api/ai/generate`, { studyInstanceUid, modality }),
   feedback: (draftId: number, body: { studyInstanceUid: string; findingKey?: string; action: "accept" | "edit" | "ignore" | "reject"; editedText?: string }) =>
     api.post<{ ok: boolean }>(`/api/ai/draft/${draftId}/feedback`, body),
   getPreferences: () => api.get<AiPreferences | null>(`/api/ai/preferences`),
