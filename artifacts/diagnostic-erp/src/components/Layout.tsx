@@ -95,7 +95,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useVersionCheck } from "@/hooks/useVersionCheck";
 import { useServerFeatureFlags } from "@/hooks/useServerFeatureFlags";
 import { useCareTime } from "@/hooks/useCareTime";
-import { useIsMobile } from "@/hooks/use-mobile";
+import { useIsBelowLg } from "@/hooks/use-mobile";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { useGlobalScanner } from "@/hooks/useGlobalScanner";
 import { api } from "@/lib/fetchApi";
@@ -396,17 +396,20 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
   const [location, navigate] = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const isMobile = useIsMobile();
+  // The sidebar returns to the layout at Tailwind's `lg` (1024px), not at the
+  // 768px mobile breakpoint, so the shell switches on `lg` too. Between the two
+  // a tablet got neither an in-flow sidebar nor a hamburger.
+  const compactNav = useIsBelowLg();
   const [autoMinimise] = useState(() => localStorage.getItem("sidebarAutoMinimise") === "1");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("sidebarAutoMinimise") === "1");
   const session = readStaffSession();
 
-  // Auto-close the mobile overlay sidebar when the viewport expands to ≥768px
-  // (desktop). This prevents a stale open-state when the user rotates their
-  // device or resizes a browser window while the drawer is visible.
+  // Auto-close the drawer sidebar when the viewport expands past `lg` and the
+  // sidebar takes its column back. This prevents a stale open-state when the
+  // user rotates their device or resizes a browser window while the drawer is visible.
   useEffect(() => {
-    if (!isMobile && sidebarOpen) setSidebarOpen(false);
-  }, [isMobile, sidebarOpen]);
+    if (!compactNav && sidebarOpen) setSidebarOpen(false);
+  }, [compactNav, sidebarOpen]);
 
   // The Radiology Reporting Workspace requests this app sidebar be minimised
   // while the radiologist is working. It emits `care:viewer-focus` and
@@ -981,21 +984,22 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-screen overflow-hidden bg-background">
       {/* Mobile overlay */}
-      {isMobile && sidebarOpen && (
+      {compactNav && sidebarOpen && (
         <div
           className="fixed inset-0 bg-black/50 z-20"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
-      {/* Desktop sidebar — hidden on mobile via conditional render so there's
-          no Tailwind display-utility conflict between "flex" and "hidden" */}
-      {!isMobile && (
+      {/* Desktop sidebar — rendered only at ≥lg so there is no in-flow column
+          below the breakpoint. The class string must not carry both `fixed` and
+          `relative`: `relative` wins, and an off-screen translated sidebar keeps
+          reserving its width. */}
+      {!compactNav && (
       <aside
         className={cn(
-          "fixed lg:static inset-y-0 left-0 z-30 flex flex-col border-r border-sidebar-border transition-all duration-200 relative overflow-hidden",
-          sidebarCollapsed ? "w-14" : "w-52",
-          sidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+          "relative z-30 flex flex-col border-r border-sidebar-border transition-all duration-200 overflow-hidden",
+          sidebarCollapsed ? "w-14" : "w-52"
         )}
         style={{ background: theme.gradient }}
       >
@@ -1017,16 +1021,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               <div className="text-[11px] uppercase tracking-wider text-sidebar-foreground/60 font-medium">{clinic?.tagline || "Billing ERP"}</div>
             </div>
           )}
-          {/* Collapse toggle — desktop only */}
+          {/* Collapse toggle — the sidebar only renders at ≥lg, so no variant gate */}
           <button
-            className={cn("hidden lg:flex items-center justify-center text-sidebar-foreground/60 hover:text-sidebar-foreground hover:bg-white/10 transition-colors rounded-md p-1", sidebarCollapsed ? "" : "ml-auto")}
+            className={cn("flex items-center justify-center text-sidebar-foreground/60 hover:text-sidebar-foreground hover:bg-white/10 transition-colors rounded-md p-1", sidebarCollapsed ? "" : "ml-auto")}
             title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             onClick={() => setSidebarCollapsed((c) => !c)}
           >
             {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-          </button>
-          <button className={cn("lg:hidden text-sidebar-foreground", sidebarCollapsed ? "" : "ml-auto")} onClick={() => setSidebarOpen(false)}>
-            <X size={16} />
           </button>
         </div>
 
@@ -1330,7 +1331,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       </aside>
       )}
 
-      {isMobile && (
+      {compactNav && (
         <div
           className={cn(
             "fixed inset-y-0 left-0 z-30 flex flex-col border-r border-sidebar-border transition-transform duration-200 overflow-hidden w-52",
@@ -1408,10 +1409,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
       {/* Main */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
-        {/* ── Mobile top bar ─────────────────────────────────────────────────
-            Hamburger (☰) opens the slide-in sidebar. Title shows current
-            module. Right side: fullscreen + dark-mode toggles. */}
-        {isMobile && (
+        {/* ── Compact top bar (below lg) ─────────────────────────────────────
+            Hamburger (☰) opens the slide-in sidebar — phones and tablets alike.
+            Title shows current module. Right side: fullscreen + dark-mode toggles. */}
+        {compactNav && (
           <header
             className="sticky top-0 z-10 flex items-center gap-2 px-3 py-2 border-b border-border bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/80"
             style={{ minHeight: 52 }}
@@ -1443,7 +1444,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
         {/* Desktop top-right control bar — hide while reporting to reclaim
             the empty horizontal strip above the writing column. */}
-        {!isMobile && !workspaceFocusActive && (
+        {!compactNav && !workspaceFocusActive && (
           <div className="flex items-center justify-end gap-1 px-3 py-0.5 border-b border-border/40 bg-card/50">
             <GlobalCommandPalette />
             <FullscreenToggle />
