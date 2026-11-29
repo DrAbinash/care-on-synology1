@@ -14,6 +14,7 @@ import {
   radiologyWorklistTable,
   patientsTable,
   testsTable,
+  aiReportComposeJobsTable,
 } from "@workspace/db/schema";
 import { createTestApp, hasDatabaseUrl } from "../testSupport/apiTestApp";
 import { compactStudyDateDay, worklistDateConditions } from "../lib/pacs/worklistDateFilter";
@@ -596,5 +597,162 @@ describe.skipIf(!dbReady)("pacs-worklist priority triage — request level", () 
       (r) => r.id === worklistIds[0],
     );
     expect(statRow?.priority).toBe("stat");
+  });
+});
+
+/**
+ * Compose provenance on the list payload.
+ *
+ * `ai_compose_status` stores the same "READY" for a draft a local model wrote and
+ * for one the deterministic fallback assembled with no model at all, and the
+ * worklist row holds nothing else about which it was. Measured in production
+ * 2026-11-30: 3 rows carried READY for a `model='deterministic',
+ * fallback_used=true` job, so the queue badge told the radiologist "AI READY" for
+ * text no AI produced. The badge's only honest input is the job row the worklist
+ * points at, so the list route reads `fallback_used`/`model` from it and ships
+ * `aiComposeFallback`.
+ *
+ * Request-level on purpose: the field has to survive the heavy-column strip
+ * (`omitHeavyPacsWorklistRows`) and arrive on the row the page renders.
+ */
+describe.skipIf(!dbReady)("pacs-worklist compose provenance — request level", () => {
+  let app: Express;
+  const marker = `pacsfb-${randomUUID().slice(0, 8)}`;
+  const token = `vitest-fb-token-${randomUUID()}`;
+  let userId = 0;
+  const worklistIds: number[] = [];
+  const jobIds: number[] = [];
+
+  /** A READY compose row, differing only in who wrote the draft. */
+  const seedJob = async (worklistId: number, model: string, fallbackUsed: boolean) => {
+    const [job] = await db
+      .insert(aiReportComposeJobsTable)
+      .values({
+        worklistId,
+        status: "READY",
+        model,
+        fallbackUsed,
+        sourceReportRevision: marker,
+        sourceFindingsHash: `${marker}-f`,
+        sourceImpressionHash: `${marker}-i`,
+        inputHash: `${marker}-in`,
+        inputSnapshotJson: JSON.stringify({ findings: "probe", impression: "probe" }),
+      })
+      .returning();
+    jobIds.push(job.id);
+    await db
+      .update(radiologyWorklistTable)
+      .set({ aiComposeStatus: "READY", aiComposeJobId: job.id })
+      .where(eq(radiologyWorklistTable.id, worklistId));
+    return job.id;
+  };
+
+  const seedRow = async (name: string) => {
+    const [wl] = await db
+      .insert(radiologyWorklistTable)
+      .values({
+        patientName: `Fallback Probe ${name} ${marker}`,
+        modality: "MR",
+        status: "STUDY_RECEIVED",
+        studyDescription: `compose provenance ${name}`,
+        studyDate: "20260904",
+        accessionNumber: `ACC-FB-${name}-${marker}`,
+        studyInstanceUID: `1.2.840.fb.${name}.${marker}`,
+        aiDraftStatus: "NONE",
+      })
+      .returning();
+    worklistIds.push(wl.id);
+    return wl.id;
+  };
+
+  beforeAll(async () => {
+    app = await createTestApp();
+    const [user] = await db
+      .insert(usersTable)
+      .values({
+        name: `Pacs Fb ${marker}`,
+        email: `${marker}@vitest.invalid`,
+        username: marker,
+        role: "admin",
+        permissions: JSON.stringify(["/radiology", "/orders", "/patients", "/reports"]),
+        pin: "0000",
+        isActive: true,
+      })
+      .returning();
+    userId = user.id;
+    await db.insert(portalSessionsTable).values({
+      token,
+      scope: "staff",
+      subjectId: user.id,
+      subjectName: user.name,
+      expiresAt: new Date(Date.now() + 60 * 60_000),
+    });
+  });
+
+  afterAll(async () => {
+    if (jobIds.length > 0) {
+      await db.delete(aiReportComposeJobsTable).where(inArray(aiReportComposeJobsTable.id, jobIds));
+    }
+    if (worklistIds.length > 0) {
+      await db.delete(radiologyWorklistTable).where(inArray(radiologyWorklistTable.id, worklistIds));
+    }
+    if (token) await db.delete(portalSessionsTable).where(eq(portalSessionsTable.token, token));
+    if (userId) await db.delete(usersTable).where(eq(usersTable.id, userId));
+  });
+
+  it("flags a READY draft the deterministic fallback wrote", async () => {
+    const id = await seedRow("det");
+    await seedJob(id, "deterministic", true);
+    const res = await request(app)
+      .get("/api/radiology/pacs-worklist")
+      .set("Authorization", `Bearer ${token}`)
+      .expect(200);
+    const row = (res.body as Array<Record<string, unknown>>).find((r) => r.id === id);
+    expect(row).toBeTruthy();
+    expect(row).toHaveProperty("aiComposeStatus", "READY");
+    expect(row!.aiComposeFallback, "no model wrote this draft").toBe(true);
+  });
+
+  it("does not flag a READY draft a real model answered", async () => {
+    const id = await seedRow("model");
+    await seedJob(id, "qwen3:14b", false);
+    const res = await request(app)
+      .get("/api/radiology/pacs-worklist")
+      .set("Authorization", `Bearer ${token}`)
+      .expect(200);
+    const row = (res.body as Array<Record<string, unknown>>).find((r) => r.id === id);
+    expect(row).toBeTruthy();
+    expect(row).toHaveProperty("aiComposeStatus", "READY");
+    expect(row!.aiComposeFallback).toBe(false);
+  });
+
+  it("names a fallback by the model column even when the flag was never set", async () => {
+    // The job writer has set both fields since the fallback lane existed, but a
+    // row that only carries `model='deterministic'` must still read as fallback:
+    // the badge's claim is about who wrote the text, and a stale boolean cannot
+    // make an Ollama answer out of it.
+    const id = await seedRow("modelonly");
+    await seedJob(id, "deterministic", false);
+    const res = await request(app)
+      .get("/api/radiology/pacs-worklist")
+      .set("Authorization", `Bearer ${token}`)
+      .expect(200);
+    const row = (res.body as Array<Record<string, unknown>>).find((r) => r.id === id);
+    expect(row!.aiComposeFallback).toBe(true);
+  });
+
+  it("leaves a row with no compose job unflagged rather than guessing", async () => {
+    const id = await seedRow("nojob");
+    const res = await request(app)
+      .get("/api/radiology/pacs-worklist")
+      .set("Authorization", `Bearer ${token}`)
+      .expect(200);
+    const row = (res.body as Array<Record<string, unknown>>).find((r) => r.id === id);
+    expect(row).toBeTruthy();
+    // Absent, not false: with no job row there is no provenance to read, and the
+    // route must not invent one. The badge only renders for a status the job
+    // wrote, so an unlinked row has nothing to disclose.
+    expect(row).not.toHaveProperty("aiComposeFallback");
+    expect(row!.aiComposeFallback ?? false).toBe(false);
   });
 });

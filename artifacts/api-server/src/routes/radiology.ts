@@ -29,6 +29,7 @@ import {
   radiologyInstitutionalStylesTable,
   patientReportsTable,
   modalitiesTable,
+  aiReportComposeJobsTable,
 } from "@workspace/db/schema";
 import { and, asc, desc, eq, gte, ilike, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -986,6 +987,36 @@ radiologyRouter.get("/pacs-worklist", async (req, res) => {
       if (refined === "READY") return r;
       return { ...r, aiDraftStatus: refined };
     });
+
+    // "AI READY" must never describe a draft no AI wrote. The composer's READY
+    // status is shared by a real Ollama answer and the deterministic fallback,
+    // and the worklist row stores only the status code — so the provenance is
+    // read from the job the row points at. Bounded: measured 2026-11-30, whole
+    // production holds 9 rows with a compose job at all.
+    const { isDeterministicComposeFallback } = await import(
+      "../lib/reportComposer/composeDisplay.js"
+    );
+    const composeJobIds = [...new Set(filtered
+      .map((r) => (r as { aiComposeJobId?: number | null }).aiComposeJobId)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v)))];
+    if (composeJobIds.length > 0) {
+      const composeJobs = await db
+        .select({
+          id: aiReportComposeJobsTable.id,
+          fallbackUsed: aiReportComposeJobsTable.fallbackUsed,
+          model: aiReportComposeJobsTable.model,
+        })
+        .from(aiReportComposeJobsTable)
+        .where(inArray(aiReportComposeJobsTable.id, composeJobIds));
+      const fallbackById = new Map(
+        composeJobs.map((j) => [j.id, isDeterministicComposeFallback(j)]),
+      );
+      filtered = filtered.map((r) => {
+        const jobId = (r as { aiComposeJobId?: number | null }).aiComposeJobId;
+        if (typeof jobId !== "number") return r;
+        return { ...r, aiComposeFallback: fallbackById.get(jobId) === true };
+      });
+    }
 
     const overnightDrafts =
       req.query.overnightDrafts === "1" || req.query.overnightDrafts === "true";
