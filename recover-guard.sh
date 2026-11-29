@@ -16,7 +16,8 @@
 #   mutation-proven and merged (PR #1342); it already refuses to restart anything
 #   unless it can PROVE the defect (ERP not answering AND a service name that does
 #   not resolve), so calling it blindly every 5 minutes is a no-op on a healthy
-#   clinic — it exits 0 after one curl to /api/healthz.
+#   clinic — it exits 0 after three curls, one per door the desk actually opens
+#   (/api/healthz for the ERP, /dicom-web for the viewer, /api/health for HOPE).
 #
 # WHY IT DISARMS ITSELF
 #   The one thing an unattended mutator must not do is retry a failed mutation
@@ -34,6 +35,21 @@
 #    11 the daemon does not serve — see below, this one is the loud one
 #    12 the ERP recovered and the imaging viewer did not — see below, this one
 #       is loud for exactly the same reason and must never disarm the ERP half
+#    13 the HOPE bill desk is down on its own leg — same rule as 12, see below
+#
+#   WHY rc=13 IS NOT IN THE DISARM SET EITHER
+#   HOPE is the third stack on this daemon, and since 2026-11-29 the recovery
+#   script repairs it too: hope_hospital_db is restarted when the app can no
+#   longer resolve the name `postgres`, which is the same alias loss in a
+#   different compose project. It came from a real morning — dockerd restarted at
+#   01:00 and again at 01:45, both HOPE containers survived under live-restore,
+#   the desk reported its own database unreachable, and no script in this family
+#   knew to touch it, so it stayed down until a person looked at 08:30. If a HOPE
+#   restart failing disarmed this guard, the next DNS fault on the CARE clinic
+#   would find the guard switched off — the same mistake rc=12 avoids for the
+#   viewer. Note the code HOPE can never produce: 7. Even when the HOPE database
+#   looks recreated, this leg reports 13, because the disarm set is written
+#   around CARE's database and the HOPE leg does not touch it.
 #
 #   WHY rc=12 IS NOT IN THE DISARM SET
 #   The recovery script now probes the PACS viewer's own /dicom-web leg, because
@@ -270,10 +286,11 @@ case "$rc" in
       log "LOCK-STUCK — $streak ticks in a row blocked, which is longer than any real deploy takes. Either a deploy is genuinely running or the lock is stale, and if it is stale this guard can no longer help the clinic. Its holder's pid is in /tmp/care-deploy.lock/pid; only if that pid is dead: rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock"
     fi
     ;;
-  4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it. One of those reasons is now named in the recovery log: grep the newest recover-*.log in $GUARD_DIR for 'reports its DATABASE unreachable'. If it is there, every service name resolved but care-db and care-redis had been recreated outside compose and moved onto each other's pinned addresses, so the api dials Redis on 5432 and Postgres on 6379 while every tile reads Up (healthy). That log prints the pinned/live table and the compose commands that heal it; it does not run them, because recreating the clinic database is not an unattended job." ;;
+  4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it. One of those reasons is now named in the recovery log: grep the newest recover-*.log in $GUARD_DIR for 'reports its DATABASE unreachable'. If it is there, every service name resolved but care-db and care-redis had been recreated outside compose and moved onto each other's pinned addresses, so the api dials Redis on 5432 and Postgres on 6379 while every tile reads Up (healthy). That log prints the pinned/live table and the compose commands that heal it; it does not run them, because recreating the clinic database is not an unattended job. Since 2026-11-29 the same rc=4 also covers the HOPE desk answering non-200 while its own service name still resolves — the log then prints both HOPE containers, the reverse lookup and the health body, and names its own logs instead of asking anyone to restart a working database." ;;
   9) log "rc=9 — the DNS probe could not run while the daemon serves; read the recovery log, no action taken" ;;
   11) log "rc=11 — THE DAEMON DOES NOT SERVE. Containers are up (live-restore) and the ERP is 502 from nginx's dead resolver; no script in this family can fix that, because all their actions go through the daemon. The one action that does not is a unit restart, and it is not unattended: as root run  $STALLED_DAEMON  (read-only: it prints this MainPID's own age against the load bound and what it would do), then  $STALLED_DAEMON --act  only past the bound. The bound is 4,500 s by default, not the 2,400 s it used to be: deliberate restarts measure 18-33 min but unattended crash starts were measured at 41m45s, 61m15s and 64m19s; escalating inside one of those restarts the hour-long clock from zero. Daemon-journal dumps taken at each new start are in $GUARD_DIR. Recovery log in $GUARD_DIR" ;;
   12) log "rc=12 — the ERP is answering again but the PACS viewer still will not serve /dicom-web, so studies will not open. NOT disarmed: the billing desk is protected and this is not a database fault. Inside ${CLINIC_PEAK_HOURS_START:-08:00}–${CLINIC_PEAK_HOURS_END:-18:00} IST this guard does NOT restart Orthanc either, because a restart cuts a console push mid-exam — the recovery log prints the one command that does it by hand, and the first tick outside the window runs it alone. Read the imaging lines at the end of the recovery log, and docker logs --tail 80 care-ohif" ;;
+  13) log "rc=13 — CARE is answering again but the HOPE bill desk will not serve ${HOPE_PROBE_PATH:-/api/health}, so its patients cannot be billed. NOT disarmed: this is HOPE's own leg, CARE's database was not touched, and the disarm set exists to stop retries against a damaged CARE database. The recovery log prints what hope_hospital_app can and cannot resolve, the reverse lookup that tells a missing alias from a dead network, and the container id plus volume name before and after — so it shows whether the restart happened and whether the ledger survived it. If it says the alias was NOT missing, this is not the defect and restarting the database would bounce a working one. Read the HOPE lines at the end of the newest recovery log in $GUARD_DIR, and  docker logs --tail 80 hope_hospital_app" ;;
   10) log "rc=10 — unexpected in fix mode" ;;
   5|6|7|8) log "rc=$rc — recovery ran and FAILED. Guard is DISARMED until $ACK exists." ;;
   *) log "rc=$rc — see the recovery log in $GUARD_DIR" ;;

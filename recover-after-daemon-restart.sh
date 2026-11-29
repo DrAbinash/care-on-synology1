@@ -53,6 +53,28 @@
 #   Orthanc answering on its own socket says nothing about the route the viewer
 #   uses to reach it.
 #
+#   HOPE IS THE THIRD STACK ON THIS DAEMON, AND SINCE 2026-11-29 IT IS ON THE
+#   SAME SELF-HEAL LIST. It got here the hard way. dockerd restarted itself at
+#   01:00:09 IST that morning (load 557, ping_rc=28) and again at 01:45; both
+#   HOPE containers survived under live-restore, and the app lost the compose
+#   service alias for the database it dials by name. The desk opened and reported
+#   its own database unreachable, and nothing repaired it — not because the repair
+#   was hard, but because HOPE was on no list this script read. The one action
+#   that fixed it took 20 seconds:
+#
+#     docker exec hope_hospital_app getent hosts postgres   -> rc=2 (not found)
+#     docker exec hope_hospital_db  getent hosts hope_hospital_app -> 192.168.64.4
+#     docker restart -t 20 hope_hospital_db                 -> alias resolves, 200
+#
+#   The reverse direction resolving while the forward one does not is the same
+#   signature as case 2 above: the alias belongs to the container that was
+#   adopted last, so the DB is what gets restarted, not the app. The patient
+#   count was 11 before and 11 after and restarts=0, which is why this leg uses
+#   `docker restart` on a container name rather than `compose restart`: the
+#   recorded route to an empty hope_pgdata is a compose run under a project name
+#   that does not match the volume's label, and a recovery script has no business
+#   guessing a project label at 2 a.m. See 3c below.
+#
 # WHY THE ORDER IS db, redis, api, web — AND WHY IT IS ONE AT A TIME
 #   Running `compose restart db redis api` in one command brought care-api up at
 #   07:50:58Z and care-db at 07:51:04Z: compose does not honour the argument
@@ -228,6 +250,40 @@ PACS_RESTART_COOLDOWN_S="${PACS_RESTART_COOLDOWN_S:-3600}"
 # nginx reached Orthanc, which asking Orthanc's own :8042/system cannot.
 PACS_PROBE_PATH="/dicom-web/studies?limit=1"
 
+# ── The HOPE leg ─────────────────────────────────────────────────────────────
+# A third compose project on the same daemon, deployed out of
+# /volume1/docker/hope-erp-github/hope with container_names that do NOT carry
+# the ERP's care- prefix. Nothing here needs HOPE to be installed: every leg
+# below is gated on hope_declared(), and a box without it behaves exactly as it
+# did before this block existed.
+#
+# The name the app dials is the compose SERVICE name `postgres`, not the
+# container name — hope/docker-compose.yml says so in its own comment, because
+# it resolves only while both containers share hope_erp_network. That is the
+# record the daemon dropped on 2026-11-29, so it is the record probed here.
+#
+# Overridable for one reason: it is the seam a test pins to prove the repair
+# branch runs without waiting for a real daemon crash. Nothing in production
+# sets it, and the value on this box is `postgres`.
+HOPE_DEPLOY_DIR="${HOPE_DEPLOY_DIR:-/volume1/docker/hope-erp-github/hope}"
+HOPE_DB_CONTAINER="hope_hospital_db"
+HOPE_APP_CONTAINER="hope_hospital_app"
+HOPE_DB_SERVICE="${HOPE_DB_SERVICE:-postgres}"
+# The app's published port — resolved from HOPE's .env in Step 1 below, because
+# the container itself listens on 5000 and only the mapping is a per-box choice.
+# /api/health is the door that reports the database, so it is the door that
+# proves the repair — 200 when the app reaches postgres, 503 with "unreachable"
+# in the body when it does not. Measured both ways on 2026-11-29.
+HOPE_APP_PORT="${HOPE_APP_PORT:-}"
+HOPE_PROBE_PATH="${HOPE_PROBE_PATH:-/api/health}"
+HOPE_READY_TIMEOUT="${HOPE_READY_TIMEOUT:-150}"
+# At most one HOPE database restart per window, stamped beside the PACS one.
+# Same reason: a desk that stays down after its database was restarted is not
+# fixed by a second restart, and a tick every five minutes would bounce the
+# billing database all night.
+HOPE_RESTART_COOLDOWN_S="${HOPE_RESTART_COOLDOWN_S:-3600}"
+HOPE_STAMP_NAME="recover-last-hope-restart"
+
 # Where the locks live. They are machine-global by default so that two runs of
 # this script cannot overlap and so a deploy can refuse to start beside a
 # recovery — but they can be pointed elsewhere, which is what lets the test
@@ -328,6 +384,23 @@ host_port() {
   local p=""
   [ -f "$DEPLOY_DIR/.env" ] && p="$(sed -n 's/^HOST_PORT=//p' "$DEPLOY_DIR/.env" | tail -1 | tr -d '[:space:]')"
   printf '%s' "${p:-8888}"
+}
+
+# HOPE publishes its app on APP_PORT (7080 on this box), and that key is in
+# HOPE's own .env, not the ERP's. Read it the same way rather than trusting the
+# default: if the desk is ever republished on another port, a hardcoded probe
+# would report HOPE down forever and the guard would chase a defect that does not
+# exist. Precedence is operator override, then HOPE's .env, then this box. An
+# unparsable value falls back rather than to 0, which would dial nothing.
+hope_app_port() {
+  local p=""
+  case "${HOPE_APP_PORT:-}" in
+    ''|*[!0-9]*) ;;
+    *) printf '%s' "$HOPE_APP_PORT"; return 0 ;;
+  esac
+  [ -f "$HOPE_DEPLOY_DIR/.env" ] && p="$(sed -n 's/^APP_PORT=//p' "$HOPE_DEPLOY_DIR/.env" | tail -1 | tr -d '[:space:]')"
+  case "$p" in ''|*[!0-9]*) p="" ;; esac
+  printf '%s' "${p:-7080}"
 }
 
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time "${3:-10}" "$1$2" || true; }
@@ -443,6 +516,55 @@ pacs_alias_state() {
 
 pacs_viewer_ready() { [ "$(pacs_code "$PACS_PROBE_PATH" 15)" = "200" ]; }
 
+# ── The HOPE legs ────────────────────────────────────────────────────────────
+# Asked from the host on the published port, exactly like the ERP and imaging
+# doors: no daemon call, so a wedged dockerd makes this answer fast and wrong
+# rather than hanging the run.
+hope_code() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time "${2:-10}" \
+    "http://127.0.0.1:${HOPE_APP_PORT}$1" || true
+}
+
+hope_declared() { [ -f "$HOPE_DEPLOY_DIR/docker-compose.yml" ]; }
+
+# Timed, read-only, and the weakest kind of no: a "not running" here only skips
+# the probe, it never restarts anything. Same discipline as pacs_running().
+hope_running() {
+  timeout "${DOCKER_INSPECT_TIMEOUT:-15}" docker inspect -f '{{.State.Status}}' \
+    "$HOPE_APP_CONTAINER" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# Does the name the HOPE app dials resolve? nslookup is not in that image, and
+# getent is, so the probe is the libc lookup the application itself makes.
+#
+# THREE answers, not two, with the same rule as alias_state(): a probe that
+# could not run is never read as "resolves", because "nothing is missing" is what
+# unlocks a restart. Here the codes are not guesses: `getent hosts <name>` exits
+# 2 when the host is simply not found, which is what it did to the app's view of
+# postgres at 02:07 on 2026-11-29, while exiting 0 with an address for the
+# reverse direction. 126/127 would mean getent itself is missing or unrunnable —
+# that is `dead`, and it must not send the billing database through a restart.
+hope_alias_state() {
+  local out rc=0 first
+  out="$(timeout 12 docker exec "$HOPE_APP_CONTAINER" getent hosts "$HOPE_DB_SERVICE" 2>&1)" || rc=$?
+  first="$(printf '%s' "$out" | head -1)"
+  if [ "$rc" = 2 ]; then
+    printf 'missing\t%s\n' "$first"; return 0
+  fi
+  case "$out" in
+    *"Temporary failure in name resolution"*|*NXDOMAIN*|*"Name or service not known"*)
+      printf 'missing\t%s\n' "$first"; return 0 ;;
+  esac
+  if [ "$rc" = 0 ]; then
+    printf 'ok\t%s\n' "$first"
+  else
+    printf 'dead\t%s (docker exec rc=%s)\n' "${first:-no output}" "$rc"
+  fi
+}
+
+hope_ready() { [ "$(hope_code "$HOPE_PROBE_PATH" 15)" = "200" ]; }
+
 # ── Clinic hours: the window in which the imaging stack must not be touched ──
 # The owner's ruling on this feature, 2026-11-26. The unattended tick may repair
 # the ERP's names at any hour of the day, but an Orthanc restart is held while
@@ -549,6 +671,7 @@ echo "==========================================================================
 
 HOST_PORT_NO="$(host_port)"
 BASE="http://127.0.0.1:${HOST_PORT_NO}"
+HOPE_APP_PORT="$(hope_app_port)"
 
 # ── Step 1: is the clinic broken at all? ─────────────────────────────────────
 # TWO doors are asked, because the desk has two: the ERP is the bill and the
@@ -582,6 +705,26 @@ if pacs_declared; then
   fi
 fi
 
+# The third door. HOPE bills patients of its own now, and on 2026-11-29 it was
+# the only stack that stayed broken — the ERP repaired itself at 01:40 and this
+# script found nothing to do, while the bill desk went on reporting its database
+# unreachable until someone looked at 08:30. A guard that reads two doors and
+# vouches for the third from silence is what that morning was.
+HOPE_CODE=""
+HOPE_PROBE_RAN=0
+HOPE_NOT_INSPECTABLE=0
+if hope_declared; then
+  if hope_running; then
+    HOPE_CODE="$(hope_code "$HOPE_PROBE_PATH" 15)"
+    HOPE_PROBE_RAN=1
+    printf '  %s → %s   via http://127.0.0.1:%s (HOPE bill desk)\n' \
+      "$HOPE_PROBE_PATH" "${HOPE_CODE:-no answer}" "$HOPE_APP_PORT" | tee -a "$LOG"
+  else
+    HOPE_NOT_INSPECTABLE=1
+    warn "HOPE is deployed at $HOPE_DEPLOY_DIR but no $HOPE_APP_CONTAINER container can be inspected — its leg is not probed and not claimed either."
+  fi
+fi
+
 if [ "$hz" = "200" ]; then
   if [ "$PACS_NOT_INSPECTABLE" = 1 ]; then
     # Deferred, not decided: an inspect that timed out against a wedged daemon
@@ -589,20 +732,28 @@ if [ "$hz" = "200" ]; then
     # different escalations (exit 11 with the unit restart named, versus exit 12
     # with nothing restarted). Step 2 asks the daemon over its socket first.
     DEFER_IMAGING_VERDICT=1
-  elif [ "$PACS_PROBE_RAN" = 0 ] || [ "$PACS_CODE" = "200" ]; then
+  fi
+  DOWN_LEGS=""
+  [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ] && DOWN_LEGS="$DOWN_LEGS imaging"
+  [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ] && DOWN_LEGS="$DOWN_LEGS HOPE"
+  if [ "$DEFER_IMAGING_VERDICT" = 0 ] && [ -z "$DOWN_LEGS" ]; then
     body="$(curl -s --max-time 12 "$BASE/api/health" || true)"
-    if [ "$PACS_PROBE_RAN" = 0 ]; then
-      ok "The ERP is answering, and no care-pacs stack is declared here. Nothing for this script to do."
-    else
+    if [ "$PACS_PROBE_RAN" = 0 ] && [ "$HOPE_PROBE_RAN" = 0 ]; then
+      ok "The ERP is answering, and no imaging or HOPE stack is declared here. Nothing for this script to do."
+    elif [ "$HOPE_PROBE_RAN" = 0 ]; then
       ok "The ERP and the imaging viewer are both answering. Nothing for this script to do."
+    elif [ "$PACS_PROBE_RAN" = 0 ]; then
+      ok "The ERP and the HOPE bill desk are both answering. Nothing for this script to do."
+    else
+      ok "All three doors answer — the ERP, the imaging viewer and the HOPE desk. Nothing for this script to do."
     fi
     printf '  commit=%s  artifactSha256=%s\n' \
       "$(printf '%s' "$body" | sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | head -c 12)" \
       "$(printf '%s' "$body" | sed -n 's/.*"artifactSha256":"\([0-9a-f]*\)".*/\1/p' | head -c 16)" | tee -a "$LOG"
     exit 0
-  else
-    warn "The ERP is answering but the imaging viewer is not ($PACS_CODE) — the desk is still down."
-    printf '  The ERP half below has nothing to repair; the imaging half is diagnosed like any other leg.\n' | tee -a "$LOG"
+  elif [ -n "$DOWN_LEGS" ]; then
+    warn "The ERP is answering but${DOWN_LEGS} is not — the desk is still down."
+    printf '  The ERP half below has nothing to repair; the other legs are diagnosed like any other.\n' | tee -a "$LOG"
   fi
 fi
 
@@ -647,13 +798,24 @@ fi
 # uninspectable container — and they have different escalations. The second has
 # already exited 11 above with the unit restart named, which is why the verdict
 # could not be given in Step 1.
+IMAGING_DEFER_UNRESOLVED=0
 if [ "$DEFER_IMAGING_VERDICT" = 1 ]; then
   printf '  The daemon serves, so %s really is not running: no study will open, and this\n' "$PACS_VIEWER_CONTAINER" | tee -a "$LOG"
   printf '  script does not bring up a stack that was never started. Read:\n' | tee -a "$LOG"
   printf '    cd %s && docker compose -p %s ps\n' "$PACS_DEPLOY_DIR" "$PACS_PROJECT_NAME" | tee -a "$LOG"
-  printf '%s!%s Exit 12 — the ERP is answering and the imaging stack is not up. Nothing was restarted,\n' "$YELLOW" "$NC" | tee -a "$LOG"
-  printf '  and this does NOT disarm the guard: a later DNS fault on the billing desk is still acted on.\n' | tee -a "$LOG"
-  exit 12
+  if [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ]; then
+    # Exiting here would be the old mistake in a new place: it would report on the
+    # one leg this script cannot touch and stay silent on the one it can repair.
+    # The imaging verdict is carried to the end of the run instead, where it still
+    # costs exit 12 and nothing else.
+    printf '%s!%s The imaging stack is left to an operator as above. The HOPE desk is down on its\n' "$YELLOW" "$NC" | tee -a "$LOG"
+    printf '  own leg too, and that is a repair this script has — so the run continues.\n' | tee -a "$LOG"
+    IMAGING_DEFER_UNRESOLVED=1
+  else
+    printf '%s!%s Exit 12 — the ERP is answering and the imaging stack is not up. Nothing was restarted,\n' "$YELLOW" "$NC" | tee -a "$LOG"
+    printf '  and this does NOT disarm the guard: a later DNS fault on the billing desk is still acted on.\n' | tee -a "$LOG"
+    exit 12
+  fi
 fi
 
 info "Diagnosing — containers first, then the service names the app dials"
@@ -709,6 +871,38 @@ if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
   fi
 fi
 
+# ── The HOPE half of the same question ───────────────────────────────────────
+# Asked only when the desk actually failed Step 1, answered with the same three
+# states as the ERP names, and never concluded from the compose file: what makes
+# this leg worth a restart is the app's own view of the name it dials, measured
+# from inside its own container.
+HOPE_STATE="not-probed"
+HOPE_RAW=""
+HOPE_REASON=""
+if [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ]; then
+  echo "" | tee -a "$LOG"
+  info "Diagnosing the HOPE desk (deployed at $HOPE_DEPLOY_DIR)"
+  for c in "$HOPE_APP_CONTAINER" "$HOPE_DB_CONTAINER"; do
+    printf '  %-20s %s\n' "$c" "$(di --format '{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} started={{.State.StartedAt}} restarts={{.RestartCount}}' "$c")" | tee -a "$LOG"
+  done
+  resp="$(hope_alias_state)"
+  HOPE_STATE="${resp%%$'\t'*}"
+  HOPE_RAW="${resp#*$'\t'}"
+  case "$HOPE_STATE" in
+    missing) printf '  %-16s → not found from inside %s (rc=2: the alias is gone)\n' "$HOPE_DB_SERVICE" "$HOPE_APP_CONTAINER" | tee -a "$LOG" ;;
+    ok)      printf '  %-16s → resolves\n' "$HOPE_DB_SERVICE" | tee -a "$LOG" ;;
+    *)       printf '  %-16s → PROBE DID NOT RUN: %s\n' "$HOPE_DB_SERVICE" "$HOPE_RAW" | tee -a "$LOG" ;;
+  esac
+  # The reverse direction is the discriminator between "the network is dead" and
+  # "one alias is missing". On 2026-11-29 the app could not name postgres while
+  # postgres named the app at 192.168.64.4, which is what proved the fix was a
+  # restart of the DB rather than of the network or of the app.
+  printf '  %-16s → %s\n' "reverse lookup" "$(timeout 12 docker exec "$HOPE_DB_CONTAINER" getent hosts "$HOPE_APP_CONTAINER" 2>&1 | head -1 || true)" | tee -a "$LOG"
+  HOPE_REASON="$(curl -s --max-time 12 "http://127.0.0.1:${HOPE_APP_PORT}${HOPE_PROBE_PATH}" 2>/dev/null \
+    | tr ',' '\n' | grep -i -m 3 -E 'db|database|status|unreachable' | tr -d '\r' | paste -sd' ' - || true)"
+  printf '  /api/health says: %s\n' "${HOPE_REASON:-no body read}" | tee -a "$LOG"
+fi
+
 if [ -n "${UNKNOWN// /}" ]; then
   warn "Could not read the DNS state for:$UNKNOWN — nslookup did not answer from inside $WEB_CONTAINER."
   printf '  This script will not restart the clinic on a guess. Read the raw output above;\n' | tee -a "$LOG"
@@ -725,7 +919,16 @@ if [ "$PACS_STATE" = dead ]; then
   printf '  Read: docker logs --tail 60 %s\n' "$PACS_SYNC_CONTAINER" | tee -a "$LOG"
 fi
 
-if [ -z "${MISSING// /}" ] && [ "$PACS_STATE" != "missing" ]; then
+# Same rule for HOPE: an unreadable DNS state never unlocks a database restart.
+# With the app container down, `docker exec` fails with its own rc and that is a
+# dead probe, not a missing alias — the difference matters because the repair
+# below stops the billing database.
+if [ "$HOPE_STATE" = dead ]; then
+  warn "The HOPE DNS probe did not run ($HOPE_RAW), so this script will not restart its database on a guess."
+  printf '  Read: docker logs --tail 60 %s\n' "$HOPE_APP_CONTAINER" | tee -a "$LOG"
+fi
+
+if [ -z "${MISSING// /}" ] && [ "$PACS_STATE" != "missing" ] && [ "$HOPE_STATE" != "missing" ]; then
   warn "No service name is missing, so this is NOT the live-restore DNS defect."
   # The other half of "a different reason", learned at 03:00 IST on 2026-11-26.
   # The ERP was data-dead while every line printed above said healthy: care-db and
@@ -784,6 +987,12 @@ if [ -z "${MISSING// /}" ] && [ "$PACS_STATE" != "missing" ]; then
     printf '  The viewer is not serving %s and no name is missing, so it is not this defect either:\n' "$PACS_PROBE_PATH" | tee -a "$LOG"
     printf '    docker logs --tail 80 %s\n    %s\n' "$PACS_VIEWER_CONTAINER" "curl -sS -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:${PACS_VIEWER_PORT}${PACS_PROBE_PATH}" | tee -a "$LOG"
   fi
+  if [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ]; then
+    printf '  The HOPE desk is not serving %s and its name still resolves, so this is not the alias defect\n' "$HOPE_PROBE_PATH" | tee -a "$LOG"
+    printf '  either — restarting %s would bounce a working database for nothing:\n' "$HOPE_DB_CONTAINER" | tee -a "$LOG"
+    printf '    docker logs --tail 80 %s\n    docker logs --tail 40 %s\n' "$HOPE_APP_CONTAINER" "$HOPE_DB_CONTAINER" | tee -a "$LOG"
+    printf '  and read what its own health says:  curl -s http://127.0.0.1:%s%s\n' "$HOPE_APP_PORT" "$HOPE_PROBE_PATH" | tee -a "$LOG"
+  fi
   printf '  and if the database is the fault, stop and call the owner.\n' | tee -a "$LOG"
   exit 4
 fi
@@ -801,6 +1010,18 @@ if [ "$MODE" = "check" ]; then
     printf '    cd %s && docker compose -p %s restart %s\n' "$PACS_DEPLOY_DIR" "$PACS_PROJECT_NAME" "$PACS_ORTHANC_SERVICE" | tee -a "$LOG"
     if clinic_peak_now; then
       printf '  It is %s now, so %s --fix will NOT run that line for you: an unattended Orthanc restart inside clinic hours can cut a console push mid-exam. Run it yourself if the films are needed, and the first tick outside the window does it alone.\n' "$(clinic_peak_label)" "$0" | tee -a "$LOG"
+    fi
+  fi
+  if [ "$HOPE_STATE" = "missing" ]; then
+    printf '  and for the HOPE desk, ONE container — the database owns the alias the app dials:\n' | tee -a "$LOG"
+    printf '    docker restart -t 20 %s\n' "$HOPE_DB_CONTAINER" | tee -a "$LOG"
+    printf '  then re-ask %s from inside %s; it must print an address, not exit 2.\n' "$HOPE_DB_SERVICE" "$HOPE_APP_CONTAINER" | tee -a "$LOG"
+    printf '  Deliberately NOT `compose restart`: compose resolves the project from the\n' | tee -a "$LOG"
+    printf '  directory or a -p flag, and a mismatched label is the recorded route to a fresh,\n' | tee -a "$LOG"
+    printf '  empty pgdata volume — which is a lost ledger, not a slow desk.\n' | tee -a "$LOG"
+    if [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ]; then
+      printf '  %s --fix runs that restart itself, once per %ss, and proves the database kept its\n' "$0" "$HOPE_RESTART_COOLDOWN_S" | tee -a "$LOG"
+      printf '  container id and volume before it calls the run recovered.\n' | tee -a "$LOG"
     fi
   fi
   exit 10
@@ -912,6 +1133,93 @@ if [ "$PACS_PROBE_RAN" = 1 ] && [ "${PACS_CODE:-000}" != "200" ]; then
   fi
 fi
 
+# ── Step 3c: the HOPE half ───────────────────────────────────────────────────
+# One container, restarted by its own name. NOT compose: `dc()` here would run
+# compose under the ERP's project name in the ERP's directory, and the same
+# mistake made against HOPE's project is the recorded route to a fresh, empty
+# pgdata volume — the 2026-11-22 delete that this file's own history names. A
+# restart cannot recreate a container, so it cannot lose the ledger; a `compose up
+# -d` under the wrong label can. That is why this leg does not use restart_one().
+#
+# Held to no clinic-hours rule, unlike the imaging leg, and deliberately: the ERP
+# half has always repaired names at any hour on the owner's ruling, and a stopped
+# Postgres costs a desk that is already down — HOPE got here only because the door
+# answered non-200 in the first place, so nothing that could have succeeded is in
+# flight. An Orthanc restart is different because a scanner push that arrives in
+# pieces has to be hunted down by console and a person; a failed bill save is
+# re-typed in ten seconds.
+#
+# Like the imaging half, this never exits with 5, 6 or 7. Those codes describe the
+# CARE database and they disarm the guard for the ERP; a HOPE-only failure must not
+# silence the repair of the clinic that shares the daemon. Exit is 13, reported in
+# Step 5b.
+HOPE_RESULT=skipped
+HOPE_STAMP="$LOG_DIR/$HOPE_STAMP_NAME"
+if [ "$HOPE_PROBE_RAN" = 1 ] && [ "${HOPE_CODE:-000}" != "200" ]; then
+  HOPE_RESULT=unrecovered
+  if [ "$HOPE_STATE" != "missing" ]; then
+    HOPE_RESULT=unproven
+    warn "The HOPE desk is not serving and its DNS state was not read as missing, so its database is not restarted on a guess."
+  else
+    hope_last="$(cat "$HOPE_STAMP" 2>/dev/null || echo 0)"
+    case "$hope_last" in ''|*[!0-9]*) hope_last=0 ;; esac
+    hope_since=$(( $(date +%s) - hope_last ))
+    if [ "$hope_since" -lt "$HOPE_RESTART_COOLDOWN_S" ]; then
+      HOPE_RESULT=cooling
+      warn "Not restarting $HOPE_DB_CONTAINER: it was restarted ${hope_since}s ago and the cooldown is ${HOPE_RESTART_COOLDOWN_S}s. A desk still down after that restart is not fixed by a second one, and a tick every five minutes would bounce the billing database all night."
+    else
+      echo "" | tee -a "$LOG"
+      HOPE_DB_ID_BEFORE="$(di_q --format '{{.Id}}' "$HOPE_DB_CONTAINER")"
+      HOPE_DB_VOL_BEFORE="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$HOPE_DB_CONTAINER")"
+      [ -n "$HOPE_DB_ID_BEFORE" ] || warn "$HOPE_DB_CONTAINER identity could not be read BEFORE the repair, so the after-comparison cannot prove it was not recreated."
+      info "Restarting $HOPE_DB_CONTAINER — it owns the $HOPE_DB_SERVICE alias the app dials"
+      date +%s > "$HOPE_STAMP" 2>/dev/null || warn "  Could not stamp $HOPE_STAMP, so the next tick will not know this restart happened."
+      if timeout 90 docker restart -t 20 "$HOPE_DB_CONTAINER" 2>&1 | tee -a "$LOG"; then
+        if ! wait_for "$HOPE_DB_CONTAINER to serve $HOPE_PROBE_PATH" "$HOPE_READY_TIMEOUT" hope_ready; then
+          # Postgres came back and re-registered, and the desk still says
+          # unreachable. That is the app's connection pool holding a dead socket
+          # across the restart, not a missing name — ask the name again rather
+          # than assuming, and restart the app only if the alias is now fine.
+          resp="$(hope_alias_state)"
+          HOPE_STATE="${resp%%$'\t'*}"
+          HOPE_RAW="${resp#*$'\t'}"
+          printf '  after the restart, %-12s → %s\n' "$HOPE_DB_SERVICE" "$HOPE_STATE" | tee -a "$LOG"
+          if [ "$HOPE_STATE" = "ok" ]; then
+            warn "  $HOPE_DB_SERVICE resolves now but $HOPE_APP_CONTAINER still does not serve $HOPE_PROBE_PATH — its pool is holding the dead connection."
+            info "Restarting $HOPE_APP_CONTAINER — last in the HOPE order, and only because the name already came back"
+            timeout 90 docker restart -t 15 "$HOPE_APP_CONTAINER" 2>&1 | tee -a "$LOG" || true
+            if wait_for "$HOPE_APP_CONTAINER to serve $HOPE_PROBE_PATH" "$HOPE_READY_TIMEOUT" hope_ready; then
+              HOPE_RESULT=recovered
+            fi
+          else
+            warn "  $HOPE_DB_SERVICE still does not resolve after restarting its own container, so this is not the alias defect. Read:  docker logs --tail 60 $HOPE_DB_CONTAINER"
+          fi
+        else
+          HOPE_RESULT=recovered
+        fi
+      else
+        HOPE_RESULT=failed
+        printf '%s✗ %s did not restart.%s Not retrying it, and not charging the failure to the exit codes of the CARE database repair.\n' \
+          "$RED" "$HOPE_DB_CONTAINER" "$NC" | tee -a "$LOG"
+      fi
+
+      # The ledger proof: same container, same volume. A `docker restart` cannot
+      # change either, so if it did something outside this script already acted.
+      HOPE_DB_ID_AFTER="$(di_q --format '{{.Id}}' "$HOPE_DB_CONTAINER")"
+      HOPE_DB_VOL_AFTER="$(di_q --format '{{range .Mounts}}{{.Name}} {{end}}' "$HOPE_DB_CONTAINER")"
+      if [ -n "$HOPE_DB_ID_BEFORE" ] && { [ "$HOPE_DB_ID_BEFORE" != "$HOPE_DB_ID_AFTER" ] || [ "$HOPE_DB_VOL_BEFORE" != "$HOPE_DB_VOL_AFTER" ]; }; then
+        printf '\n%s✗ STOP%s — %s changed identity or volume (%s/%s → %s/%s). This script only restarts it; find out what recreated it before the desk posts another bill.\n' \
+          "$BOLD" "$RED" "$HOPE_DB_CONTAINER" "$HOPE_DB_ID_BEFORE" "$HOPE_DB_VOL_BEFORE" "$HOPE_DB_ID_AFTER" "$HOPE_DB_VOL_AFTER" | tee -a "$LOG"
+        printf '  This is reported as exit 13, NOT as a disarming 7: the CARE database was not touched,\n' | tee -a "$LOG"
+        printf '  and the guard must stay armed for the clinic that shares this daemon.\n' | tee -a "$LOG"
+        HOPE_RESULT=recreated
+      elif [ "$HOPE_RESULT" = "recovered" ]; then
+        ok "$HOPE_DB_CONTAINER is the same container on the same volume and the desk answers $HOPE_PROBE_PATH (id ${HOPE_DB_ID_AFTER:0:12})"
+      fi
+    fi
+  fi
+fi
+
 # ── Step 4: prove the desk can work, by looping not sampling ─────────────────
 echo "" | tee -a "$LOG"
 info "Waiting for the ERP to answer for real (up to ${ENDPOINT_TIMEOUT}s — /api/healthz stays 503 through startup migrations)"
@@ -942,9 +1250,51 @@ if [ "$PACS_PROBE_RAN" = 1 ]; then
   printf '  %-22s → %s\n' "PACS $PACS_PROBE_PATH" "${PACS_FINAL:-no answer}" | tee -a "$LOG"
 fi
 
+# ── Step 5b: the HOPE verdict, on its own clock ─────────────────────────────
+HOPE_FINAL=""
+HOPE_BAD=0
+if [ "$HOPE_PROBE_RAN" = 1 ]; then
+  echo "" | tee -a "$LOG"
+  HOPE_FINAL="$(hope_code "$HOPE_PROBE_PATH" 15)"
+  printf '  %-22s → %s\n' "HOPE $HOPE_PROBE_PATH" "${HOPE_FINAL:-no answer}" | tee -a "$LOG"
+fi
+
 echo "" | tee -a "$LOG"
 info "Remaining checks this script cannot do for you"
 printf '    staff login, one bill saved, one report signed (signing needs a published presentation)\n' | tee -a "$LOG"
+
+if [ "$HOPE_PROBE_RAN" = 1 ] && [ "$HOPE_FINAL" != "200" ]; then
+  HOPE_BAD=1
+  printf '  The HOPE BILL DESK is not serving %s (%s), so its patients cannot be billed.\n' \
+      "$HOPE_PROBE_PATH" "${HOPE_FINAL:-no answer}" | tee -a "$LOG"
+    printf '  Read, in this order:\n' | tee -a "$LOG"
+    printf '    docker logs --tail 80 %s\n    docker logs --tail 60 %s\n' "$HOPE_APP_CONTAINER" "$HOPE_DB_CONTAINER" | tee -a "$LOG"
+    printf '    docker exec %s getent hosts %s   # 2 = the alias is still missing\n' "$HOPE_APP_CONTAINER" "$HOPE_DB_SERVICE" | tee -a "$LOG"
+    case "$HOPE_RESULT" in
+      unproven)
+        printf '%s!%s Exit 13 — the HOPE leg is down and its DNS state could not be read, so nothing in it was restarted.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
+      cooling)
+        printf '%s!%s Exit 13 — the HOPE leg is down and its restart cooldown (%ss) has not expired, so its database was not restarted twice.\n' \
+          "$YELLOW" "$NC" "$HOPE_RESTART_COOLDOWN_S" | tee -a "$LOG" ;;
+      failed)
+        printf '%s!%s Exit 13 — %s would not restart. The daemon was asked and refused; read the unit, not this script.\n' \
+          "$YELLOW" "$NC" "$HOPE_DB_CONTAINER" | tee -a "$LOG" ;;
+      recreated)
+        printf '%s!%s Exit 13 — the HOPE database is not the container this script restarted. STOP and find out what recreated it before the desk writes to a volume nobody is backing up.\n' \
+          "$YELLOW" "$NC" | tee -a "$LOG" ;;
+      *)
+        printf '%s!%s Exit 13 — the HOPE leg was repaired as far as this script dares and the desk still will not serve.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
+    esac
+    printf '  This does NOT disarm the guard: exit 13 describes HOPE, and CARE'"'"'s own database was left\n' | tee -a "$LOG"
+    printf '  alone unless the lines above say otherwise.\n' | tee -a "$LOG"
+fi
+
+if [ "$IMAGING_DEFER_UNRESOLVED" = 1 ]; then
+  printf '  The imaging stack was found not running and this script does not bring up a stack that was\n' | tee -a "$LOG"
+  printf '  never started, so that leg is still yours to read above. Not disarming the guard.\n' | tee -a "$LOG"
+  if [ "$HOPE_BAD" = 1 ]; then exit 13; fi
+  exit 12
+fi
 
 if [ "$PACS_PROBE_RAN" = 1 ] && [ "$PACS_FINAL" != "200" ]; then
   printf '  The IMAGING viewer is not serving %s (%s), so no study will open.\n' \
@@ -965,8 +1315,14 @@ if [ "$PACS_PROBE_RAN" = 1 ] && [ "$PACS_FINAL" != "200" ]; then
       printf '%s!%s Exit 12 — the imaging leg was repaired as far as this script dares and it still will not serve.\n' "$YELLOW" "$NC" | tee -a "$LOG" ;;
   esac
   printf '  The ERP half is answering, so this does NOT disarm the guard: a later DNS fault on the billing desk is still acted on.\n' | tee -a "$LOG"
+  if [ "$HOPE_BAD" = 1 ]; then
+    printf '  HOPE is down on its own leg as well, and that is what exit 13 reports. Both are in the log.\n' | tee -a "$LOG"
+    exit 13
+  fi
   exit 12
 fi
+
+if [ "$HOPE_BAD" = 1 ]; then exit 13; fi
 
 echo "" | tee -a "$LOG"
 ok "Recovery complete. Full log: $LOG"
