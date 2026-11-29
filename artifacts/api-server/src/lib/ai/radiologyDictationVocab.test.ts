@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalizeDictation, isPolishSafe } from "./radiologyDictationVocab";
+import { normalizeDictation, isPolishSafe, RADIOLOGY_WHISPER_PROMPT } from "./radiologyDictationVocab";
 
 describe("normalizeDictation", () => {
   it("canonicalises radiology acronym casing on word boundaries", () => {
@@ -49,5 +49,35 @@ describe("isPolishSafe (clinical safety gate)", () => {
   it("rejects empty output and wholesale rewrites", () => {
     expect(isPolishSafe(base, "")).toBe(false);
     expect(isPolishSafe(base, "no")).toBe(false);
+  });
+});
+
+describe("RADIOLOGY_WHISPER_PROMPT (vocabulary-biasing seed)", () => {
+  // Whisper keeps only the LAST ~224 tokens of initial_prompt, so an over-long
+  // prompt silently drops its start. Word count is a conservative proxy for that
+  // window; the ceiling is the proven-fit original (97 words), so the seed can
+  // never grow past what is known to fit. Exact tokens are not measurable on the
+  // dev box (no Whisper tokenizer here) — CI + the live engine are the authority.
+  it("stays within the proven prompt-window word budget", () => {
+    const words = RADIOLOGY_WHISPER_PROMPT.trim().split(/\s+/).length;
+    expect(words).toBeLessThanOrEqual(97);
+    expect(RADIOLOGY_WHISPER_PROMPT.length).toBeLessThanOrEqual(814);
+  });
+
+  it("reads as a plausible dictation, not a bare word list", () => {
+    expect(RADIOLOGY_WHISPER_PROMPT).toMatch(/dictation/i);
+    expect(RADIOLOGY_WHISPER_PROMPT).toMatch(/impression/i);
+    expect(RADIOLOGY_WHISPER_PROMPT).toMatch(/measurements in mm and cm/i);
+  });
+
+  it("biases toward the MRI terminology the workspace dictates", () => {
+    const p = RADIOLOGY_WHISPER_PROMPT.toLowerCase();
+    for (const term of [
+      "flair", "dwi", "adc", "hyperintense", "restricted diffusion",
+      "periventricular", "fazekas", "thecal sac", "disc protrusion",
+      "ligamentum flavum", "meniscus", "supraspinatus",
+    ]) {
+      expect(p, `missing MRI term: ${term}`).toContain(term);
+    }
   });
 });

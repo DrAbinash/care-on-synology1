@@ -7,8 +7,8 @@
  *  1. RADIOLOGY_WHISPER_PROMPT — an `initial_prompt` seed handed to Whisper
  *     (faster-whisper / whisper.cpp / OpenAI-compatible). Whisper biases its
  *     decoding toward the vocabulary present in this prompt, so domain terms
- *     ("hyperintense", "Fazekas", "thecal sac", "biometry", "anteverted") stop
- *     coming back as their nearest common-English mis-hearing. This is the
+ *     ("hyperintense", "Fazekas", "thecal sac", "disc protrusion", "supraspinatus")
+ *     stop coming back as their nearest common-English mis-hearing. This is the
  *     single biggest accuracy lever for a general-purpose STT model used on
  *     radiology speech, and it costs nothing at runtime.
  *
@@ -30,22 +30,25 @@
 
 // ── Whisper vocabulary-biasing prompt ─────────────────────────────────────────
 //
-// Kept broad across CT / MRI / X-ray / USG (incl. obstetric biometry for GE
-// Voluson studies) and under Whisper's ~224-token prompt window. It reads as a
-// plausible dictation so the model treats it as in-domain context, not a list.
+// Biased toward MRI — the workspace where dictation lives (owner's MRI-only
+// ruling): neuro, spine and MSK terminology with a short body-MRI tail. It reads
+// as a plausible dictation so the model treats it as in-domain context, not a
+// bare list. Kept UNDER Whisper's ~224-token initial_prompt window: the engine
+// keeps only the LAST 224 tokens, so an over-long prompt silently drops its
+// start. The guard test pins a word budget at/below the proven-fit original
+// (97 words / 814 chars). Other modalities can be biased via the admin override
+// (voice_local_stt_prompt), so narrowing the default costs no flexibility.
 
 export const RADIOLOGY_WHISPER_PROMPT =
-  "Radiology dictation. Findings on CT, MRI, ultrasound, X-ray and Doppler. " +
-  "Terms: hyperintense, hypointense, isointense, hyperechoic, hypoechoic, isoechoic, " +
-  "T1W, T2W, FLAIR, DWI, ADC, SWI, GRE, STIR, MRA, MRV, contrast enhancement, " +
-  "restricted diffusion, mass effect, midline shift, Fazekas, lacunar infarct, " +
-  "periventricular white matter, thecal sac, neural foramina, ligamentum flavum, " +
-  "cortex, parenchyma, hepatomegaly, splenomegaly, cholelithiasis, hydronephrosis, " +
-  "corticomedullary, ejection fraction, IVC, common bile duct. " +
-  "Obstetric ultrasound: single live intrauterine gestation, cephalic, biometry, " +
-  "BPD, HC, AC, FL, EFW, amniotic fluid index, placenta, anterior, posterior, " +
-  "gestational age, liquor, umbilical artery, PI, RI, systolic-diastolic ratio. " +
-  "Impression: no acute abnormality. Measurements in mm and cm.";
+  "MRI radiology dictation, findings and impression. Brain and spine: T1W, T2W, " +
+  "FLAIR, DWI, ADC, SWI, GRE, STIR, MRA and MRV sequences; hyperintense, hypointense " +
+  "and isointense signal; restricted diffusion, contrast enhancement, mass effect, " +
+  "midline shift, periventricular white matter, Fazekas, lacunar infarct, gliosis, " +
+  "hydrocephalus. The thecal sac is patent; disc protrusion, extrusion, neural " +
+  "foramina, ligamentum flavum, canal stenosis, cord signal at C5-C6, L4-L5 and " +
+  "L5-S1. MSK: meniscus, ACL, PCL, rotator cuff, supraspinatus, labrum, marrow " +
+  "oedema. Body: hepatomegaly, splenomegaly, hydronephrosis, common bile duct. " +
+  "Measurements in mm and cm, left and right. Impression: no acute abnormality.";
 
 // ── Acronym / symbol canonicalisation ─────────────────────────────────────────
 //
