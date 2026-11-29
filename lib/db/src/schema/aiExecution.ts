@@ -105,7 +105,11 @@ export const aiShadowDraftsTable = pgTable(
     aiJobId: integer("ai_job_id"),
     modelDigest: text("model_digest"),
     promptVersion: text("prompt_version"),
-    validated: boolean("validated").notNull().default(true),
+    // The export gate (`interopService.buildInteropReport` selects on it), so it
+    // defaults to closed: a writer that stays silent has not attested to anything.
+    // `add_ai_shadow_drafts_validated_fail_closed.sql` is the same change in SQL —
+    // migrate-built and push-built databases must not disagree about a gate.
+    validated: boolean("validated").notNull().default(false),
     source: text("source").notNull().default("ai_shadow"),
     // The VALIDATED structured provisional report (JSON-first). Immutable.
     draftJson: jsonb("draft_json").notNull(),

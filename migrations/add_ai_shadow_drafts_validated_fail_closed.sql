@@ -1,0 +1,30 @@
+-- ============================================================================
+-- ai_shadow_drafts.validated fails closed
+-- ============================================================================
+--
+-- `validated` is an export gate, not a receipt: `interopService.buildInteropReport`
+-- selects on `validated = true` and on nothing else, so that one boolean decides
+-- whether an AI provisional report may leave the building as DICOM SR or FHIR.
+--
+-- It was created fail-open, as `BOOLEAN NOT NULL DEFAULT true`
+-- (add_ai_provisional_report_versioning.sql:29). Two consequences:
+--
+--   1. `ADD COLUMN ... NOT NULL DEFAULT true` stamps that value onto every row that
+--      already existed. So every draft written before a writer began stating a verdict
+--      reads `validated = true` by construction, not because validation passed.
+--   2. Any insert that omits the field still claims "exportable" today. Probed on a
+--      database built from this repo's own migrations: a row inserted without
+--      `validated` stored `true`, and the gate's own predicate
+--      (`validated = true`) accepted it. `ai_shadow_drafts` is append-only —
+--      `ai_shadow_drafts_reject_mutation()` refuses every correction — so a row that
+--      gets that wrong by omission stays wrong forever.
+--
+-- How many rows the clinic's live database holds in either shape is not measured here.
+--
+-- This changes only what an OMITTED field means, so it is not a data migration: no
+-- stored value is rewritten, and the one writer that exists
+-- (shadowPipeline.ts) already states the verdict explicitly. A draft becomes
+-- exportable when a writer says it is validated, and not otherwise.
+-- ============================================================================
+
+ALTER TABLE ai_shadow_drafts ALTER COLUMN validated SET DEFAULT false;
