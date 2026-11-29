@@ -218,7 +218,21 @@ export function AiDraftPanel({
                 {(draft.quarantinedCount ?? 0) > 0 && <span className="rounded bg-red-50 px-1.5 py-0.5 text-red-700">{draft.quarantinedCount} quarantined</span>}
               </div>
 
-              {findings.length === 0 && <div className="py-3 text-center text-neutral-400">No grounded findings.</div>}
+              {findings.length === 0 && (
+                <div className="py-3 text-center text-neutral-400">
+                  No grounded findings.
+                  {/* Only when nothing at all arrived: a draft with an impression is usable,
+                      and its pointer can still hold a stale empty-reason from an earlier run. */}
+                  {impression.length === 0 && draft.emptyReasonLabel && (
+                    <div
+                      data-testid="ai-draft-empty-reason"
+                      className="mx-auto mt-1 max-w-[46ch] text-[11px] leading-snug text-neutral-500"
+                    >
+                      {draft.emptyReasonLabel}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {findings.length > 0 && (
                 <div className="mb-2 flex justify-end">

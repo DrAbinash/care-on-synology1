@@ -50,4 +50,15 @@ describe("AI Draft placement in reporting workspace", () => {
     const src = readWorkspaceSrc();
     expect(src).toMatch(/ai:\s*\(\s*<ModuleErrorBoundary[\s\S]*?<CopilotRail/);
   });
+
+  it("an empty draft names its cause instead of bare 'No grounded findings.'", () => {
+    const src = read("components/ai/AiDraftPanel.tsx");
+    expect(src).toContain('data-testid="ai-draft-empty-reason"');
+    // The sentence comes from the API, not composed in the component: one vocabulary
+    // shared with the worklist card (`/api/ai/draft` composes it server-side).
+    expect(src).toContain("draft.emptyReasonLabel");
+    // A draft that carries an impression is usable; a stale pointer label for it
+    // must not render, or the panel would contradict its own impression list.
+    expect(src).toMatch(/impression\.length === 0 && draft\.emptyReasonLabel/);
+  });
 });

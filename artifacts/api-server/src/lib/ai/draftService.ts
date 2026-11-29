@@ -7,7 +7,7 @@
  * layer NEVER writes a report and NEVER signs — it is read + feedback only.
  */
 import { db } from "@workspace/db";
-import { aiShadowDraftsTable, aiProcessingManifestsTable, aiEvidenceTable, aiDraftFeedbackTable } from "@workspace/db/schema";
+import { aiShadowDraftsTable, aiProcessingManifestsTable, aiEvidenceTable, aiDraftFeedbackTable, radiologyWorklistTable } from "@workspace/db/schema";
 import { desc, eq } from "drizzle-orm";
 
 export interface WorkspaceDraftFinding {
@@ -91,6 +91,36 @@ export async function getLatestDraftForStudy(studyInstanceUid: string): Promise<
       createdAt: (manifest?.createdAt ?? draft.createdAt)?.toISOString?.() ?? String(draft.createdAt),
     },
   };
+}
+
+/**
+ * The worklist AI pointer JSON for a study, or null.
+ *
+ * When the overnight pipeline gives up, it writes WHY to
+ * `radiology_worklist.ai_draft_json` (`shadowPipeline.ts` →
+ * `buildWorklistAiDraftPointer` / `markWorklistResourceError`) and writes an
+ * empty `ai_shadow_drafts` row. The draft row itself has no reason column, so this
+ * pointer is the only place a failed draft's cause survives.
+ *
+ * A stored `draft_json` that is not an object, or JSON that will not parse, yields
+ * null rather than throwing: an unreadable reason must not take the draft with it.
+ */
+export async function getWorklistDraftPointer(studyInstanceUid: string): Promise<Record<string, unknown> | null> {
+  const [row] = await db
+    .select({ json: radiologyWorklistTable.aiDraftJson })
+    .from(radiologyWorklistTable)
+    .where(eq(radiologyWorklistTable.studyInstanceUID, studyInstanceUid))
+    .orderBy(desc(radiologyWorklistTable.id))
+    .limit(1);
+  if (!row?.json) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.json);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function recordDraftFeedback(input: {
