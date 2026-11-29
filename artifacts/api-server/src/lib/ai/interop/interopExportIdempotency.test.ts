@@ -3,6 +3,7 @@ import {
   decideQueueHandoff,
   decideSrDocument,
   queueClause,
+  queueNote,
   srClause,
   type QueueCandidate,
   type SrDocCandidate,
@@ -15,10 +16,11 @@ import {
  * already there, so three presses of one unchanged AI draft produced three
  * `dicom_sr_documents` rows and three pending `dicom_sr_export_queue` rows all holding
  * the same content (measured: 3 rows / 1 distinct `content_json`, 3 rows / 1 distinct
- * `measurements_json`). Those queue rows are handed to the DICOM agent, which stores
- * each one onto the patient's study, so the third press is a third SR in PACS.
+ * `measurements_json`). Each queue row is the record of one send, so a row that is repeated
+ * is a send repeated — by whatever hands it to PACS, which today is nothing in this
+ * repository: see the header of `interopExportIdempotency.ts` for that measurement.
  *
- * These cases pin the four answers the service depends on, including the one that is
+ * These cases pin the answers the two doors depend on, including the one that is
  * easy to get wrong in the safe-looking direction: reusing a row whose attempt FAILED
  * would strand the report, because nothing re-drives a failed row, so a failure must
  * produce a new row instead.
@@ -220,5 +222,49 @@ describe("the sentences an operator reads", () => {
     expect(delivered).toContain("already delivered to PACS as DIMSE queue row #3 (exported)");
     expect(delivered).toContain("retry");
     expect(delivered).not.toContain("#9");
+  });
+});
+
+describe("the sentence the SR export card reads", () => {
+  // The card's button is a second door into the same queue and it has no SR-document
+  // sentence to lean on, so its line has to stand alone and still name the row.
+  it("says queued only when a row was written", () => {
+    expect(queueNote({ action: "create", reason: "no_previous" }, 7)).toBe(
+      "Queued for DIMSE export as row #7",
+    );
+    const changed = queueNote({ action: "create", reason: "content_changed" }, 8);
+    expect(changed).toBe("Queued for DIMSE export as row #8");
+    expect(changed).not.toContain("failed");
+    expect(changed).not.toContain("destination");
+  });
+
+  it("says the press wrote nothing, and names the row that did", () => {
+    const held = queueNote(
+      { action: "reuse", candidate: queued(3, "pending"), delivered: false },
+      99,
+    );
+    expect(held).toBe("Row #3 (pending) already holds this send — this press wrote nothing");
+    // The id a press did NOT write must not appear in its own line.
+    expect(held).not.toContain("#99");
+  });
+
+  it("points a delivered row at its own retry control", () => {
+    const done = queueNote(
+      { action: "reuse", candidate: queued(3, "exported"), delivered: true },
+      99,
+    );
+    expect(done).toContain("Row #3 (exported) is already in PACS");
+    expect(done).toContain("retry");
+    expect(done).toContain("wrote nothing");
+  });
+
+  it("explains why a second row appeared", () => {
+    const moved = queueNote({ action: "create", reason: "target_changed" }, 10);
+    expect(moved).toContain("row #10");
+    expect(moved).toContain("different PACS destination");
+    const retry = queueNote({ action: "create", reason: "previous_failed" }, 11);
+    expect(retry).toContain("row #11");
+    expect(retry).toContain("did not export");
+    expect(retry).not.toContain("destination");
   });
 });

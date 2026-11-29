@@ -29,7 +29,7 @@ import { buildAiTimeline } from "./aiTimelineShaping";
 import { buildFeedbackDataset } from "./feedbackDataset";
 import { decideInteropExport, draftCarriesContent, type ExportRefusalReason } from "./interopExportGate";
 import {
-  decideQueueHandoff, decideSrDocument, queueClause, srClause,
+  decideQueueHandoff, decideSrDocument, queueClause, srClause, MAX_CANDIDATES_SCANNED,
 } from "./interopExportIdempotency";
 
 // ── Build the canonical InteropReport for a study from the latest provisional ─
@@ -158,8 +158,10 @@ export async function buildInteropReport(
 // serialises presses per study the same way `lib/audit.ts` serialises the audit chain, and
 // being transaction-scoped Postgres releases it on commit or rollback, so a failed export
 // can never leak it.
-const MAX_CANDIDATES_SCANNED = 50;
-
+//
+// `MAX_CANDIDATES_SCANNED` comes from the pure module rather than being repeated here: the
+// SR export card's own route reads the same queue with the same bound, and two doors that
+// scan a different number of rows can reach different answers about the same press.
 export async function exportStructuredReport(
   studyInstanceUid: string,
   actor?: { id?: number | null; name?: string | null },
@@ -216,6 +218,12 @@ export async function exportStructuredReport(
     // Hand off to the EXISTING DICOM SR export queue (the DIMSE worker) — reuse,
     // do not create a parallel queue. Best-effort: the queue needs a numeric
     // study id; use the linked radiology study when available.
+    //
+    // "(the DIMSE worker)" is the original author's phrase and it is not true of this
+    // repository: measured 2026-11-29 there is no reader of `dicom_sr_export_queue` in-tree
+    // and production holds 0 rows in it, so nothing has taken a row from this queue. The
+    // hand-off is still the right shape — it is the record a sender acts on, and the rule
+    // below is what keeps that record at one row per distinct send.
     const [rs] = await tx
       .select({ id: radiologyStudiesTable.id })
       .from(radiologyStudiesTable)
