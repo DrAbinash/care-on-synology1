@@ -48,6 +48,11 @@ export interface VoicePending {
   /** Editable text for dictation intents (Phase 9: transcript stays editable
    *  before insertion). Normalized for display; raw is on parse.rawTranscript. */
   editableText: string | null;
+  /** The text this preview OPENED with, before any typing. `editableText` moves
+   *  as he edits, so without this the difference the learner needs — what the
+   *  engine produced versus what the radiologist kept — is lost the moment he
+   *  touches the box. */
+  shownText: string | null;
   /** Un-normalized engine transcript for the active dictation session. */
   rawTranscript?: string | null;
   /** Set when the dictated text went through the optional AI cleanup pass, so
@@ -74,6 +79,15 @@ export interface UseVoiceSessionOptions {
    * to the deterministic text instead of stalling the preview.
    */
   cleanupDictation?: (raw: string) => Promise<VoicePolishOutcome>;
+  /**
+   * Called after a dictation preview is ACCEPTED, with the text the preview
+   * opened with and the text that was kept — the one signal that says "the
+   * engine mis-heard this and here is the right word". Reporting is the caller's
+   * job (it owns the API client) and must be fire-and-forget: the dictation is
+   * already inserted by the time this runs, and a learning report that throws
+   * would look like a failed save.
+   */
+  onDictationKept?: (shownText: string, keptText: string) => void;
 }
 
 export type VoicePhase = "idle" | "requesting-permission" | "listening" | "processing";
@@ -152,19 +166,20 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
   }, []);
 
   /** Execute NOW — re-gates against fresh context first (never trusts the
-   *  context from preview time). */
+   *  context from preview time). Returns whether the edit actually landed. */
   const executeNow = useCallback((parse: ParsedVoiceCommand) => {
     const ctx = optsRef.current.getContext();
     const verdict = evaluateVoiceCommand(parse, ctx);
     if (verdict.blocked) {
       setFeedback(`✗ ${verdict.blocked}`);
       auditIfNeeded(parse, "rejected");
-      return;
+      return false;
     }
     const result = optsRef.current.execute(parse);
     setFeedback(result.ok ? `✓ ${result.message ?? "Done"}` : `✗ ${result.message ?? "Could not execute"}`);
     if (result.ok && result.undo) setLastUndo({ label: result.undoLabel ?? "voice edit", run: result.undo });
     auditIfNeeded(parse, result.ok ? "executed" : "rejected");
+    return result.ok;
   }, [auditIfNeeded]);
 
   const confirmPending = useCallback((via: "click" | "enter" | "voice") => {
@@ -181,8 +196,16 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
           parameters: { ...parse.parameters, text: prev.editableText },
         };
       }
+      const shown = prev.shownText, kept = prev.editableText;
+      const report = parse.intent?.type === "dictate" && shown != null && kept != null
+        ? () => optsRef.current.onDictationKept?.(shown, kept)
+        : null;
       // Execute after the state update settles — executeNow re-gates anyway.
-      window.setTimeout(() => executeNow(parse), 0);
+      window.setTimeout(() => {
+        // Only a correction the report ACTUALLY took is a lesson: if the
+        // re-gate refused, nothing was kept and there is nothing to learn.
+        if (executeNow(parse)) report?.();
+      }, 0);
       return null;
     });
   }, [executeNow]);
@@ -206,11 +229,12 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
     }
     const ctx = optsRef.current.getContext();
     const verdict = evaluateVoiceCommand(parse, ctx);
-    const isDictate = parse.intent?.type === "dictate";
     if (verdict.blocked || parse.confidenceBand !== "CLEAR" || verdict.requiresConfirmation) {
+      const dictateText = parse.intent?.type === "dictate" ? parse.intent.text : null;
       setPending({
         parse, verdict,
-        editableText: isDictate && parse.intent?.type === "dictate" ? parse.intent.text : null,
+        editableText: dictateText,
+        shownText: dictateText,
       });
       if (verdict.blocked) auditIfNeeded(parse, "rejected");
       return;
@@ -248,6 +272,9 @@ export function useVoiceSession(options: UseVoiceSessionOptions) {
         parse,
         verdict: evaluateVoiceCommand(parse, current.getContext()),
         editableText: text,
+        // What the preview opened with. Everything he types after this is a
+        // correction of the engine's wording, which is what the learner wants.
+        shownText: text,
         rawTranscript,
         polish: polishOutcome,
       });

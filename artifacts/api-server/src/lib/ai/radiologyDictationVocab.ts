@@ -98,6 +98,46 @@ const UNIT_FIXES: Array<[RegExp, string]> = [
   [/\bcubic centimet(?:er|re)s?\b/gi, "cc"],
 ];
 
+/** Lower-cased word tokens of a text, hyphens kept, punctuation dropped. */
+function tokensOf(text: string): string[] {
+  return text.toLowerCase().match(/[a-z][a-z0-9-]*/g) ?? [];
+}
+
+/**
+ * English function words the biasing seed carries as prose ("The thecal sac is
+ * patent", "Measurements in mm and cm"). They belong in the prompt because
+ * Whisper reads a plausible sentence better than a word list — they are NOT
+ * radiology vocabulary, and counting them as such would make the learner treat
+ * any phrase containing "the" as untouchable. Excluded from SEED_VOCABULARY so
+ * that set means *terms*, not *words that appear in the seed*.
+ */
+const SEED_STOP_WORDS: ReadonlySet<string> = new Set(`
+a an and are as at be been by for from in is it its no not of on or that the there
+these those this to was were when where which who will with without
+mm cm ml cc kg mg
+`.trim().split(/\s+/));
+
+/**
+ * The vocabulary CARE already treats as known radiology wording, lower-cased:
+ * every term of the biasing seed, every canonical acronym/symbol it writes, and
+ * every phrase the normaliser joins. Derived from the maps above rather than
+ * hand-kept, so a term added to the seed cannot silently stop counting as
+ * recognised the day it is added.
+ *
+ * `dictationLearn.ts` uses it as a SAFETY set in both directions: a kept word
+ * found here is real vocabulary worth biasing, and a word the engine got wrong
+ * that is found here was a clinical word to begin with — so replacing it would
+ * change meaning, not spelling, and must never be learned.
+ */
+export const SEED_VOCABULARY: ReadonlySet<string> = new Set(
+  [
+    ...tokensOf(RADIOLOGY_WHISPER_PROMPT),
+    ...Object.values(CANONICAL_TERMS).map((v) => v.toLowerCase()),
+    ...Object.keys(CANONICAL_TERMS),
+    ...PHRASE_FIXES.map(([, repl]) => repl.toLowerCase()),
+  ].filter((w) => w && !SEED_STOP_WORDS.has(w)),
+);
+
 /**
  * Conservative, meaning-preserving normalisation of a raw dictation transcript.
  * Order matters: phrase/unit fixes first, then decimals/dimensions, then

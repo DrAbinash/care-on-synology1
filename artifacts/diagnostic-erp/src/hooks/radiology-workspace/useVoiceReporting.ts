@@ -17,6 +17,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/fetchApi";
 import { useVoiceSession, type VoiceExecutionResult } from "@/hooks/useVoiceSession";
 import { requestDictationPolish } from "@/lib/voiceDictationPolish";
+import { reportDictationCorrection } from "@/lib/dictationLearning";
 import {
   parseVoiceSettings, parseVoiceUserPrefs, mergeVoiceSettings,
   fetchTranscribeCapabilities, type TranscribeCapabilities, type VoiceSettings,
@@ -396,11 +397,22 @@ export function useVoiceReporting(opts: UseVoiceReportingOptions) {
     [],
   );
 
+  // The learner's only input: what the preview showed versus what he kept. Not
+  // awaited — the dictation is already in the report by the time this runs, and
+  // a learning report must never look like a failed save.
+  const onDictationKept = useCallback(
+    (shownText: string, keptText: string) => {
+      void reportDictationCorrection(shownText, keptText, (body) => api.post("/api/ai/dictation/learning", body));
+    },
+    [],
+  );
+
   const voiceSession = useVoiceSession({
     studyId: studyId ?? undefined,
     settings: voiceSettings,
     capabilities: voiceCapabilities,
     cleanupDictation: aiDictationPolishEnabled ? cleanupDictation : undefined,
+    onDictationKept,
     getContext: () => ({
       studyId: studyId ?? null,
       dirty: useWorkspace.getState().isDirty,

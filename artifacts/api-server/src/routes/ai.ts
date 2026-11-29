@@ -1,10 +1,12 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { patientsTable, ordersTable } from "@workspace/db";
-import { orderTestsTable, testsTable, billsTable, paymentsTable, pacsSettingsTable } from "@workspace/db";
+import { orderTestsTable, testsTable, billsTable, paymentsTable, pacsSettingsTable, voiceLearnedTermsTable } from "@workspace/db";
 import { eq, desc, gte, lte, and } from "drizzle-orm";
-import { requireStaffAuth, requireStaffPermission } from "../middleware/requireStaffAuth";
+import { requireStaffAuth, requireStaffPermission, requireAdminRole, type StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { RADIOLOGY_WHISPER_PROMPT, normalizeDictation, PROMPT_DICTATION_POLISH, isPolishSafe } from "../lib/ai/radiologyDictationVocab";
+import { applyLearnedFixes, buildDictationPrompt, MIN_OCCURRENCES } from "../lib/ai/dictationLearn";
+import { isLearningEnabled, loadActiveLearning, recordDictationCorrection } from "../lib/ai/dictationLearningStore";
 import {
   generateAiForTask,
   hardenedLocalRequest,
@@ -260,6 +262,13 @@ router.post("/transcribe/local", requireStaffAuth, async (req, res) => {
     res.status(503).json({ error: "Local transcription is not configured. Set the STT server URL in Radiology Settings → Voice." });
     return;
   }
+  // The two learned levers, both optional and both degrading to yesterday's
+  // behaviour when there is nothing learned (or the table cannot be read):
+  //   * the bias prompt grows by the terms this radiologist keeps correcting,
+  //     inside the ~224-token window `buildDictationPrompt` guards;
+  //   * after normalisation, proven mis-hearings are substituted deterministically.
+  const learning = await loadActiveLearning().catch(() => ({ terms: [], pairs: [] }));
+  const prompt = buildDictationPrompt(config.prompt, learning.terms).prompt;
   try {
     const form = new FormData();
     form.append("file", new Blob([Buffer.from(audioBase64, "base64")], { type: mimeType }), "audio.webm");
@@ -267,7 +276,7 @@ router.post("/transcribe/local", requireStaffAuth, async (req, res) => {
     // three levers that turn a general STT model into a medical-grade one for
     // radiology speech. Sent on both protocols; harmless if the server ignores
     // a field it doesn't support.
-    form.append("prompt", config.prompt);
+    form.append("prompt", prompt);
     form.append("language", config.language);
     form.append("temperature", "0");
     let endpoint: string;
@@ -288,8 +297,12 @@ router.post("/transcribe/local", requireStaffAuth, async (req, res) => {
     }
     const data = (await upstream.json().catch(() => null)) as { text?: unknown } | null;
     // Post-process with the deterministic radiology normaliser (acronym casing,
-    // units, decimals/dimensions) so every provider returns clean report text.
-    const text = normalizeDictation(typeof data?.text === "string" ? data.text : "");
+    // units, decimals/dimensions) so every provider returns clean report text,
+    // then with this clinic's learned substitutions.
+    const text = applyLearnedFixes(
+      normalizeDictation(typeof data?.text === "string" ? data.text : ""),
+      learning.pairs,
+    );
     res.json({ text });
   } catch (err: unknown) {
     req.log?.error({ err }, "local stt transcription failed");
@@ -386,6 +399,100 @@ router.post("/transcribe/polish", requireStaffAuth, async (req, res) => {
     req.log?.warn({ err }, "dictation polish failed — returning normalized original");
     res.json({ text: normalized, polished: false, engine: null, reason: "provider_error" });
   }
+});
+
+// ─── Dictation learning — the harvest, and the list an operator can audit ─────
+// The radiologist corrects a mis-hearing in the preview; when he ACCEPTS, the
+// difference between the text the preview showed and the text he kept is sent
+// here. `dictationLearn` decides what is a vocabulary lesson and what is a
+// change of meaning; this route only stores pairs — never the sentences — and
+// `loadActiveLearning` feeds the two levers in /transcribe/local above.
+//
+// Why the harvest only says requireStaffAuth: /api/ai is already mounted behind
+// requireStaffPermission("/radiology") (routes/index.ts:793), so the harvest
+// reaches the reporting team and nobody else, and adding a second permission
+// here would be a gate nobody can read. The audit is admin-level on top of that:
+// deciding what the clinic's speech engine is told to hear is a configuration
+// change, and the learned list belongs with the other admin-only voice settings.
+
+/** A dictation is a paragraph, not a document; past this the caller is not
+ *  reporting a correction and the text is refused rather than parsed. */
+const MAX_HARVEST_CHARS = 8_000;
+
+router.post("/dictation/learning", requireStaffAuth, async (req, res) => {
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const shownText = typeof b.shownText === "string" ? b.shownText : "";
+  const keptText = typeof b.keptText === "string" ? b.keptText : "";
+  if (!shownText.trim() || !keptText.trim()) {
+    res.status(400).json({ error: "shownText and keptText are both required" });
+    return;
+  }
+  if (shownText.length > MAX_HARVEST_CHARS || keptText.length > MAX_HARVEST_CHARS) {
+    res.status(413).json({ error: `Dictation too long to learn from (max ${MAX_HARVEST_CHARS} characters)` });
+    return;
+  }
+  try {
+    res.json(await recordDictationCorrection(shownText, keptText));
+  } catch (err: unknown) {
+    // Learning is an enhancement riding behind an accepted dictation. It must
+    // never surface as a failed save, so a problem here is answered quietly and
+    // logged — the report the radiologist kept is already written.
+    req.log?.warn({ err }, "dictation harvest failed");
+    res.json({ learnable: 0, pending: 0, refused: [], activated: [], stored: false });
+  }
+});
+
+router.get("/dictation/learned", requireAdminRole, async (_req, res) => {
+  const rows = await db
+    .select({
+      id: voiceLearnedTermsTable.id,
+      misheard: voiceLearnedTermsTable.misheard,
+      term: voiceLearnedTermsTable.term,
+      occurrences: voiceLearnedTermsTable.occurrences,
+      state: voiceLearnedTermsTable.state,
+      reviewedBy: voiceLearnedTermsTable.reviewedBy,
+      reviewedAt: voiceLearnedTermsTable.reviewedAt,
+      lastSeenAt: voiceLearnedTermsTable.lastSeenAt,
+    })
+    .from(voiceLearnedTermsTable)
+    .orderBy(desc(voiceLearnedTermsTable.occurrences), desc(voiceLearnedTermsTable.lastSeenAt))
+    .limit(500);
+  res.json({ terms: rows, minOccurrences: MIN_OCCURRENCES, enabled: await isLearningEnabled() });
+});
+
+// One press in Settings → Voice: activate a pair a human vouches for, or reject
+// it so the harvest stops proposing it.
+router.patch("/dictation/learned/:id", requireAdminRole, async (req: StaffAuthRequest, res) => {
+  const id = Number(req.params.id);
+  const next = String((req.body ?? {}).state ?? "");
+  if (!Number.isInteger(id) || id <= 0) { res.status(400).json({ error: "id required" }); return; }
+  if (next !== "active" && next !== "pending" && next !== "rejected") {
+    res.status(400).json({ error: "state must be active, pending or rejected" });
+    return;
+  }
+  const [updated] = await db.update(voiceLearnedTermsTable)
+    .set({ state: next, reviewedBy: req.staffSession?.subjectId ?? null, reviewedAt: new Date(), updatedAt: new Date() })
+    .where(eq(voiceLearnedTermsTable.id, id))
+    .returning();
+  if (!updated) { res.status(404).json({ error: "No such learned term" }); return; }
+  res.json({ term: { id: updated.id, misheard: updated.misheard, term: updated.term, state: updated.state } });
+});
+
+router.delete("/dictation/learned/:id", requireAdminRole, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) { res.status(400).json({ error: "id required" }); return; }
+  const deleted = await db.delete(voiceLearnedTermsTable)
+    .where(eq(voiceLearnedTermsTable.id, id))
+    .returning({ id: voiceLearnedTermsTable.id });
+  if (!deleted.length) { res.status(404).json({ error: "No such learned term" }); return; }
+  res.json({ deleted: true });
+});
+
+// "Forget everything the engine has learned" — the whole point of the list being
+// visible is that it can also be emptied in one press.
+router.post("/dictation/learned/clear", requireAdminRole, async (_req, res) => {
+  const deleted = await db.delete(voiceLearnedTermsTable).returning({ id: voiceLearnedTermsTable.id });
+  res.json({ deleted: deleted.length });
 });
 
 // ─── Phase 8: Teaching AI Assistant ──────────────────────────────────────────
