@@ -15,7 +15,8 @@ export const aiModelCapabilitiesTable = pgTable(
     id: serial("id").primaryKey(),
     provider: text("provider").notNull(), // ollama | gemini | openai | anthropic
     model: text("model").notNull(),
-    // Pinned digest (e.g. Ollama /api/show digest, or a cloud model snapshot id).
+    // Pinned digest (the `digest` field of an Ollama /api/tags entry, which is where
+    // Ollama reports it — /api/show does not; or a cloud model snapshot id).
     // Null = unpinned (allowed, but flagged as non-reproducible by the gateway).
     modelDigest: text("model_digest"),
     supportsVision: boolean("supports_vision").notNull().default(false),
