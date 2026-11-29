@@ -39,6 +39,9 @@ vi.mock("@workspace/db", () => {
 vi.mock("../middleware/requireStaffAuth", () => ({
   requireStaffAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
   requireStaffPermission: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+  // ai.ts mounts the learned-terms list behind it; a mock that omits an export the
+  // module under test imports fails the whole file at collection, before any assert.
+  requireAdminRole: (_req: unknown, _res: unknown, next: () => void) => next(),
 }));
 
 vi.mock("@workspace/integrations-gemini-ai", () => ({
