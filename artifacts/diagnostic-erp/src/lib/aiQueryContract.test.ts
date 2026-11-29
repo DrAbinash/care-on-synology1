@@ -29,6 +29,12 @@ const ERP_SRC = resolve(HERE, "..");
 const REPO = resolve(HERE, "../../../..");
 const read = (p: string) => readFileSync(p, "utf8");
 
+// readdirSync yields backslashed joins on Windows, so every display path goes
+// through this instead of `replace(ERP_SRC + "/")` — that no-op made the offender
+// scans below flag the allowlisted client itself and fail on a healthy Windows
+// tree. Always compare offender names in this canonical slash form.
+const relPath = (p: string) => p.slice(ERP_SRC.length + 1).split("\\").join("/");
+
 function walk(dir: string, out: string[] = []): string[] {
   if (!existsSync(dir)) return out;
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -49,7 +55,7 @@ describe("AI query endpoint — single typed entry point", () => {
   it("only lib/aiReportingClient.ts CALLS /api/ai-reporting/query (doc comments may mention it)", () => {
     const callSite = /(?:post|fetch)\s*(?:<[^>]*>)?\s*\(\s*[`"']\/api\/ai-reporting\/query/;
     const offenders = SRC_FILES.filter((f) => callSite.test(read(f)))
-      .map((f) => f.replace(ERP_SRC + "/", ""))
+      .map(relPath)
       .filter((f) => f !== "lib/aiReportingClient.ts");
     expect(offenders).toEqual([]);
   });
@@ -98,7 +104,7 @@ describe("Prior-studies wiring", () => {
       // any reference to the endpoint without the /api prefix, or any direct
       // fetch() of it that would skip the auth header
       return /[`"']\/radiology-copilot\/prior-studies/.test(src) || /fetch\([^)]*prior-studies/.test(src);
-    }).map((f) => f.replace(ERP_SRC + "/", ""));
+    }).map(relPath);
     expect(offenders).toEqual([]);
   });
 
@@ -150,12 +156,6 @@ describe("Prior-studies wiring", () => {
     // deleted, so the contract is now "exactly one mount, and it self-excludes".
     // Counting mounts is what keeps this from being vacuously true if the panel
     // disappears along with the attribute.
-    //
-    // relPath() normalises separators deliberately: this file has two older
-    // assertions that build display paths with `ERP_SRC + "/"`, which cannot match
-    // a backslashed Windows path — the reason this suite is one of the six that
-    // fail locally and pass in CI. A new assertion must not inherit that.
-    const relPath = (p: string) => p.slice(ERP_SRC.length + 1).split("\\").join("/");
     const mounts: string[] = [];
     for (const file of ["pages", "hooks", "components"].flatMap((d) => walk(resolve(ERP_SRC, d)))) {
       for (const h of read(file).match(/<ComparisonPanel[\s\S]{0,400}/g) ?? []) {
