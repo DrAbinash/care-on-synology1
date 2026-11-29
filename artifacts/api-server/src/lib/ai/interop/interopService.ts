@@ -20,7 +20,7 @@ import {
   dicomSrDocumentsTable, fhirExportLogTable, mppsEventsTable, storageCommitmentsTable,
   encapsulatedPdfExportsTable, dicomSrExportQueueTable,
 } from "@workspace/db/schema";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import type { InteropReport, InteropFinding } from "./interopTypes";
 import { buildSrContentTree } from "./srContentModel";
 import { toFhirBundle } from "./fhirMapping";
@@ -390,6 +390,28 @@ export async function compareVersions(studyInstanceUid: string, fromVersion: num
 }
 
 // ── G21: human feedback dataset (analytics/export only; no retraining) ───────
+// Ordered by `id`: buildFeedbackDataset preserves the order it is handed, the route hands the
+// object straight to res.json, and nothing else sorts, so this query's order IS the export's
+// record order — and an unordered SELECT guarantees none. Measured on a scratch Postgres and
+// published as ranges, because one sample of a race is not evidence (tmp-fbd-evidence.cjs and
+// tmp-fbd-race2.cjs, neither committed):
+//  - Concurrent presses, in the app's own shape (one single-row INSERT per feedback request,
+//    draftService.ts:111): 4 backends × 250 rows left 975–994 of their 1,000 rows at an index
+//    other than an id-sorted read's, in 5 of 5 trials; 2 backends 0–493 of 500; 8 of them
+//    1,712–1,981 of 2,000.
+//  - Ordinary use of one table: from a 6,000-row load, rewriting 1,500 rows moved 5,999 of the
+//    remaining 6,000 off position, identically in 3 of 3 trials; deleting 1,500 left 4,499 of
+//    4,500, and VACUUM did not restore it. Only a fresh single-stream load read back ordered (0).
+// Five reads at each stage agreed every time, so this is a stable wrong order, not a flaky read:
+// the record order follows the table's physical layout, which is the only sense in which two
+// exports of identical logical data differ. `id` is the serial primary key
+// (aiClinicalConfig.ts:104), so no two rows tie and the order is total.
+// Scope, since it bounds the harm: one study's own rows do keep their order today, because the
+// panel awaits each post in a loop (AiDraftPanel.tsx:122). What is genuinely unsorted is the
+// unfiltered read this same endpoint serves — the whole table.
+// Cheap to bind: EXPLAIN (ANALYZE, BUFFERS) over those 6,000 rows adds one quicksort in 765kB and
+// leaves the access path alone — a seq scan either way, as the table's indexes are pkey, action and
+// draft_id, none of them study_instance_uid.
 export async function getFeedbackDataset(filter?: { studyInstanceUid?: string; action?: string }) {
   const conds = [];
   if (filter?.studyInstanceUid) conds.push(eq(aiDraftFeedbackTable.studyInstanceUid, filter.studyInstanceUid));
@@ -397,7 +419,8 @@ export async function getFeedbackDataset(filter?: { studyInstanceUid?: string; a
   const rows = await db
     .select()
     .from(aiDraftFeedbackTable)
-    .where(conds.length ? and(...conds) : undefined);
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(asc(aiDraftFeedbackTable.id));
   return buildFeedbackDataset(
     rows.map((r) => ({
       action: r.action,
