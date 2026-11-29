@@ -220,4 +220,28 @@ export function queueNote(
     : `Row #${id} (${exportStatus}) already holds this send — this press wrote nothing`;
 }
 
+/** What a retry press did. It must not read like a send: the door flips `export_status` and
+ *  counts an attempt, and no C-STORE happens in this process. Saying otherwise would be the
+ *  false-success shape the handbook warns about for this queue specifically
+ *  (`CARE_RADIOLOGY_IMPLEMENTATION_GUIDE.md:2436`). */
+export function retryNote(row: {
+  id: number;
+  exportStatus: string;
+  exportAttemptCount: number;
+}): string {
+  return `Row #${row.id} marked ${row.exportStatus} — attempt ${row.exportAttemptCount} recorded; this press updated the queue and did not contact PACS`;
+}
+
+/** A press naming a row that is not in the queue. The id has to appear in the sentence, because
+ *  a typo and a row that was already deleted are otherwise indistinguishable from success —
+ *  which is exactly what the door answered before: 200 with an empty body. */
+export function retryMissingNote(id: number): string {
+  return `No DICOM SR export row #${id} in this queue — nothing was retried and no attempt was counted`;
+}
+
+/** A non-numeric path param. `Number("not-a-row")` is NaN, and Postgres answers that with a
+ *  500, so the door refuses before the query and says what a row id is. */
+export const RETRY_ID_HINT =
+  "A retry names the queue row by number — the id in this path must be a whole number, the one the queue gave when the row was created";
+
 

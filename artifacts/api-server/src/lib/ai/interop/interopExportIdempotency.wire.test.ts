@@ -231,6 +231,55 @@ describe("the card's own press goes through the same rule", () => {
   });
 });
 
+describe("the retry door refuses to report a press that did nothing", () => {
+  const start = QUEUE_ROUTE.indexOf('router.patch("/dicom-sr-export/:id/retry"');
+  const end = QUEUE_ROUTE.indexOf("\nexport default router", start);
+  const R = QUEUE_ROUTE.slice(start, end);
+
+  it("exists and is the last route in the file", () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+  });
+
+  it("validates the path param before it touches the database", () => {
+    // Ordered, not merely present: the whole defect was a NaN reaching Postgres, so a guard
+    // that runs after the query would still 500.
+    expect(R.indexOf("/^\\d+$/.test(req.params.id)")).toBeGreaterThan(-1);
+    expect(R.indexOf("/^\\d+$/.test(req.params.id)")).toBeLessThan(R.indexOf("db.update(dicomSrExportQueueTable)"));
+    expect(R).toContain("res.status(400).json({ error: RETRY_ID_HINT })");
+  });
+
+  it("answers a press that matched no row with a 404", () => {
+    expect(R).toContain("res.status(404).json({ error: retryMissingNote(id) })");
+    // `res.json(undefined)` is how a 200 with an empty body was produced; the fix must not
+    // leave a second bare return behind it. Counted on the object-spread form because the
+    // handler's own comment names the old call.
+    expect(R).not.toContain("res.json(row)");
+    expect(count(R, "res.json({")).toBe(1);
+  });
+
+  it("lets Postgres count the attempt, not JavaScript", () => {
+    expect(R).toContain("exportAttemptCount: sql`");
+    expect(R).toContain("${dicomSrExportQueueTable.exportAttemptCount} + 1");
+    expect(R).not.toMatch(/exportAttemptCount:\s*\w+\.\w*\s*\+\s*1/);
+  });
+
+  it("attributes the press without stealing the row's creator", () => {
+    expect(R).toContain('action: "sr_export_retried"');
+    expect(count(R, "await audit(req,")).toBe(1);
+    // The audit row is the only place a retryer can be recorded: the queue row's
+    // requestedById/Name belong to the press that created it (pinned in PR #1513), so a
+    // handler that overwrote them would silently re-attribute the original send.
+    expect(R).not.toContain("requestedById");
+    expect(R).not.toContain("requestedByName");
+  });
+
+  it("takes its sentence from the pure module", () => {
+    expect(R).toContain("retryNote(row)");
+    expect(R).not.toMatch(/note:\s*`/);
+  });
+});
+
 describe("the pure module stays pure", () => {
   it("imports nothing that needs a database", () => {
     expect(PURE).not.toContain("@workspace/db");

@@ -4,6 +4,9 @@ import {
   decideSrDocument,
   queueClause,
   queueNote,
+  retryMissingNote,
+  retryNote,
+  RETRY_ID_HINT,
   srClause,
   type QueueCandidate,
   type SrDocCandidate,
@@ -266,5 +269,43 @@ describe("the sentence the SR export card reads", () => {
     expect(retry).toContain("row #11");
     expect(retry).toContain("did not export");
     expect(retry).not.toContain("destination");
+  });
+});
+
+describe("the sentence the retry door reads", () => {
+  it("names the row, the status it set and the attempt it counted", () => {
+    const s = retryNote({ id: 7, exportStatus: "retrying", exportAttemptCount: 2 });
+    expect(s).toContain("Row #7");
+    expect(s).toContain("retrying");
+    expect(s).toContain("attempt 2");
+    // The count is the whole point of the press: an operator retrying a failed send needs to
+    // see the number move, because that number is what tells an exporter to stop after N tries.
+    expect(retryNote({ id: 7, exportStatus: "retrying", exportAttemptCount: 3 })).toContain("attempt 3");
+  });
+
+  it("refuses to imply that anything was sent", () => {
+    const s = retryNote({ id: 7, exportStatus: "retrying", exportAttemptCount: 1 });
+    expect(s).toContain("did not contact PACS");
+    // Nothing in this process performs a C-STORE, so a past-tense delivery verb here would be
+    // the false success the handbook names as this queue's failure mode.
+    expect(s).not.toMatch(/\bsent\b|\bstored\b|\bdelivered\b|C-STORE\b/i);
+  });
+
+  it("puts the id the caller used into the refusal", () => {
+    const s = retryMissingNote(4211);
+    expect(s).toContain("4211");
+    expect(s).toMatch(/nothing was retried/i);
+    // A refusal must not read like the success sentence it replaces.
+    expect(s).not.toMatch(/attempt \d/);
+    expect(s).not.toContain("retrying");
+  });
+
+  it("describes a row id instead of rejecting the parse", () => {
+    // The 500 this door used to throw came from Postgres being handed NaN. The replacement has
+    // to be a sentence an operator can act on, so it names what an id is — and it must not
+    // carry the machine word that the old failure turned on.
+    expect(RETRY_ID_HINT).toMatch(/whole number/i);
+    expect(RETRY_ID_HINT).not.toMatch(/NaN/i);
+    expect(RETRY_ID_HINT).not.toMatch(/invalid input syntax|must be an integer/i);
   });
 });
