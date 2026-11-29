@@ -1962,6 +1962,170 @@ function VoiceSettingsPanel({ settings, upsertSetting, isAdmin }: {
       </div>
 
       <MyVoicePreferencesCard />
+      <LearnedDictationTermsCard settings={settings} upsertSetting={upsertSetting} isAdmin={isAdmin} />
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Learned dictation terms — the visible half of the dictation learner.
+//
+// Every row is a pair of WORDS (what the engine wrote → what the radiologist
+// kept), never a sentence: the harvest endpoint throws the sentences away and
+// stores only the pair, so this list cannot leak a patient into Settings.
+// `active` rows are the ones /transcribe/local biases the model with and
+// substitutes after transcription; `pending` rows wait here for one press.
+// Reads and writes are admin-only server-side (requireAdminRole).
+// ════════════════════════════════════════════════════════════════════════════
+
+type LearnedTermState = "pending" | "active" | "rejected";
+
+type LearnedTerm = {
+  id: number;
+  misheard: string;
+  term: string;
+  occurrences: number;
+  state: LearnedTermState;
+  lastSeenAt: string | null;
+};
+
+function LearnedDictationTermsCard({ settings, upsertSetting, isAdmin }: {
+  settings: Setting[];
+  upsertSetting: UseMutationResult<unknown, Error, object>;
+  isAdmin: boolean;
+}) {
+  const qc = useQueryClient();
+  const { toast } = useToast();
+  // Absent means ON — the switch arrived after dictation was already in use, and
+  // a clinic that never touched it should get the learning. Pairs still need
+  // `minOccurrences` sightings or an explicit Approve before anything changes.
+  const learnEnabled = (settings.find((s) => s.key === "voice_learn_enabled")?.value ?? "") !== "false";
+
+  const { data, error: listError } = useQuery<{ terms: LearnedTerm[]; minOccurrences: number }>({
+    queryKey: ["dictation-learned-terms"],
+    queryFn: () => api.get<{ terms: LearnedTerm[]; minOccurrences: number }>("/api/ai/dictation/learned"),
+    enabled: isAdmin,
+    staleTime: 30_000,
+  });
+  const rows = data?.terms ?? [];
+  const minOccurrences = data?.minOccurrences ?? 2;
+  const invalidate = () => qc.invalidateQueries({ queryKey: ["dictation-learned-terms"] });
+
+  const review = useMutation({
+    mutationFn: ({ id, state }: { id: number; state: LearnedTermState }) =>
+      api.patch(`/api/ai/dictation/learned/${id}`, { state }),
+    onSuccess: (_r, v) => {
+      invalidate();
+      toast({
+        title: v.state === "active" ? "Now in use" : v.state === "rejected" ? "Ignored" : "Moved back to pending",
+        description: v.state === "rejected"
+          ? "The engine stops proposing this pair. Delete the row to forget it entirely."
+          : undefined,
+      });
+    },
+    onError: (err: Error) => toast({ title: "Could not update the term", description: err.message, variant: "destructive" }),
+  });
+
+  const remove = useMutation({
+    mutationFn: (id: number) => api.delete(`/api/ai/dictation/learned/${id}`),
+    onSuccess: () => { invalidate(); toast({ title: "Term forgotten" }); },
+    onError: (err: Error) => toast({ title: "Could not delete the term", description: err.message, variant: "destructive" }),
+  });
+
+  const clearAll = useMutation({
+    mutationFn: () => api.post<{ deleted: number }>("/api/ai/dictation/learned/clear", {}),
+    onSuccess: (res) => {
+      invalidate();
+      toast({ title: `Forgot ${Number(res?.deleted) || 0} learned term${Number(res?.deleted) === 1 ? "" : "s"}` });
+    },
+    onError: (err: Error) => toast({ title: "Could not clear learned terms", description: err.message, variant: "destructive" }),
+  });
+
+  const pendingCount = rows.filter((r) => r.state === "pending").length;
+  const activeCount = rows.filter((r) => r.state === "active").length;
+
+  return (
+    <div className="rounded-xl border bg-card p-5 space-y-4" data-testid="learned-dictation-terms">
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="font-semibold text-sm flex items-center gap-2">
+          <BookOpen size={16} className="text-primary" /> Learned Dictation Terms
+        </h3>
+        <div className="flex items-center gap-2 shrink-0">
+          <Switch id="voice-learn-enabled" checked={learnEnabled} disabled={!isAdmin}
+            onCheckedChange={(v) => upsertSetting.mutate({ key: "voice_learn_enabled", value: v ? "true" : "false", category: "voice" })} />
+          <Label htmlFor="voice-learn-enabled" className="text-xs cursor-pointer whitespace-nowrap">Learn from corrections</Label>
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        When a dictated word is corrected in the preview, the pair is recorded. After {minOccurrences} sightings
+        of the same pair it starts working on its own — the transcription engine is told to expect the term, and a
+        remaining mis-hearing is rewritten after the fact. Only words are ever stored, never the sentence, so no
+        patient text reaches this list.
+      </p>
+      {!isAdmin && (
+        <p className="text-xs text-amber-700">Only administrators can review learned terms.</p>
+      )}
+      {isAdmin && listError && (
+        <div className="rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/20 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          Could not read the learned terms: {(listError as Error).message}. Dictation keeps working exactly as
+          it did before.
+        </div>
+      )}
+
+      {isAdmin && rows.length > 0 && (
+        <>
+          <p className="text-[11px] text-muted-foreground">
+            {activeCount} in use · {pendingCount} awaiting review
+          </p>
+          <div className="space-y-2">
+            {rows.map((row) => (
+              <div key={row.id} className="flex flex-wrap items-center gap-2 rounded-lg border bg-background p-2.5"
+                data-testid={`learned-term-${row.id}`}>
+                <span className="text-xs text-destructive line-through decoration-destructive/50">{row.misheard}</span>
+                <span className="text-xs text-muted-foreground">→</span>
+                <span className="text-sm font-medium">{row.term}</span>
+                <Badge variant={row.state === "active" ? "default" : row.state === "pending" ? "secondary" : "outline"}
+                  className="text-[10px]">
+                  {row.state}
+                </Badge>
+                <span className="text-[10px] text-muted-foreground">×{row.occurrences}</span>
+                <span className="ml-auto flex items-center gap-1">
+                  {row.state !== "active" && (
+                    <Button variant="outline" size="sm" className="h-7 text-xs" disabled={review.isPending}
+                      onClick={() => review.mutate({ id: row.id, state: "active" })}>
+                      Approve
+                    </Button>
+                  )}
+                  {row.state !== "rejected" && (
+                    <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={review.isPending}
+                      onClick={() => review.mutate({ id: row.id, state: "rejected" })}>
+                      Ignore
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="sm" className="h-7 text-xs" disabled={remove.isPending}
+                    onClick={() => remove.mutate(row.id)}>
+                    Delete
+                  </Button>
+                </span>
+              </div>
+            ))}
+          </div>
+          <Button variant="outline" size="sm" disabled={clearAll.isPending}
+            onClick={() => {
+              if (window.confirm("Forget everything the speech engine has learned? Dictation itself is unaffected.")) {
+                clearAll.mutate();
+              }
+            }}>
+            Forget everything learned
+          </Button>
+        </>
+      )}
+
+      {isAdmin && rows.length === 0 && !listError && (
+        <p className="text-xs text-muted-foreground">
+          Nothing learned yet. Correct a dictated word in the reporting workspace and the pair shows up here.
+        </p>
+      )}
     </div>
   );
 }

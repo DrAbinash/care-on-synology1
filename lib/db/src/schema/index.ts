@@ -193,3 +193,5 @@ export * from "./emergencyBilling";
 export * from "./timeIntegrity";
 // ── Desk bills announced (printed offline) but not yet delivered to the ledger ─
 export * from "./deskBillAnnouncements";
+// ── Dictation corrections this radiologist keeps making, learned server-side ──
+export * from "./voiceDictationLearning";
