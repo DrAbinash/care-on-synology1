@@ -673,10 +673,62 @@ describe("ops.recovery_guard — is the unattended recovery still armed?", () =>
     expect((await run("ops.recovery_guard", guard(tick("9", 3)))).status).toBe("WARNING");
   });
 
+  // 11, 12 and 13 are codes recover-guard.sh has been writing for weeks while
+  // this panel called them "unexpected rc=". A light that contradicts the script
+  // it reports on sends him reading shell instead of trusting the tile, so each
+  // one is pinned to the leg it names.
+  it("rc=11/12/13 each name their own leg instead of reading as a broken guard", async () => {
+    const eleven = await run("ops.recovery_guard", guard(tick("11", 3)));
+    expect(eleven.status).toBe("WARNING");
+    expect(eleven.message).toMatch(/dockerd does not answer/);
+    expect(eleven.message).not.toMatch(/unexpected/);
+    expect(eleven.recommendedAction).toContain("recover-stalled-daemon.sh");
+
+    const twelve = await run("ops.recovery_guard", guard(tick("12", 3)));
+    expect(twelve.status).toBe("WARNING");
+    expect(twelve.message).toMatch(/imaging viewer/);
+    expect(twelve.recommendedAction).toContain("care-ohif");
+
+    const thirteen = await run("ops.recovery_guard", guard(tick("13", 3)));
+    expect(thirteen.status).toBe("WARNING");
+    expect(thirteen.message).toMatch(/HOPE bill desk/);
+    expect(thirteen.message).not.toMatch(/unexpected/);
+    expect(thirteen.recommendedAction).toContain("hope_hospital_db");
+  });
+
+  // The property the whole exit-code split rests on: 13 describes HOPE, and a
+  // HOPE fault must never read as though CARE's database repair failed. The
+  // disarm sentence is the exact one rc=5/6/7/8 prints, so it is quoted rather
+  // than pattern-matched on the word "disarmed" — 12 and 13 say "NOT disarmed",
+  // which is the correct message and the wrong grep.
+  it("none of 11/12/13 is reported as a disarmed database mutation", async () => {
+    const DISARMED = /is disarmed and will not touch the clinic again/;
+    for (const rc of ["11", "12", "13"]) {
+      const c = await run("ops.recovery_guard", guard(tick(rc, 3)));
+      expect(c.message, rc).not.toMatch(DISARMED);
+      expect(c.status, rc).not.toBe("PASS");
+    }
+    // And the two legs that stay armed say so, because "the guard is disarmed"
+    // and "the guard declined this one leg" are different things to act on.
+    for (const rc of ["12", "13"]) {
+      const c = await run("ops.recovery_guard", guard(tick(rc, 3)));
+      expect(c.message, rc).toMatch(/NOT disarmed/);
+    }
+  });
+
   it("rc=3 is a deploy standing down, until the streak says the lock is stale", async () => {
     const one = await run("ops.recovery_guard", guard(tick("3", 3, 1)));
     expect(one.status).toBe("PASS");
     expect(one.message).toMatch(/standing down/i);
+
+    // Measured 2026-11-29: a routine deploy.sh held the lock for 14 consecutive
+    // blocked ticks (70 min), because the lock covers the whole build and not
+    // just the recreate. At the old bound of 6 this tile went red for the last
+    // hour of a healthy deploy — so the measured duration is pinned here as the
+    // bug report, and the bound cannot silently drop below it again.
+    const longDeploy = await run("ops.recovery_guard", guard(tick("3", 3, 14)));
+    expect(longDeploy.status).toBe("PASS");
+    expect(longDeploy.message).toMatch(/standing down/i);
 
     // A blocked guard still ticks and still rewrites its record, so the streak
     // is the only thing that can distinguish "deploy in progress" from "stale
@@ -685,6 +737,7 @@ describe("ops.recovery_guard — is the unattended recovery still armed?", () =>
     expect(stuck.status).toBe("FAIL");
     expect(stuck.message).toMatch(/stale lock/i);
     expect(stuck.recommendedAction).toContain("/tmp/care-deploy.lock");
+    expect(DEFAULT_THRESHOLDS.guardLockStuckTicks).toBeGreaterThan(14);
   });
 
   it("rc=3 AND quiet is a cron problem, not a lock problem", async () => {

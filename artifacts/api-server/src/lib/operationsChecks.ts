@@ -51,8 +51,14 @@ export interface OpsThresholds {
   /**
    * Consecutive lock-blocked ticks that stop being "a deploy is running" and
    * start being "the lock is stale and has quietly disabled the guard". Mirrors
-   * LOCK_STUCK_AFTER in recover-guard.sh (default 6 = 30 min at a 5-minute
+   * LOCK_STUCK_AFTER in recover-guard.sh (default 20 = 100 min at a 5-minute
    * interval); if that default changes, this must change with it.
+   *
+   * It used to be 6 = 30 min, which made this tile red for the last hour of any
+   * real deploy: deploy.sh holds the lock across the whole build, and the builds
+   * measured on 2026-11-29 ran 70 min and 55+ min. A light that is guaranteed
+   * red during the operation it is reporting on gets dismissed, and then it
+   * misses the stale lock it exists to catch.
    */
   guardLockStuckTicks: number;
   /**
@@ -107,7 +113,7 @@ export const DEFAULT_THRESHOLDS: OpsThresholds = {
   diskWarnFreePercent: 10,
   syncDivergenceWindowHours: 48,
   guardStaleMinutes: 15,
-  guardLockStuckTicks: 6,
+  guardLockStuckTicks: 20,
   daemonStaleMinutes: 15,
   backupFreshnessStaleMinutes: 90,
   daemonIncidentNoticeHours: 24,
@@ -1642,6 +1648,34 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
           return {
             status: "WARNING",
             message: `the guard could not run its own probe ${humanAge(ageMinutes)} ago (daemon still loading, or the port unreachable) — no action taken`,
+            metadata,
+          };
+        // 11, 12 and 13 are the codes recover-guard.sh logs and this panel did
+        // not know: each one landed on `default:` and read "unexpected rc=",
+        // which is the same as telling him the guard misbehaved when it reported
+        // exactly what it is built to report.
+        case "11":
+          // WARNING, not FAIL, and only because the daemon-down light above
+          // already FAILs while dockerd is silent. Two reds for one outage would
+          // make the summary look like two problems.
+          return {
+            status: "WARNING",
+            message: `the guard stood down ${humanAge(ageMinutes)} ago because dockerd does not answer its socket — containers are up on live-restore and the ERP 502s from nginx's dead resolver, and every action this script family has is a daemon call, so none of them can run`,
+            recommendedAction: "As root on the NAS: /volume1/docker/care-erp-github/recover-stalled-daemon.sh (read-only — it prints this MainPID's own age against the load bound), then the same with --act only past the bound. Deliberate restarts measure 18-33 min; unattended crash starts measured 41m45s, 61m15s and 64m19s, which is why escalating early restarts the hour-long clock from zero.",
+            metadata,
+          };
+        case "12":
+          return {
+            status: "WARNING",
+            message: `the ERP is answering again ${humanAge(ageMinutes)} ago but the imaging viewer will not serve /dicom-web, so no study opens. NOT disarmed: the billing desk is protected and a viewer restart cannot damage a database`,
+            recommendedAction: "Read the imaging lines at the end of the newest recover-*.log in /volume1/docker/care-deploy-logs, then docker logs --tail 80 care-ohif. Inside clinic peak hours the guard holds the Orthanc restart on purpose — it cuts the C-STORE a scanner is mid-way through — so run the command that log prints by hand if films are needed now.",
+            metadata,
+          };
+        case "13":
+          return {
+            status: "WARNING",
+            message: `CARE is answering again ${humanAge(ageMinutes)} ago but the HOPE bill desk will not serve /api/health, so its patients cannot be billed. NOT disarmed: HOPE is a separate compose project on this daemon, and the disarm set is written around CARE's database, which this leg does not touch`,
+            recommendedAction: "Read the HOPE lines at the end of the newest recover-*.log: they print what hope_hospital_app resolves, the reverse lookup that separates a missing alias from a dead network, and the database container id and volume before and after. If the log says the alias was NOT missing, restarting hope_hospital_db would bounce a working database — read docker logs --tail 80 hope_hospital_app instead.",
             metadata,
           };
         default:

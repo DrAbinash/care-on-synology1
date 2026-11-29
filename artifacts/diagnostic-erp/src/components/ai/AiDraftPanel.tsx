@@ -15,6 +15,14 @@ import {
   judgeArrival,
   type ArrivalVerdict,
 } from "../../lib/aiDraftArrival";
+import {
+  clearFeedbackFailure,
+  feedbackKey,
+  pendingForDraft,
+  recordFeedbackFailure,
+  describeFeedbackFailures,
+  type FeedbackLedger,
+} from "../../lib/aiDraftFeedbackOutcome";
 import { formatFindingForInsertion, shouldStageOnAction, type DraftAction } from "../../lib/aiDraftBinding";
 
 interface Props {
@@ -75,6 +83,13 @@ export function AiDraftPanel({
       arrivalTimer.current = null;
     }
   }, []);
+  /**
+   * Presses whose feedback POST never reached the server, kept so the radiologist
+   * can send the SAME action again. The report-side stage is never rolled back —
+   * this ledger is only about the record the AI dataset is built from.
+   */
+  const [feedbackPending, setFeedbackPending] = useState<FeedbackLedger>({});
+  const [feedbackRetrying, setFeedbackRetrying] = useState(false);
 
   useEffect(() => {
     if (preferOpen === true || variant === "rail") setOpen(true);
@@ -111,6 +126,11 @@ export function AiDraftPanel({
     // moment a draft for this study actually arrives — neither note survives a
     // study switch or the draft it was talking about.
     setGenerateNote(null);
+    // `feedbackPending` is deliberately NOT reset here. An unsent record is still
+    // unsent when the radiologist comes back, and dropping it would recreate the
+    // silent loss this panel exists to prevent. Cross-study leakage is impossible
+    // instead: every entry carries its `draftId` and the box below renders only the
+    // entries for the draft on screen.
   }, [studyInstanceUid, draft?.draftId]);
 
   // Arrival belongs to the film it was pressed on, so it resets on the study — and only
@@ -207,12 +227,43 @@ export function AiDraftPanel({
         onInsertText(insertText);
       }
     }
+    const editedText = shouldStageOnAction(action) ? insertText : undefined;
+    const key = feedbackKey(draft.draftId, finding.key);
     try {
       await aiClient.feedback(draft.draftId, {
-        studyInstanceUid: draft.studyInstanceUid, findingKey: finding.key, action,
-        editedText: shouldStageOnAction(action) ? insertText : undefined,
+        studyInstanceUid: draft.studyInstanceUid, findingKey: finding.key, action, editedText,
       });
-    } catch { /* feedback is best-effort; never blocks the radiologist */ }
+      setFeedbackPending((l) => clearFeedbackFailure(l, key));
+    } catch {
+      // The press itself is never undone — only the record is kept for one retry.
+      setFeedbackPending((l) => recordFeedbackFailure(l, key, {
+        draftId: draft.draftId,
+        findingKey: finding.key,
+        action, studyInstanceUid: draft.studyInstanceUid, editedText,
+      }));
+    }
+  };
+
+  /** Re-sends exactly the presses still missing, and drops each one as the server takes it. */
+  const retryFeedback = async () => {
+    const stale = pendingForDraft(feedbackPending, draft?.draftId);
+    if (stale.length === 0) return;
+    setFeedbackRetrying(true);
+    for (const entry of stale) {
+      const key = feedbackKey(entry.draftId, entry.findingKey);
+      try {
+        await aiClient.feedback(entry.draftId, {
+          studyInstanceUid: entry.studyInstanceUid,
+          findingKey: entry.findingKey,
+          action: entry.action,
+          editedText: entry.editedText,
+        });
+        setFeedbackPending((l) => clearFeedbackFailure(l, key));
+      } catch {
+        // Stays in the ledger; the sentence keeps counting it and the press stays offered.
+      }
+    }
+    setFeedbackRetrying(false);
   };
 
   const acceptAll = async () => {
@@ -264,6 +315,7 @@ export function AiDraftPanel({
   // Hard gate: invisible unless AI is enabled AND visible for this radiologist.
   if (!enablement?.visibleToRadiologist || !studyInstanceUid) return null;
 
+  const unsentFeedback = pendingForDraft(feedbackPending, draft?.draftId);
   const shellClass =
     variant === "rail"
       ? "w-full rounded-lg border border-indigo-300 bg-white shadow-sm dark:bg-neutral-900 dark:border-indigo-700"
@@ -338,6 +390,23 @@ export function AiDraftPanel({
                   Show the newer draft
                 </button>
               )}
+            </div>
+          )}
+
+          {unsentFeedback.length > 0 && (
+            <div
+              data-testid="ai-feedback-failure"
+              className="mb-2 rounded border border-amber-300 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200"
+            >
+              {describeFeedbackFailures(unsentFeedback.length)}
+              <button
+                data-testid="ai-feedback-retry"
+                onClick={() => void retryFeedback()}
+                disabled={feedbackRetrying}
+                className="mt-1 block w-full rounded border border-amber-400 bg-white px-2 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:bg-neutral-900 dark:text-amber-200"
+              >
+                {feedbackRetrying ? "Retrying…" : "Retry sending feedback"}
+              </button>
             </div>
           )}
 

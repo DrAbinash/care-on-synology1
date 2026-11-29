@@ -102,10 +102,21 @@
 #   lock at 22:18:55, its pid was gone a minute later, and the log stopped growing).
 #   A stale lock would then block recovery forever in complete silence, which is
 #   worse than no guard at all. So the guard counts consecutive rc=3 and, past
-#   LOCK_STUCK_AFTER (default 6 ticks = 30 min, longer than any real deploy's
-#   build+recreate) prints the exact command to clear it. It never clears a lock
+#   LOCK_STUCK_AFTER, prints the exact command to clear it. It never clears a lock
 #   it does not own, because
 #   guessing wrong would let two mutators run at once.
+#
+#   WHY THE BOUND IS 20 TICKS AND NOT 6
+#   6 was picked on the belief that no real deploy takes 30 minutes. That belief
+#   is measured false on this box: deploy.sh holds the lock for the WHOLE build,
+#   and the build is the slow part. Two deploys on 2026-11-29 — one starting
+#   before 08:50 and one starting 12:34 — ran 14 consecutive blocked ticks (70
+#   min) and more than 11 (55 min, still building when counted). At 6 the panel
+#   calls that "stale lock, guard silently disabled" and goes red, so every
+#   routine deploy spent its last hour lying about the guard while the clinic was
+#   watching. 20 ticks = 100 min clears both measured runs with headroom and
+#   still catches a genuinely orphaned lock inside two hours, which is the only
+#   thing this bound is for.
 #
 # USAGE (as root, in DSM Task Scheduler — every 5 minutes)
 #   /volume1/docker/care-erp-github/recover-guard.sh
@@ -146,8 +157,10 @@ GUARD_DIR="${GUARD_DIR:-/volume1/docker/care-deploy-logs}"
 SCRIPT="${SCRIPT:-/volume1/docker/care-erp-github/recover-after-daemon-restart.sh}"
 STATE="${GUARD_DIR}/recover-guard-state"
 ACK="${GUARD_DIR}/recover-guard-ack"
-# 6 ticks at the 5-minute interval = 30 min, longer than any real deploy takes.
-LOCK_STUCK_AFTER="${LOCK_STUCK_AFTER:-6}"
+# 20 ticks at the 5-minute interval = 100 min. Measured 2026-11-29: a real
+# deploy.sh run holds the lock 55-70 min, because the lock covers the build and
+# not just the recreate. See WHY THE BOUND IS 20 TICKS AND NOT 6 above.
+LOCK_STUCK_AFTER="${LOCK_STUCK_AFTER:-20}"
 
 # The escalation script, as a path an operator can paste.
 #
@@ -283,7 +296,7 @@ case "$rc" in
   3)
     log "rc=3 — a deploy holds the lock; nothing done (consecutive blocked ticks: $streak)"
     if [ "$streak" -ge "$LOCK_STUCK_AFTER" ]; then
-      log "LOCK-STUCK — $streak ticks in a row blocked, which is longer than any real deploy takes. Either a deploy is genuinely running or the lock is stale, and if it is stale this guard can no longer help the clinic. Its holder's pid is in /tmp/care-deploy.lock/pid; only if that pid is dead: rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock"
+      log "LOCK-STUCK — $streak ticks in a row blocked, which is past even the longest deploy measured on this box (70 min). Either a deploy is genuinely running or the lock is stale, and if it is stale this guard can no longer help the clinic. Its holder's pid is in /tmp/care-deploy.lock/pid; only if that pid is dead: rm -f /tmp/care-deploy.lock/pid && rmdir /tmp/care-deploy.lock"
     fi
     ;;
   4) log "rc=4 — the ERP is down for a DIFFERENT reason; this guard does not act on it. One of those reasons is now named in the recovery log: grep the newest recover-*.log in $GUARD_DIR for 'reports its DATABASE unreachable'. If it is there, every service name resolved but care-db and care-redis had been recreated outside compose and moved onto each other's pinned addresses, so the api dials Redis on 5432 and Postgres on 6379 while every tile reads Up (healthy). That log prints the pinned/live table and the compose commands that heal it; it does not run them, because recreating the clinic database is not an unattended job. Since 2026-11-29 the same rc=4 also covers the HOPE desk answering non-200 while its own service name still resolves — the log then prints both HOPE containers, the reverse lookup and the health body, and names its own logs instead of asking anyone to restart a working database." ;;
