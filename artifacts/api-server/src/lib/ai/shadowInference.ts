@@ -40,6 +40,16 @@ export interface InferenceProvenance {
   selectedImages?: number | null;
   numCtx?: number | null;
   recoveredOnce?: boolean;
+  /**
+   * How many times the gateway actually tried to validate the model's answer.
+   *
+   * This is the only field that can tell "the model had nothing to say" from
+   * "nobody ever looked at what the model said": `attempts = 0` beside a
+   * provider that answered is a skipped validation, and for ~100 days the
+   * clinic's lane recorded every one of those as PARSE_FAILED with nothing in
+   * the row to say so. Read it together with `httpStatus` / `failureCode`.
+   */
+  attempts?: number | null;
 }
 
 export interface ShadowInferenceOutput {
@@ -81,7 +91,7 @@ export interface ShadowInferenceProvider {
  * Deterministic stub — NO model is called. Emits an empty, well-formed draft.
  * Used by tests and as the explicit fallback when no gateway/provider is
  * configured. Marked `degraded: false` because it is a deliberate (not failed)
- * empty result.
+ * empty result, and `attempts: 0` because nothing was ever validated.
  */
 export const shadowStubProvider: ShadowInferenceProvider = {
   name: "shadow-stub-v0",
@@ -93,7 +103,7 @@ export const shadowStubProvider: ShadowInferenceProvider = {
         measurements: [],
         impression: [],
       },
-      provenance: { modelVersion: "shadow-stub-v0", degraded: false, detail: "stub — no model called" },
+      provenance: { modelVersion: "shadow-stub-v0", degraded: false, detail: "stub — no model called", attempts: 0 },
     };
   },
 };
