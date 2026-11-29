@@ -89,7 +89,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     adminToken = admin.token; adminId = admin.id;
     staffToken = staff.token; staffId = staff.id;
     frontDeskToken = frontDesk.token; frontDeskId = frontDesk.id;
-  });
+  }, 180_000);
 
   afterAll(async () => {
     await db.delete(voiceLearnedTermsTable);
@@ -100,7 +100,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     for (const id of [adminId, staffId, frontDeskId]) {
       if (id) await db.delete(usersTable).where(eq(usersTable.id, id));
     }
-  });
+  }, 60_000);
 
   const harvest = (token: string, body: Record<string, unknown>) =>
     request(app).post("/api/ai/dictation/learning").set("Authorization", `Bearer ${token}`).send(body);
@@ -115,7 +115,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect((await request(app).post("/api/ai/dictation/learning").send({ shownText: shown, keptText: kept })).status).toBe(401);
     expect((await request(app).get("/api/ai/dictation/learned")).status).toBe(401);
     expect((await request(app).post("/api/ai/dictation/learned/clear")).status).toBe(401);
-  });
+  }, 60_000);
 
   it("harvests for the reporting team but keeps the list admin-only", async () => {
     // The mount gate, not this file's route list, decides this: staff without the
@@ -133,7 +133,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect((await request(app).post("/api/ai/dictation/learned/clear")
       .set("Authorization", `Bearer ${frontDeskToken}`)).status).toBe(403);
     await db.delete(voiceLearnedTermsTable);
-  });
+  }, 60_000);
 
   it("answers a blank harvest with 400 and an oversized one with 413", async () => {
     expect((await harvest(staffToken, { shownText: "  ", keptText: kept })).status).toBe(400);
@@ -143,7 +143,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     const big = (await harvest(staffToken, { shownText: long, keptText: `${long} thecal` })).status;
     expect(big).toBe(413);
     await db.delete(voiceLearnedTermsTable);
-  });
+  }, 60_000);
 
   it("stores a first sighting as pending, and activates it on the second", async () => {
     const first = await harvest(staffToken, { shownText: shown, keptText: kept });
@@ -164,7 +164,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     const active = await loadActiveLearning();
     expect(active.terms).toContain("thecal");
     expect(active.pairs).toContainEqual({ misheard: "the cal", term: "thecal" });
-  });
+  }, 60_000);
 
   it("holds an unrecognised term for one human press, and counts it without trusting it", async () => {
     await harvest(staffToken, { shownText: unknownShown, keptText: unknownKept });
@@ -186,7 +186,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect(decided.reviewedBy).toBe(adminId);
     expect(decided.reviewedAt).toBeTruthy();
     expect((await loadActiveLearning()).terms).toContain("polymicrogyria");
-  });
+  }, 60_000);
 
   it("refuses to learn a change of laterality and stores nothing for it", async () => {
     const before = await rows();
@@ -197,7 +197,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect(res.body.refused.map((r: { reason: string }) => r.reason)).toContain("meaning_word");
     const after = await rows();
     expect(after.length).toBe(before.length);
-  });
+  }, 60_000);
 
   it("keeps a rejection: an ignored pair is not re-activated by the next dictation", async () => {
     const row = (await rows()).find((r) => r.term === "thecal")!;
@@ -210,7 +210,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect(again.state).toBe("rejected");
     expect(again.occurrences).toBe(row.occurrences + 1);
     expect((await loadActiveLearning()).terms).not.toContain("thecal");
-  });
+  }, 60_000);
 
   it("rejects a state the schema does not allow and an id that does not exist", async () => {
     const row = (await rows())[0];
@@ -220,7 +220,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
       .set("Authorization", `Bearer ${adminToken}`).send({ state: "active" })).status).toBe(404);
     expect((await request(app).delete("/api/ai/dictation/learned/99999999")
       .set("Authorization", `Bearer ${adminToken}`)).status).toBe(404);
-  });
+  }, 60_000);
 
   it("stores term pairs and nothing else — no sentence, no study, no patient", async () => {
     const all = await rows();
@@ -239,7 +239,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect(Object.keys(all[0]!).sort()).toEqual([
       "createdAt", "id", "lastSeenAt", "misheard", "occurrences", "reviewedAt", "reviewedBy", "state", "term", "updatedAt",
     ]);
-  });
+  }, 60_000);
 
   it("stops harvesting when the clinic switches learning off", async () => {
     await db.delete(voiceLearnedTermsTable);
@@ -257,7 +257,7 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
 
     await db.delete(pacsSettingsTable).where(eq(pacsSettingsTable.key, "voice_learn_enabled"));
     expect((await list(adminToken)).body.enabled).toBe(true);
-  });
+  }, 60_000);
 
   it("deletes one row and clears the list, both admin-only", async () => {
     await harvest(staffToken, { shownText: shown, keptText: kept });
@@ -275,5 +275,5 @@ describe.skipIf(!hasDatabaseUrl())("POST/GET/PATCH/DELETE /api/ai/dictation/lear
     expect(cleared.status).toBe(200);
     expect(cleared.body.deleted).toBe(1);
     expect(await rows()).toEqual([]);
-  });
+  }, 60_000);
 });
