@@ -52,7 +52,9 @@ export function buildRadiologyDraftPrompt(input: ShadowInferenceInput & { safeMo
     "Every abnormal finding MUST include an evidence anchor referencing one of the provided image series/SOP UIDs.",
     "Do not invent series/SOP UIDs. If unsure, omit the finding or mark it indeterminate.",
     "Distinguish OBSERVATION (findings[]) from IMPRESSION (impression[]).",
-    "If the supplied images show no significant abnormality (or only a limited review is possible), still return a non-empty impression[] with a concise reviewable statement such as 'No significant abnormality identified on the supplied images — radiologist review required.' Do NOT invent anatomy-specific normal findings for sequences that were not demonstrated.",
+    // Without the sweep the model answers findings:[] and echoes the safe-path sentence below as its entire impression — measured on real MR film (0 → 9 evidence-anchored findings).
+    "FINDINGS SWEEP: findings[] must contain at least one entry per supplied image anchor that demonstrates interpretable anatomy — each entry's text states what that image actually shows, and a normal appearance phrased for the demonstrated anatomy is a valid, wanted observation. Anchor every entry to the image it reads via evidence[]. Leave findings[] empty ONLY when no supplied anchor demonstrates interpretable anatomy, and then the first impression line must say exactly that. " +
+      "If the supplied images show no significant abnormality (or only a limited review is possible), still return a non-empty impression[] with a concise reviewable statement such as 'No significant abnormality identified on the supplied images — radiologist review required.' Do NOT invent anatomy-specific normal findings for sequences that were not demonstrated.",
     `Available image anchors: ${JSON.stringify(input.imageAnchors.slice(0, 20))}`,
   ].filter(Boolean).join("\n");
 }

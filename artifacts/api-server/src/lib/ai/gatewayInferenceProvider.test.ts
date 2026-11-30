@@ -38,4 +38,14 @@ describe("overnight MRI grounded prompt", () => {
     expect(prompt).toMatch(/evidence anchor/i);
     expect(prompt).toContain("1.2.s");
   });
+
+  it("demands a findings sweep over demonstrated anchors ahead of the safe-path exit", () => {
+    const sweepAt = prompt.indexOf("FINDINGS SWEEP:");
+    expect(sweepAt).toBeGreaterThanOrEqual(0);
+    expect(prompt).toContain("at least one entry per supplied image anchor that demonstrates interpretable anatomy");
+    expect(prompt).toContain("a normal appearance phrased for the demonstrated anatomy is a valid, wanted observation");
+    expect(prompt).toContain("Leave findings[] empty ONLY when no supplied anchor demonstrates interpretable anatomy");
+    const safeExitAt = prompt.indexOf("If the supplied images show no significant abnormality");
+    expect(safeExitAt).toBeGreaterThan(sweepAt);
+  });
 });
