@@ -179,6 +179,7 @@ describe("recover-guard.sh pin leg → parser → ops.static_addressing, end to 
     expect(t.field("status")).toBe("ok");
     expect(t.field("rows")).toBe("7");
     expect(t.field("skipped")).toBe("3");
+    expect(t.field("stale")).toBe("0");
     expect(t.field("missing")).toBe("0");
     expect(t.field("wrong")).toBe("0");
     expect(t.state).not.toBeNull();
@@ -299,6 +300,49 @@ describe("recover-guard.sh pin leg → parser → ops.static_addressing, end to 
     const c = await light(stale);
     expect(c.status).toBe("UNKNOWN");
     expect(c.message).toContain("has not written a record in");
+  });
+
+  // Measured on the NAS 2026-11-30 08:45 IST — the first tick this leg ever ran in
+  // production. care-db-patch-v2 and care-schema-verify were "Exited (0) 10 days
+  // ago" with empty ExtraHosts, and the leg graded them: status=unpinned, missing=2,
+  // while the four services that actually answer for the clinic held every pin. A
+  // stopped container resolves nothing, so existence is no longer the test — running
+  // is. The stopped pins are named as `stale` so the record admits them.
+  it("the exited-helper shape greens the light and names the stopped pins instead of going red", async () => {
+    const t = tick("exited-helpers", {
+      ps: [PS_RUNNING, "care-db-patch-v2|db-patch-v2|exited", "care-schema-verify|schema-verify|exited"].join("\n"),
+      inspect: [FULLY_PINNED, "care-db-patch-v2||", "care-schema-verify||"].join("\n"),
+    });
+    expect(t.code, t.stderr).toBe(0);
+    expect(t.field("status")).toBe("ok");
+    expect(t.field("containers")).toBe("6");
+    expect(t.field("rows")).toBe("7");
+    expect(t.field("skipped")).toBe("1");
+    expect(t.field("stale")).toBe("2");
+    expect(t.field("stale_rows")).toBe("db-patch-v2/HOST/db,schema-verify/HOST/db");
+    const c = await light(t.state);
+    expect(c.status).toBe("PASS");
+    expect(c.metadata?.stale).toBe(2);
+    expect(c.message).toContain("db-patch-v2/HOST/db");
+    expect(c.message).toContain("docker start");
+  });
+
+  // The exemption above must cost nothing on the fault it was written for. Same
+  // helper, same empty ExtraHosts, but running: that container really is answering
+  // queries without its pin, and it must still go red.
+  it("the same helper RUNNING and unpinned still fails, so stopped-skipping hides nothing", async () => {
+    const t = tick("helper-running", {
+      ps: [PS_RUNNING, "care-db-patch-v2|db-patch-v2|running"].join("\n"),
+      inspect: [FULLY_PINNED, "care-db-patch-v2||"].join("\n"),
+    });
+    expect(t.field("status")).toBe("unpinned");
+    expect(t.field("rows")).toBe("8");
+    expect(t.field("missing")).toBe("1");
+    expect(t.field("stale")).toBe("0");
+    const c = await light(t.state);
+    expect(c.status).toBe("FAIL");
+    expect(c.message).toContain("1 of 8");
+    expect(c.message).toContain("db-patch-v2/HOST/db");
   });
 
   // Producer/consumer contract: counts that disagree with their own lists mean the
