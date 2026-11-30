@@ -606,6 +606,21 @@ export function composeDegradedReason(job: { validation?: unknown } | null | und
 }
 
 /**
+ * How many images this job's compose request actually carried, from the job's own
+ * provenance. `0` is the text path's own signature — the server writes a real
+ * count only when images went out. Unknown (undefined) must stay unknown: a job
+ * whose provenance is missing is not known to be image-free, and callers that
+ * treat unknown as 0 would hand an old row the text path's remedy.
+ */
+export function composeImagesLoaded(
+  job: { validation?: unknown } | null | undefined,
+): number | undefined {
+  const n = (job?.validation as { provenance?: { imagesLoaded?: unknown } } | null | undefined)
+    ?.provenance?.imagesLoaded;
+  return typeof n === "number" && Number.isFinite(n) ? n : undefined;
+}
+
+/**
  * Display label for compose job status.
  * Job status stays READY (review/apply unchanged); badge must not say "AI READY"
  * when Ollama was skipped and deterministic fallback produced the draft.

@@ -222,6 +222,71 @@ describe("describeComposeFailure (E2: every refusal is a sentence, never a bare 
   });
 });
 
+describe("the budget remedy knows whether the request had images at all", () => {
+  /**
+   * Every budget refusal the production audit has recorded came from a FULL_REPORT
+   * text path — no images were ever sent — so "Select fewer images" names a knob the
+   * radiologist never turned. The job row's own provenance is the discriminator: the
+   * server writes `imagesLoaded: 0` on the text path and a real count on the vision
+   * path, so an explicit 0 narrows the remedy and anything else — including an old
+   * job with no provenance at all — keeps the combined sentence.
+   */
+  const budget = "composer_context_budget_exceeded";
+
+  it("keeps the combined remedy when the request's images are unknown", () => {
+    expect(describeComposeFailure(budget).action).toContain("Select fewer images");
+    expect(describeComposeFailure(budget, null, {}).action).toContain("Select fewer images");
+    expect(describeComposeFailure(budget, null, { imagesLoaded: undefined }).action).toContain(
+      "Select fewer images",
+    );
+  });
+
+  it("drops the images clause when the request provably carried none", () => {
+    const said = describeComposeFailure(budget, null, { imagesLoaded: 0 });
+    expect(said.action).toBe("Ask an administrator to raise the Report Composer context size.");
+    expect(said.text).toContain(`(${budget})`);
+  });
+
+  it("keeps the combined remedy for a request that carried images", () => {
+    expect(describeComposeFailure(budget, null, { imagesLoaded: 12 }).action).toContain(
+      "Select fewer images",
+    );
+  });
+
+  it("leaves every other code's action alone, whatever the image count", () => {
+    // Only the budget code declares a no-images remedy; this pins that scope.
+    for (const code of ["composer_output_truncated", "selected_images_total_size", "ollama_timeout"]) {
+      const said = describeComposeFailure(code, null, { imagesLoaded: 0 });
+      expect(said.action, code).not.toBe(
+        "Ask an administrator to raise the Report Composer context size.",
+      );
+    }
+  });
+
+  it("the FAILED toast reads the same discrimination from the job row", () => {
+    const noImages = failedComposeNotice({
+      status: "FAILED",
+      safeError: budget,
+      validation: { provenance: { imagesLoaded: 0 } },
+    });
+    expect(noImages!.description).toContain(
+      "Ask an administrator to raise the Report Composer context size.",
+    );
+    expect(noImages!.description).not.toContain("Select fewer images");
+
+    const withImages = failedComposeNotice({
+      status: "FAILED",
+      safeError: budget,
+      validation: { provenance: { imagesLoaded: 12 } },
+    });
+    expect(withImages!.description).toContain("Select fewer images");
+
+    // A job that predates provenance is not known to be image-free.
+    const legacy = failedComposeNotice({ status: "FAILED", safeError: budget });
+    expect(legacy!.description).toContain("Select fewer images");
+  });
+});
+
 /** The prose every refusal is held to, gathered once so the loop above stays readable. */
 const COMPOSE_CODES_FOR_PROSE: Record<string, { headline: string; action: string }> = {};
 for (const code of [

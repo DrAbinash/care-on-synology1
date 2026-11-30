@@ -1,4 +1,5 @@
 import type { ComposeJobView } from "./types";
+import { composeImagesLoaded } from "./types";
 
 /**
  * The composer's refusal vocabulary, said back to the person who has to act on it.
@@ -16,7 +17,13 @@ import type { ComposeJobView } from "./types";
  * A draft produced by a different model than the one chosen is a draft attributed
  * to the wrong thing, so these say what to change and let the person change it.
  */
-export type ComposeFailureNotice = { headline: string; action: string };
+export type ComposeFailureNotice = {
+  headline: string;
+  action: string;
+  /** The remedy for a request the server recorded as carrying no images, where
+   *  `action`'s "select fewer images" clause names a knob nobody turned. */
+  actionWithoutImages?: string;
+};
 
 const COMPOSE_FAILURE_NOTICES: Record<string, ComposeFailureNotice> = {
   composer_model_not_configured: {
@@ -112,6 +119,7 @@ const COMPOSE_FAILURE_NOTICES: Record<string, ComposeFailureNotice> = {
   composer_context_budget_exceeded: {
     headline: "This draft is too large for the local model's memory window.",
     action: "Select fewer images, or ask an administrator to raise the Report Composer context size.",
+    actionWithoutImages: "Ask an administrator to raise the Report Composer context size.",
   },
   local_openai_compatible_endpoint_not_configured: {
     headline: "The local OpenAI-compatible service has no address configured.",
@@ -263,12 +271,18 @@ export function describeComposeFailure(
   safeError: string | null | undefined,
   /** The server's own sentence, which often names the exact model or file. */
   degradedReason?: string | null,
+  /** The image count provenance recorded for THIS request. Only an explicit 0
+   *  (the text path's signature) narrows the action; unknown falls open. */
+  opts?: { imagesLoaded?: number | null },
 ): { headline: string; action: string; serverDetail: string; code: string; known: boolean; text: string } {
   const key = (safeError ?? "").trim();
   const notice = key ? composeFailureNoticeFor(key) : null;
   const detail = (degradedReason ?? "").trim();
   const headline = notice?.headline ?? "AI composition failed — report unchanged.";
-  const action = notice?.action ?? "";
+  let action = notice?.action ?? "";
+  if (opts?.imagesLoaded === 0 && notice?.actionWithoutImages) {
+    action = notice.actionWithoutImages;
+  }
   return {
     headline,
     action,
@@ -302,7 +316,7 @@ export interface FailedComposeNotice {
 }
 
 export function failedComposeNotice(
-  job: Pick<ComposeJobView, "status" | "safeError">,
+  job: Pick<ComposeJobView, "status" | "safeError"> & { validation?: unknown },
 ): FailedComposeNotice | null {
   if (job.status !== "FAILED") return null;
   const reason = (job.safeError ?? "").trim();
@@ -317,7 +331,9 @@ export function failedComposeNotice(
   // end — it is the audit row's identifier — but the first line is the reason, and
   // the second is what to do about it, because a toast is all a radiologist who
   // has moved on to the next image will read.
-  const said = describeComposeFailure(reason);
+  const said = describeComposeFailure(reason, undefined, {
+    imagesLoaded: composeImagesLoaded(job),
+  });
   return {
     title: said.known ? said.headline.replace(/\.$/, "") : "AI composition failed",
     description: `${[

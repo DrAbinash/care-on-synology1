@@ -8,6 +8,7 @@ import {
   composeStatusDisplay,
   isDeterministicComposeFallback,
   composeDegradedReason,
+  composeImagesLoaded,
   DETERMINISTIC_FALLBACK_WARNING,
   computeSnapshotHashes,
   COMPOSER_MAX_SELECTED_KEY_IMAGES,
@@ -161,6 +162,35 @@ describe("the fallback reason the banner prints", () => {
     expect(
       composeDegradedReason({ validation: { provenance: { degradedReason: "ollama_timeout" } } }),
     ).toBe("ollama_timeout");
+  });
+});
+
+describe("the image count a job's request carried", () => {
+  /**
+   * `provenance.imagesLoaded` is what lets a refusal remedy tell the truth about
+   * which path ran: the server writes a real count only when images went out, and
+   * `0` only on the text path. Reading `0` into a job whose provenance is missing
+   * would hand an old row a remedy for a knob it never had.
+   */
+  it("reads the count the server wrote into provenance", () => {
+    expect(composeImagesLoaded({ validation: { provenance: { imagesLoaded: 7 } } })).toBe(7);
+    expect(composeImagesLoaded({ validation: { provenance: { imagesLoaded: 0 } } })).toBe(0);
+  });
+
+  it("returns undefined rather than inventing a zero", () => {
+    const jobs = [
+      null,
+      undefined,
+      {},
+      { validation: null },
+      { validation: {} },
+      { validation: { provenance: {} } },
+      { validation: { provenance: { imagesLoaded: null } } },
+      { validation: { provenance: { imagesLoaded: "3" } } },
+    ];
+    for (const job of jobs) {
+      expect(composeImagesLoaded(job as never), JSON.stringify(job) ?? "null").toBeUndefined();
+    }
   });
 });
 
