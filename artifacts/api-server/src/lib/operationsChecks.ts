@@ -1935,7 +1935,7 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
           return {
             status: "WARNING",
             message: `the guard stood down ${humanAge(ageMinutes)} ago because dockerd does not answer its socket — containers are up on live-restore and the ERP 502s from nginx's dead resolver, and every action this script family has is a daemon call, so none of them can run`,
-            recommendedAction: "As root on the NAS: /volume1/docker/care-erp-github/recover-stalled-daemon.sh (read-only — it prints this MainPID's own age against the load bound), then the same with --act only past the bound. Deliberate restarts measure 18-33 min; unattended crash starts measured 41m45s, 61m15s and 64m19s, which is why escalating early restarts the hour-long clock from zero.",
+            recommendedAction: "As root on the NAS: /volume1/docker/care-erp-github/recover-stalled-daemon.sh (read-only — it prints the daemon's age against its bound), then the same with --act only past the bound. Two bounds since 2026-11-30: 4,500 s for a MainPID that exists and is loading, 300 s for the unit having no process at all, which is not a load and never finishes. Deliberate restarts measure 18-33 min; unattended crash starts measured 41m45s, 61m15s and 64m19s, which is why escalating early restarts the hour-long clock from zero.",
             metadata,
           };
         case "12":

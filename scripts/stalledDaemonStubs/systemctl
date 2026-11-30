@@ -1,0 +1,43 @@
+#!/bin/bash
+# Stub `systemctl` for recover-stalled-daemon.sh's harness.
+#
+# It answers `show` from files in $WORLD named prop.<PROPERTY>, so a scenario sets
+# exactly the properties the script reads and nothing more, and `restart` records
+# that the escalation actually happened — which is the whole thing under test.
+#
+# Two interface details carry weight:
+#   * A property with a `omit.<NAME>` file prints NO line at all, which is what a
+#     systemd too old for that property does. The script must then refuse to guess.
+#   * `MainPID=` with an empty value is a real systemd answer for a unit with no
+#     process, and is different from the property being absent, so both are modelled.
+printf 'systemctl %s\n' "$*" >> "$CALLS"
+
+verb=""
+props=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    show | restart | start | stop | status | is-active) [ -z "$verb" ] && verb="$a" ;;
+  esac
+  case "$prev" in
+    -p | --property) props="$props $a" ;;
+  esac
+  prev="$a"
+done
+
+case "$verb" in
+  show)
+    for p in $props; do
+      if [ -f "$WORLD/omit.$p" ]; then continue; fi
+      if [ -f "$WORLD/prop.$p" ]; then
+        printf '%s=%s\n' "$p" "$(cat "$WORLD/prop.$p")"
+      else
+        printf '%s=\n' "$p"
+      fi
+    done
+    ;;
+  restart)
+    if [ -f "$WORLD/restart.rc" ]; then exit "$(cat "$WORLD/restart.rc")"; fi
+    ;;
+esac
+exit 0

@@ -238,6 +238,15 @@ const stubs = {
     'for a in "$@"; do',
     '  case "$a" in',
     '    MainPID)                printf \'MainPID=%s\\n\' "${STUB_MAINPID:-0}" ;;',
+    // The unit's own "left active" tick, on the same monotonic ruler as the
+    // world's proc/uptime, because that is the only clock that exists while there
+    // is no process. STUB_NO_INACTIVE_ENTER=1 models a systemd too old to answer,
+    // which is the case the script must refuse to guess against.
+    '    InactiveEnterTimestampMonotonic)',
+    '      if [ -n "${STUB_NO_INACTIVE_ENTER:-}" ]; then :; else',
+    '        now=$(cut -d" " -f1 "${DAEMON_PROC_DIR:-/proc}/uptime" | cut -d. -f1)',
+    '        printf \'InactiveEnterTimestampMonotonic=%s\\n\' "$(( (now - ${STUB_INACTIVE_ENTER_S:-5}) * 1000000 ))"',
+    '      fi ;;',
     '    ExecMainStartTimestamp) printf \'ExecMainStartTimestamp=%s\\n\' "${STUB_EXEC_START:-}" ;;',
     '    ExecMainStatus)         printf \'ExecMainStatus=%s\\n\' "${STUB_EXEC_STATUS:-2}" ;;',
     '    Result)                 printf \'Result=%s\\n\' "${STUB_RESULT:-success}" ;;',
@@ -334,6 +343,30 @@ const PACS_CONTAINERS = ["care-orthanc", "care-erp-sync", "care-ohif"];
  * Build one NAS-shaped world describing what the clinic looks like, and hand
  * back the paths and the log of what the scripts actually did.
  */
+// The fake box's monotonic clock in seconds. Every age in every scenario is
+// derived from it — the script subtracts field 22 of /proc/<pid>/stat from
+// /proc/uptime, so a scenario that computed an age from Date.now() would assert a
+// number the script can never read.
+const UPTIME_S = 100_000;
+
+/**
+ * A `/proc/<pid>/stat` line with the start tick (field 22), the accumulated CPU
+ * jiffies (14+15) and the state (3) where the kernel puts them, because
+ * recover-stalled-daemon.sh reads them BY FIELD NUMBER.
+ */
+function statLine(pid, ageS) {
+  const f = new Array(23).fill("0");
+  f[0] = String(pid);
+  f[1] = "(dockerd)";
+  f[2] = "S";
+  for (let i = 3; i <= 12; i++) f[i] = "1";
+  f[13] = "2000";
+  f[14] = "300";
+  for (let i = 15; i <= 20; i++) f[i] = "1";
+  f[21] = String((UPTIME_S - ageS) * 100);
+  return `${f.join(" ")}\n`;
+}
+
 async function buildWorld(opts = {}) {
   const root = mkdtempSync(join(tmpdir(), "pacs-radius-"));
   worlds.push(root);
@@ -348,8 +381,21 @@ async function buildWorld(opts = {}) {
   const pacsDir = join(root, "volume1", "docker", "care-pacs");
   const calls = join(root, "calls.log");
   const sock = join(root, "docker.sock");
+  // The stalled-daemon script times a daemon from the kernel's own ruler, so the
+  // world needs one: `proc/uptime` is what it reads as "now" and `proc/<pid>/stat`
+  // field 22 is what it reads as the process's start. Without a fixture the two
+  // would be whatever the runner's real /proc said, and no bound assertion could
+  // mean anything. UPTIME_S is the shared constant the systemctl stub uses to
+  // place `InactiveEnterTimestampMonotonic` on that same ruler.
+  const proc = join(root, "proc");
 
-  for (const d of [bin, idx, logs, guard, locks, checkout]) mkdirSync(d, { recursive: true });
+  for (const d of [bin, idx, logs, guard, locks, checkout, proc]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(proc, "uptime"), `${UPTIME_S}.4242 250000.00\n`);
+  writeFileSync(join(proc, "loadavg"), "3.50 4.20 5.10 1/2087 9999\n");
+  if (opts.mainpid && opts.daemonAgeS != null) {
+    mkdirSync(join(proc, String(opts.mainpid)), { recursive: true });
+    writeFileSync(join(proc, String(opts.mainpid), "stat"), statLine(opts.mainpid, opts.daemonAgeS));
+  }
   mkdirSync(pacsDir, { recursive: true });
   if (opts.pacs !== false) {
     // Only its existence is asked: pacs_declared() reads the file, never parses it.
@@ -399,6 +445,15 @@ async function buildWorld(opts = {}) {
     CLINIC_PEAK_NOW_EPOCH: String(opts.peak ? PEAK_EPOCH : OFF_PEAK_EPOCH),
     STUB_CALLS: p(calls),
     STUB_IDX: p(idx),
+    // The stalled-daemon script's three seams, all pointed into this world so it
+    // cannot read the runner's real /proc or leave a lock in the real /tmp.
+    DAEMON_PROC_DIR: p(proc),
+    DAEMON_LOCK_DIR: p(locks),
+    STUB_MAINPID: String(opts.mainpid ?? 0),
+    // How long ago the unit went inactive, which is the only clock there is while
+    // there is no process. Default 5 s: the measured gap systemd leaves between
+    // instances (Restart=always, RestartUSec=2s; 3 s end-to-end on 2026-11-30).
+    STUB_INACTIVE_ENTER_S: String(opts.inactiveEnterS ?? 5),
     UP_CONTAINERS: up.join(" "),
     LADDER_HEALTHZ: opts.healthz ?? "200",
     LADDER_VIEWER: opts.viewer ?? "200",
@@ -802,30 +857,73 @@ describe("the daemon load bound in recover-stalled-daemon.sh", { timeout: TEST_T
   });
 
   test("a daemon 40 minutes into a start is left alone", async () => {
-    const world = await buildWorld({ healthz: "502", versionCode: "000", versionRc: "28" });
+    const world = await buildWorld({
+      healthz: "502", versionCode: "000", versionRc: "28",
+      mainpid: 18109, daemonAgeS: 2400,
+    });
     const out = run(world.stalledScriptPath, [], world.env);
 
-    // MainPID=0 is what systemd reports between instances, which reads as an
-    // age of 0 s — the most conservative case there is, and inside the bound.
+    // A process that EXISTS and is 40 min old: inside the 4,500 s load bound, so
+    // the bound's whole purpose — not restarting a daemon 16 minutes from
+    // finishing. (This scenario used to run with MainPID=0 and call that "the most
+    // conservative case". It was not conservative, it was a missing measurement:
+    // with no process the script reported an age of 0 against a bound that only
+    // applies to a loading daemon. That state has its own test now.)
     expect(out.status, out.stderr).toBe(4);
-    expect(out.stdout).toContain("Inside the load bound");
+    expect(out.stdout).toContain("Inside the load bound: 2400s < 4500s");
     expect(out.stdout).toContain("64m19s");
+    expect(out.stdout).toContain("present=1");
     expect(world.callsLog()).not.toContain("SYSTEMCTL-RESTART");
     expect(world.restarts()).toEqual([]);
+    world.kill();
+  });
+
+  test("a unit between instances is not a load, and gets the absent bound", async () => {
+    const world = await buildWorld({
+      healthz: "502", versionCode: "000", versionRc: "28", mainpid: 0, inactiveEnterS: 5,
+    });
+    const out = run(world.stalledScriptPath, [], world.env);
+
+    // Exactly what the box looked like at 09:36:19 IST on 2026-11-30. The answer
+    // must come from the 300 s absent bound and must NOT claim a daemon is loading:
+    // the old code printed "Inside the load bound: 0s < 4500s … this is still a
+    // daemon that may finish" here, which is what a person on the phone reads as
+    // "wait" while nothing is waiting to happen.
+    expect(out.status, out.stderr).toBe(4);
+    expect(out.stdout).toContain("Inside the absent bound: 5s < 300s");
+    expect(out.stdout).not.toContain("Inside the load bound");
+    expect(out.stdout).toContain("present=0");
+    expect(world.callsLog()).not.toContain("SYSTEMCTL-RESTART");
+    world.kill();
+  });
+
+  test("with no clock for the absence it declines to guess", async () => {
+    const world = await buildWorld({
+      healthz: "502", versionCode: "000", versionRc: "28", mainpid: 0,
+      env: { STUB_NO_INACTIVE_ENTER: "1" },
+    });
+    const out = run(world.stalledScriptPath, [], world.env);
+    expect(out.status, out.stderr).toBe(4);
+    expect(out.stdout).toContain("cannot be measured");
+    expect(out.stdout).toContain("Not escalating on a guess");
+    expect(world.callsLog()).not.toContain("SYSTEMCTL-RESTART");
     world.kill();
   });
 
   test("the bound is what gates the escalation, not the diagnosis", async () => {
     const world = await buildWorld({
       healthz: "502", versionCode: "000", versionRc: "28",
+      mainpid: 18109, daemonAgeS: 2400,
       env: { DAEMON_STALL_BOUND_S: "0" },
     });
     const out = run(world.stalledScriptPath, [], world.env);
 
-    // The same clinic, the same measurements, only the bound removed: now it is
-    // a confirmed stall, and diagnose mode still refuses to act.
+    // The same clinic, the same measurements, only the LOAD bound removed: now it
+    // is a confirmed stall, and diagnose mode still refuses to act. The instance
+    // has to exist for this to be about the load bound at all.
     expect(out.status, out.stderr).toBe(6);
     expect(out.stdout).toContain("CONFIRMED: the clinic is down through the desk port");
+    expect(out.stdout).toContain("MainPID 18109 has been failing to finish starting for 2400s");
     expect(world.callsLog()).not.toContain("SYSTEMCTL-RESTART");
     world.kill();
   });
