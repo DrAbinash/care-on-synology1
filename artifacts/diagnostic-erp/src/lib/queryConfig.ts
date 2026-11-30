@@ -2,10 +2,12 @@
  * queryConfig.ts — Shared React Query refresh settings for "live number"
  * pages (billing, accounts, reconciliation, day close, dues).
  *
- * Background: the app's global default (App.tsx QueryClient) already
- * auto-refreshes every page every 60 seconds, and refetches immediately
- * whenever the browser tab regains focus (refetchOnWindowFocus) or the
- * network reconnects. That's a reasonable default for most screens.
+ * Background: the app's global default (App.tsx QueryClient) is deliberately
+ * NO auto-refetch — staleTime 5 minutes, refetchInterval: false — because a
+ * global 60-second interval once made every page poll every 60 s (34,452
+ * feature-flag polls in 2 hours, 76% of all requests) and starved real
+ * requests. It was removed on purpose; do not re-introduce it. Queries that
+ * genuinely need polling set their own refetchInterval explicitly.
  *
  * Financial pages are different — multiple staff can be creating bills,
  * recording payments, or closing the day at the same time, and stale
