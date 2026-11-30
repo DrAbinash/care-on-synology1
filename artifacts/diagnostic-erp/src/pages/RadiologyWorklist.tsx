@@ -49,7 +49,7 @@ import {
   type OvernightDisplayStatus,
   type OvernightStatusChip,
 } from "@/lib/overnightAiDraft";
-import { AI_COMPOSE_STATUS_STYLE, AI_COMPOSE_SORT_RANK } from "@/lib/reportComposer/types";
+import { DETERMINISTIC_FALLBACK_WARNING, AI_COMPOSE_SORT_RANK, composeStatusDisplay } from "@/lib/reportComposer/types";
 import {
   normalizeWorklistAiDraftViewer,
   type WorklistAiDraftViewerPayload,
@@ -82,6 +82,8 @@ type WorklistEntry = {
   /** Background text Report Composer — separate from overnight vision aiDraftStatus */
   aiComposeStatus?: string;
   aiComposeJobId?: number | null;
+  /** Server-read from the job row: READY produced by deterministic fallback. */
+  aiComposeFallback?: boolean;
   reportId: number | null;
   deliveryStatus: string | null;
   uhid?: string | null;        // Phase C: ERP UHID via patients join
@@ -363,6 +365,27 @@ function UsgCountBadge({ count, color }: { count: number; color: string }) {
   return (
     <span className={`inline-flex items-center justify-center min-w-[22px] px-1.5 py-0.5 rounded-full text-[10px] font-semibold border ${color}`}>
       {count}
+    </span>
+  );
+}
+
+/**
+ * Background text-composer badge. `aiComposeFallback` is read from the job row
+ * by the list route: a READY whose text came from deterministic composition
+ * must not wear the "AI READY" pill, because no model was involved.
+ */
+function AiComposeBadge({ status, fallback }: { status: string; fallback?: boolean }) {
+  const cfg = composeStatusDisplay(status, { fallbackUsed: fallback });
+  return (
+    <span
+      className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${cfg.color}`}
+      title={cfg.isFallbackDraft
+        ? DETERMINISTIC_FALLBACK_WARNING
+        : "Background AI Report Composer (text)"}
+      data-testid="ai-compose-badge"
+      data-fallback-draft={String(cfg.isFallbackDraft)}
+    >
+      {cfg.label}
     </span>
   );
 }
@@ -2302,13 +2325,10 @@ export default function RadiologyWorklist() {
                                   : undefined}
                               />
                               {entry.aiComposeStatus && entry.aiComposeStatus !== "NONE" && (
-                                <span
-                                  className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${AI_COMPOSE_STATUS_STYLE[entry.aiComposeStatus]?.color ?? AI_COMPOSE_STATUS_STYLE.NONE.color}`}
-                                  title="Background AI Report Composer (text)"
-                                  data-testid="ai-compose-badge"
-                                >
-                                  {AI_COMPOSE_STATUS_STYLE[entry.aiComposeStatus]?.label ?? entry.aiComposeStatus}
-                                </span>
+                                <AiComposeBadge
+                                  status={entry.aiComposeStatus}
+                                  fallback={entry.aiComposeFallback}
+                                />
                               )}
                             </div>
                           )}

@@ -76,3 +76,34 @@ describe("F-22: an error renders as an error, with a retry", () => {
     expect(page).toMatch(/void refetch\(\)/);
   });
 });
+
+/**
+ * F-23: the composer badge must not claim an AI draft for deterministic output.
+ *
+ * Measured in production 2026-11-30: three `radiology_worklist` rows carried
+ * `ai_compose_status = 'READY'` for jobs whose `model = 'deterministic'` and
+ * `fallback_used = true` — Ollama was never consulted — and the worklist read
+ * `AI_COMPOSE_STATUS_STYLE["READY"].label`, so the queue column said "AI READY"
+ * in green for a draft no AI wrote. `composeStatusDisplay()` already exists to
+ * return "FALLBACK DRAFT" and the composer panel uses it; the worklist badge
+ * was the surface that bypassed it, because the list payload carried no
+ * provenance. The list route now reads it from the job row and the page must
+ * go through the resolver — so a direct index into the status map is a defect,
+ * not a style choice, and this pins its absence.
+ */
+describe("F-23: the worklist compose badge is fallback-aware", () => {
+  it("no site indexes the raw status map for a label or colour", () => {
+    expect((page.match(/AI_COMPOSE_STATUS_STYLE\s*\[/g) ?? []).length).toBe(0);
+    expect(page).not.toMatch(/import[^;]*AI_COMPOSE_STATUS_STYLE/);
+  });
+
+  it("the badge resolves through composeStatusDisplay", () => {
+    expect(page).toMatch(/const cfg = composeStatusDisplay\(status, \{ fallbackUsed: fallback \}\)/);
+    expect(page).toMatch(/data-testid="ai-compose-badge"[\s\S]{0,120}data-fallback-draft=\{String\(cfg\.isFallbackDraft\)\}/);
+  });
+
+  it("the row type carries the server's provenance and the cell passes it", () => {
+    expect(page).toMatch(/aiComposeFallback\?: boolean;/);
+    expect(page).toMatch(/<AiComposeBadge[\s\S]{0,120}fallback=\{entry\.aiComposeFallback\}/);
+  });
+});
