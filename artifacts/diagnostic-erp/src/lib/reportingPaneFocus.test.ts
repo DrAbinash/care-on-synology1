@@ -304,7 +304,7 @@ describe("the caret guard answers a steal no event reported (P4)", () => {
 describe("the guard is wired, not just named", () => {
   const src = readFileSync(
     fileURLToPath(new URL("../hooks/radiology-workspace/useWorkspaceLayout.ts", import.meta.url)), "utf8",
-  );
+  ).replace(/\r\n/g, "\n");
 
   it("reads activeElement on a caret guard armed by keystrokes", () => {
     expect(src).toContain("isTypingEpisodeActive(");
