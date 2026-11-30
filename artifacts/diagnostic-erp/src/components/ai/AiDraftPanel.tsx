@@ -290,8 +290,8 @@ export function AiDraftPanel({
     setNewerDraft(null);
     // The server answers this call with `{ enqueued, reason }` and the reason is the
     // whole story — `schedulerService.ts` refuses with "master flag off", a duplicate
-    // notice, or the scheduler's own deferral text, and `routes/aiClinical.ts:82,88`
-    // answers 403 when AI is off for the account or the modality. Discarding the
+    // notice, or the scheduler's own deferral text, and `routes/aiClinical.ts` answers
+    // 403 when AI is off for the account or the modality. Discarding the
     // answer, which is what this call used to do, left the spinner stopping on a
     // study that was never queued, so a refusal and a broken button looked identical.
     // The sentence itself lives in `lib/aiDraftGenerateOutcome.ts`, where every branch
