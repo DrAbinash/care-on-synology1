@@ -1,0 +1,26 @@
+#!/bin/bash
+# Stub `docker` CLI for recover-stalled-daemon.sh's harness, reached through the
+# script's own DOCKER_BIN seam.
+#
+# Defaults describe a daemon that DOES NOT answer (rc 1 on both verbs), because
+# that is the state every decision under test is made from; a scenario opts into
+# a serving daemon by writing docker.version.rc=0 or docker.ps.rc=0. An rc-0
+# default would let the "escalate" scenarios pass by falling off the
+# "the daemon answers, it is only the DNS half" branch — the test would prove
+# nothing while looking green.
+printf 'docker %s\n' "$*" >> "$CALLS"
+num() { if [ -s "$WORLD/$1" ]; then cat "$WORLD/$1"; else printf '%s' "$2"; fi; }
+
+case "${1:-}" in
+  version)
+    if [ "$(num docker.version.rc 1)" = 0 ]; then printf '24.0.2\n'; exit 0; fi
+    printf 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n' >&2
+    exit "$(num docker.version.rc 1)"
+    ;;
+  ps)
+    if [ "$(num docker.ps.rc 1)" = 0 ]; then printf 'e2f1a0b3c4d5\n'; exit 0; fi
+    exit "$(num docker.ps.rc 1)"
+    ;;
+esac
+printf 'docker-stub: unmodelled verb: %s\n' "${1:-}" >&2
+exit 51

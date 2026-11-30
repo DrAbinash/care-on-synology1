@@ -1,0 +1,17 @@
+#!/bin/bash
+# Stub `timeout` so the harness controls what a wrapped call means.
+#
+# This is not laziness about a detail: `timeout` is a Windows SYSTEM binary
+# (timeout.exe, which refuses to run without a console), and PATH ordering between
+# it and coreutils differs between this box and Linux CI. A harness that depended
+# on that ordering would test different code on the two platforms — and the wrong
+# one is the platform whose answers matter here, since the script runs under
+# BusyBox-derived DSM shells where `timeout` may be missing entirely.
+#
+# So: drop a leading integer duration and exec the rest, which is what the real
+# one does when the command finishes in time.
+printf 'timeout %s\n' "$*" >> "$CALLS"
+if printf '%s' "${1:-}" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then shift; fi
+if [ "${1:-}" = "--preserve-status" ]; then shift; fi
+if [ "$#" = 0 ]; then exit 0; fi
+exec "$@"

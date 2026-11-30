@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stub for the hand-off target (recover-after-daemon-restart.sh), reached through
+# the script's DAEMON_RECOVER_SCRIPT seam. The harness needs to know ONE thing:
+# whether the daemon-answers path handed the DNS repair off, and whether the
+# escalation did. Everything the real script does is a different contract with a
+# different harness.
+printf 'handoff %s\n' "$*" >> "$CALLS"
+if [ -s "$WORLD/handoff.rc" ]; then exit "$(cat "$WORLD/handoff.rc")"; fi
+exit 0

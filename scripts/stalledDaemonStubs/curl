@@ -1,0 +1,36 @@
+#!/bin/bash
+# Stub `curl` for recover-stalled-daemon.sh's harness. The script asks it exactly
+# two things, both with `-w '%{http_code}'` and no `-o`, and the pair is what
+# separates the faults:
+#
+#   * `/api/healthz` on the desk port — "is the clinic down", answered WITHOUT the
+#     daemon, which is why it is asked first.
+#   * `version` over the unix socket — "does the daemon's own HTTP layer serve".
+#
+# The exit status is the TRANSPORT verdict, because the script's `|| echo 000`
+# turns a non-zero status into "000" while a zero status passes the code through.
+# A stub that always exited 0 would make every socket look like it answered.
+printf 'curl %s\n' "$*" >> "$CALLS"
+
+url="${@: -1}"
+num() { if [ -s "$WORLD/$1" ]; then cat "$WORLD/$1"; else printf '%s' "$2"; fi; }
+
+write_out=""
+prev=""
+for a in "$@"; do
+  case "$prev" in -w | --write-out) write_out="$a" ;; esac
+  prev="$a"
+done
+
+case "$url" in
+  */api/healthz*) code="$(num hz.code 502)"; rc="$(num hz.rc 0)" ;;
+  */version*)     code="$(num sock.code 000)"; rc="$(num sock.rc 7)" ;;
+  *)
+    printf 'curl-stub: unmodelled URL %s\n' "$url" >&2
+    exit 51
+    ;;
+esac
+
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+if [ -n "$write_out" ]; then printf '%s\n' "${write_out//'%{http_code}'/$code}"; fi
+exit 0

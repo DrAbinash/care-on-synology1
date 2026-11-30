@@ -58,6 +58,24 @@
 #   rounded up. The leg is measured from the MainPID's own start, not from
 #   wall-clock guesses.
 #
+#   THE SECOND BOUND, added 2026-11-30 because that leg only exists while a
+#   MainPID exists. With no daemon process the old code left `age=0`, and
+#   `0 < 4500` is true forever, so the script printed "Inside the load bound …
+#   this is still a daemon that may finish" about a box with no daemon to finish —
+#   in the very state the guard's rc=11 message sends a person to (measured
+#   09:36:19 IST: `MainPID=0 Result=exit-code ExecMainStatus=2`). That is a wrong
+#   reason with a harmless outcome only while systemd is reviving the unit, which
+#   it did here inside 3 s (Restart=always, RestartUSec=2s). It is a silent
+#   refusal when it is not: StartLimitBurst=3 inside StartLimitInterval=60s parks
+#   the unit in `failed` with no process and auto-restart inhibited, and the
+#   script would then decline forever during an outage that cannot self-clear.
+#   So the two states get two bounds: DAEMON_STALL_BOUND_S (4,500 s) for a process
+#   that is loading, DAEMON_ABSENT_BOUND_S (300 s) for the absence of one, timed
+#   from the unit's own InactiveEnter monotonic tick — the only clock there is
+#   when there is no process, and on the same ruler as /proc/uptime. If even that
+#   is unreadable the script declines to guess rather than restart a loading
+#   daemon from zero, which the paragraph above is all about.
+#
 # SAFETY
 #   * Read-only by default. Run it with no arguments and it prints what it found
 #     and what it would do; it changes nothing. `--act` is what mutates.
@@ -89,7 +107,9 @@
 #   0 nothing to do: the daemon answers (or the ERP is fine)
 #   2 unknown argument
 #   3 refused: a deploy or another recovery holds a lock
-#   4 not this defect: the daemon answers, or is still inside its load bound
+#   4 not this defect: the daemon answers, or is still inside its bound (the load
+#     bound when a process exists, the absent bound when none does), or the absent
+#     bound cannot be measured at all
 #   5 the ERP is answering, so no escalation regardless of the daemon
 #   6 --act was not given: the defect is present and diagnosis withheld it
 #   7 escalation ran and the daemon answered, but the ERP is still not 200
@@ -97,16 +117,21 @@
 # =============================================================================
 set -eu
 
-D=/usr/local/bin/docker
+D="${DOCKER_BIN:-/usr/local/bin/docker}"
 UNIT=pkg-ContainerManager-dockerd.service
 WEB_CONTAINER=care-web
 SOCK="${DOCKER_SOCKET:-/var/run/docker.sock}"
 LOG_DIR="${DAEMON_LOG_DIR:-/volume1/docker/care-deploy-logs}"
 RECOVER_SCRIPT="${DAEMON_RECOVER_SCRIPT:-/volume1/docker/care-erp-github/recover-after-daemon-restart.sh}"
 BOUND_S="${DAEMON_STALL_BOUND_S:-4500}"
+# The bound for the OTHER fault: no daemon process exists at all. See section 3.
+ABSENT_S="${DAEMON_ABSENT_BOUND_S:-300}"
 CLI_TIMEOUT_S="${DAEMON_CLI_TIMEOUT_S:-25}"
 COOLDOWN_S="${DAEMON_ESCALATE_COOLDOWN_S:-3600}"
 HOST_PORT="${DESK_PORT:-8888}"
+# Seams for the harness, defaults identical to the absolute paths they replace.
+PROC_DIR="${DAEMON_PROC_DIR:-/proc}"
+LOCK_DIR="${DAEMON_LOCK_DIR:-/tmp}"
 
 MODE=diagnose
 case "${1:-}" in
@@ -144,7 +169,7 @@ say() { printf '%s\n' "$*" | tee -a "$LOG" >&3; }
 # arrived would have been refused by a lock held by a stuck process — refused
 # without an answer, which is the worst outcome for the one script written to
 # explain this fault.
-for L in /tmp/care-deploy.lock /tmp/care-recover.lock; do
+for L in "$LOCK_DIR/care-deploy.lock" "$LOCK_DIR/care-recover.lock"; do
   if [ -d "$L" ]; then
     holder=$(cat "$L/pid" 2>/dev/null || echo unknown)
     if [ "$MODE" = act ]; then
@@ -154,16 +179,16 @@ for L in /tmp/care-deploy.lock /tmp/care-recover.lock; do
     warn "diagnosing anyway: $L is held by pid $holder (an --act run would refuse here)"
   fi
 done
-if ! mkdir /tmp/care-daemon.lock 2>/dev/null; then
-  say "REFUSED — another escalation holds /tmp/care-daemon.lock (pid $(cat /tmp/care-daemon.lock/pid 2>/dev/null || echo unknown)). Doing nothing."
+if ! mkdir "$LOCK_DIR/care-daemon.lock" 2>/dev/null; then
+  say "REFUSED — another escalation holds $LOCK_DIR/care-daemon.lock (pid $(cat "$LOCK_DIR/care-daemon.lock/pid" 2>/dev/null || echo unknown)). Doing nothing."
   exit 3
 fi
-echo "$$" > /tmp/care-daemon.lock/pid
-trap 'rm -f /tmp/care-daemon.lock/pid; rmdir /tmp/care-daemon.lock 2>/dev/null || true' EXIT
+echo "$$" > "$LOCK_DIR/care-daemon.lock/pid"
+trap 'rm -f "$LOCK_DIR/care-daemon.lock/pid"; rmdir "$LOCK_DIR/care-daemon.lock" 2>/dev/null || true' EXIT
 
 say "==========================================================================="
 say " recover-stalled-daemon  run=$RUN_ID  mode=$MODE  bound=${BOUND_S}s"
-say " $(date)   load: $(cut -d' ' -f1-3 /proc/loadavg)"
+say " $(date)   load: $(cut -d' ' -f1-3 "$PROC_DIR/loadavg" 2>/dev/null || echo unreadable)"
 say "==========================================================================="
 
 # ── 1. Is the clinic down through the port the desk uses? ────────────────────
@@ -197,14 +222,14 @@ sock_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$CLI_TIMEOUT_S" \
 [ -n "$sock_code" ] || sock_code=000
 say " $SOCK -> http_code=$sock_code (200 = the API serves; 000 = accepted-and-silent or unusable)"
 
-a=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+a=$(cut -d' ' -f1 "$PROC_DIR/uptime" | cut -d. -f1)
 if command -v timeout >/dev/null 2>&1; then
   timeout "$CLI_TIMEOUT_S" "$D" version >/dev/null 2>&1 && cli_rc=0 || cli_rc=$?
 else
   cli_rc=noexec
   say " docker version: SKIPPED, no timeout(1) on this box — an untimed CLI call here would hang the watchdog"
 fi
-b=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+b=$(cut -d' ' -f1 "$PROC_DIR/uptime" | cut -d. -f1)
 say " docker version rc=$cli_rc after $((b-a))s (timeout ${CLI_TIMEOUT_S}s)"
 if [ "$sock_code" = 200 ] || [ "$cli_rc" = 0 ]; then
   say " The daemon answers. The outage is therefore the DNS half, not this half."
@@ -218,24 +243,67 @@ if [ "$sock_code" = 200 ] || [ "$cli_rc" = 0 ]; then
   exit 4
 fi
 
-# ── 3. How long has THIS daemon instance been failing to finish starting? ────
-# From the kernel's own start tick for MainPID, never from the unit's timestamp
-# properties, and never from `ps`, which on DSM omits container processes.
+# ── 3. Is there a daemon process, and how long has it been failing? ──────────
+# Two clocks, because there are two faults, and the old code had only one.
+#
+# (a) A MainPID EXISTS → the load bound, measured from the kernel's own start tick
+#     for that pid, never from the unit's timestamp properties (those describe the
+#     unit, not the process) and never from `ps`, which on DSM omits container
+#     processes.
+# (b) No MainPID → NOTHING IS LOADING, so the load bound has nothing to measure.
+#     `age=0` there is not a young daemon, it is the absence of one, and
+#     `[ 0 -lt 4500 ]` is true forever — which is exactly how this script failed
+#     the operator who followed its own rc=11 instructions. Measured live on
+#     2026-11-30: the guard logged `MainPID=0 Result=exit-code ExecMainStatus=2`
+#     at 09:36:19 and told him to run this script, while systemd had already
+#     stamped ActiveExit 09:36:18, InactiveEnter 09:36:21 and a fresh MainPID
+#     inside those 3 s (Restart=always, RestartUSec=2s). The script would have
+#     printed "Inside the load bound: 0s < 4500s … this is still a daemon that may
+#     finish" about a box with no daemon at all.
+#
+#     A revival that fast needs only a short bound to wait out, but it is not
+#     guaranteed: StartLimitBurst=3 inside StartLimitInterval=60s means three
+#     deaths in a minute parks the unit in `failed` with MainPID=0 permanently and
+#     auto-restart inhibited — an outage that never self-clears, and the one the
+#     old code therefore never escalated. For (b) the only clock that exists is
+#     the unit's own InactiveEnterTimestampMonotonic, which this systemd reports
+#     (measured 2026-11-30: 97195475035 µs) on the same monotonic ruler as
+#     /proc/uptime.
 pid=$(systemctl show "$UNIT" -p MainPID 2>/dev/null | cut -d= -f2)
-age=0
-if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/stat" ]; then
-  age=$(awk -v now="$b" '{print now - int($22/100)}' "/proc/$pid/stat" 2>/dev/null || echo 0)
+present=1
+{ [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "$PROC_DIR/$pid/stat" ]; } || present=0
+if [ "$present" = 1 ]; then
+  age=$(awk -v now="$b" '{print now - int($22/100)}' "$PROC_DIR/$pid/stat" 2>/dev/null || echo 0)
+  bound=$BOUND_S
+else
+  ie=$(systemctl show "$UNIT" -p InactiveEnterTimestampMonotonic 2>/dev/null | cut -d= -f2)
+  case "$ie" in
+    ''|*[!0-9]*)
+      # No clock, so no verdict. A guessed age here is how an hour-long legitimate
+      # load gets restarted from zero, which this script's own header calls the
+      # worst outcome in the family.
+      warn "No MainPID and no readable InactiveEnterTimestampMonotonic, so how long the unit has been without a process cannot be measured. Not escalating on a guess."
+      say " Hand-off: read systemctl status $UNIT as root. Full log: $LOG"
+      exit 4
+      ;;
+  esac
+  age=$(awk -v now="$b" -v t="$ie" 'BEGIN{d=now-int(t/1000000); if (d<0) d=0; print d}')
+  bound=$ABSENT_S
 fi
-state=$(cut -d' ' -f3 "/proc/$pid/stat" 2>/dev/null || echo none)
-cpu=$(awk '{print int(($14+$15)/100)"s"}' "/proc/$pid/stat" 2>/dev/null || echo '?')
+state=$(cut -d' ' -f3 "$PROC_DIR/$pid/stat" 2>/dev/null || echo none)
+cpu=$(awk '{print int(($14+$15)/100)"s"}' "$PROC_DIR/$pid/stat" 2>/dev/null || echo '?')
 unit=$(systemctl show "$UNIT" -p ActiveState -p SubState -p Result 2>/dev/null | tr '\n' ' ')
-say " daemon MainPID=$pid state=$state age=${age}s cpuAccumulated=$cpu  [$unit]"
+say " daemon MainPID=${pid:-none} present=$present state=$state age=${age}s bound=${bound}s cpuAccumulated=$cpu  [$unit]"
 # cpuAccumulated is printed because it is the only cheap way to tell "loading"
 # from "wedged" after the fact: a daemon working through 36 containers keeps
 # adding system time, a daemon blocked on one syscall does not. On 2026-11-22 it
 # went 20s at 16 min to 37s at 30 min — progressing, so the bound was right to wait.
-if [ "$age" -lt "$BOUND_S" ]; then
-  say " Inside the load bound: ${age}s < ${BOUND_S}s. Measured legitimate starts are 18-33 min after a deliberate restart and up to 64m19s after an unattended crash, so this is still a daemon that may finish. Doing nothing."
+if [ "$age" -lt "$bound" ]; then
+  if [ "$present" = 1 ]; then
+    say " Inside the load bound: ${age}s < ${BOUND_S}s. Measured legitimate starts are 18-33 min after a deliberate restart and up to 64m19s after an unattended crash, so this is still a daemon that may finish. Doing nothing."
+  else
+    say " Inside the absent bound: ${age}s < ${ABSENT_S}s with no daemon process. That is not a load to wait out, it is the gap Restart=always/RestartUSec=2s closes by itself (measured 3 s on 2026-11-30), and a unit left failed past this bound is the one systemd will not revive. Doing nothing."
+  fi
   exit 4
 fi
 
@@ -251,8 +319,13 @@ if [ -f "$STAMP" ]; then
 fi
 
 # ── 5. The escalation ───────────────────────────────────────────────────────
-warn "CONFIRMED: the clinic is down through the desk port, the daemon does not answer, and MainPID $pid has been failing to finish starting for ${age}s (> the ${BOUND_S}s bound)."
-say " What it would do:  systemctl restart $UNIT    # expect 18-33 min of silence; that is the load, not a hang"
+if [ "$present" = 1 ]; then
+  warn "CONFIRMED: the clinic is down through the desk port, the daemon does not answer, and MainPID $pid has been failing to finish starting for ${age}s (> the ${BOUND_S}s load bound)."
+  say " What it would do:  systemctl restart $UNIT    # expect 18-33 min of silence; that is the load, not a hang"
+else
+  warn "CONFIRMED: the clinic is down through the desk port and the unit has had NO daemon process for ${age}s (> the ${ABSENT_S}s absent bound). This is not a slow start — nothing is starting, so systemd has hit StartLimitBurst=3/60s or the unit is failed and auto-restart is inhibited."
+  say " What it would do:  systemctl restart $UNIT    # clears the failed state and starts one; expect 18-33 min of load after it"
+fi
 say " Then:             $RECOVER_SCRIPT --fix        # the container-DNS repair"
 if [ "$MODE" != act ]; then
   say " Withheld because this run is diagnose-only. To act:  $0 --act"
