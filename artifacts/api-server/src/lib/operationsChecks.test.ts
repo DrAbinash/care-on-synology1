@@ -1640,10 +1640,12 @@ function pinSample(over: Record<string, string | number> = {}): string {
     containers: 9,
     rows: 7,
     skipped: 3,
+    stale: 0,
     missing: 0,
     wrong: 0,
     missing_rows: "",
     wrong_rows: "",
+    stale_rows: "",
     ...over,
   };
   return Object.entries(f).map(([k, v]) => `${k}=${v}\n`).join("");
@@ -1676,6 +1678,20 @@ describe("ops.static_addressing — are the override file's addresses actually o
     expect(c.message).toMatch(/all 7 graded pin\(s\) are present in 9 container\(s\) of project care-erp-github/);
     expect(c.message).toContain("3 declared for one-shot services with no container right now");
     expect(c.metadata).toMatchObject({ legStatus: "ok", graded: 7, skipped: 3, missing: 0, wrong: 0 });
+  });
+
+  // The exact shape the NAS produced on the leg's first production tick, before
+  // stopped containers were excluded from grading: two patch helpers sitting exited
+  // for ten days with no ExtraHosts. That is not the outage this light exists to
+  // catch, and a red here would be trained out of the panel within a week.
+  it("pins that are absent only from STOPPED helpers → PASS, but the sentence names them", async () => {
+    const c = await run("ops.static_addressing", pins({
+      containers: 6, skipped: 1, stale: 2, stale_rows: "db-patch-v2/HOST/db,schema-verify/HOST/db",
+    }));
+    expect(c.status).toBe("PASS");
+    expect(c.metadata).toMatchObject({ graded: 7, skipped: 1, stale: 2, missing: 0 });
+    expect(c.message).toContain("db-patch-v2/HOST/db, schema-verify/HOST/db");
+    expect(c.message).toContain("docker start");
   });
 
   // Nothing in the PASS sentence should be invented when the file declares no
@@ -1832,6 +1848,28 @@ describe("parseStaticPinsState — only the leg's own record counts as a compari
     const s = parseStaticPinsState(pinSample());
     expect(s?.missing).toBe(0);
     expect(s?.missingRows).toEqual([]);
+  });
+
+  // The leg ships by cron symlink and this parser by container rebuild, so for one
+  // deploy window the box writes a record with no `stale` key. It is the only field
+  // allowed to be absent: the previous leg counted stopped helpers into `missing`,
+  // and a light that answered UNKNOWN for a file it can otherwise read in full would
+  // be a red caused by deploy order rather than by anything on the stack.
+  it("reads a record written by a leg that has no stale field", () => {
+    const old = pinSample().split("\n").filter((l) => !/^stale(_rows)?=/.test(l)).join("\n");
+    const s = parseStaticPinsState(old);
+    expect(s).not.toBeNull();
+    expect(s?.stale).toBe(0);
+    expect(s?.staleRows).toEqual([]);
+  });
+
+  it("refuses a stale count that disagrees with its own list", () => {
+    expect(parseStaticPinsState(pinSample({ stale: 2, stale_rows: "db-patch-v2/HOST/db" }))).toBeNull();
+    expect(parseStaticPinsState(pinSample({ stale: "x" }))).toBeNull();
+    const s = parseStaticPinsState(pinSample({
+      stale: 2, stale_rows: "db-patch-v2/HOST/db,schema-verify/HOST/db",
+    }));
+    expect(s?.staleRows).toEqual(["db-patch-v2/HOST/db", "schema-verify/HOST/db"]);
   });
 
   it("tolerates CRLF, because the record is written by sh and read in a container", () => {

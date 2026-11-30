@@ -501,15 +501,24 @@ export interface OpsStaticPinsState {
   project: string;
   /** Containers the project has, running or not — the denominator of coverage. */
   containers: number;
-  /** Declared pins whose service HAS a container, i.e. the graded set. */
+  /** Declared pins whose service has a RUNNING container, i.e. the graded set. */
   rows: number;
   /** Declared pins for services with no container at all (the one-shot helpers). */
   skipped: number;
+  /**
+   * Declared pins for a service whose container exists but is not running. Measured
+   * on the NAS: the two patch helpers sit "Exited (0) 10 days ago" with empty
+   * ExtraHosts forever, so grading them would keep the tile red on a healthy box.
+   * Not zero-risk either — `docker start` brings such a container back unpinned —
+   * which is why the names are carried rather than dropped.
+   */
+  stale: number;
   missing: number;
   wrong: number;
   /** `service/TYPE/name` for each absent pin, in the file's own order. */
   missingRows: string[];
   wrongRows: string[];
+  staleRows: string[];
 }
 
 const PIN_STATUS_WORDS = [
@@ -534,10 +543,10 @@ function pinList(raw: string | undefined): string[] {
  * Strict in the same way as parseCertFreshnessState, and for the same reason: a
  * record this script cannot recognise must produce UNKNOWN, not a guess. Three
  * cross-checks carry the weight — `at` must be a real instant, `status` must be a
- * word the leg writes, and the two counts must match the two lists beside them.
- * The last one is what catches the drift that matters: if the shell starts
- * emitting `missing=5` with three names in `missing_rows`, a light that trusted
- * the number would hide two dropped pins behind a red that still names them.
+ * word the leg writes, and every count must match the list beside it. The last one
+ * is what catches the drift that matters: if the shell starts emitting `missing=5`
+ * with three names in `missing_rows`, a light that trusted the number would hide
+ * two dropped pins behind a red that still names them.
  */
 export function parseStaticPinsState(text: string): OpsStaticPinsState | null {
   const fields = new Map<string, string>();
@@ -570,6 +579,17 @@ export function parseStaticPinsState(text: string): OpsStaticPinsState | null {
   const wrongRows = pinList(fields.get("wrong_rows"));
   if (missingRows.length !== missing || wrongRows.length !== wrong) return null;
 
+  // `stale` is the one field allowed to be absent, and only because the leg ships by
+  // cron symlink while this parser ships by container rebuild: a box running last
+  // week's leg has no stopped-helper number to give, and inventing UNKNOWN for that
+  // would be a third light colour caused by a deploy order rather than a fault. When
+  // the field IS there it must be a count that matches its own list, like the others.
+  const staleRaw = fields.get("stale");
+  const stale = staleRaw === undefined ? 0 : whole("stale");
+  if (stale === null) return null;
+  const staleRows = pinList(fields.get("stale_rows"));
+  if (staleRows.length !== stale) return null;
+
   return {
     atSeconds: Number(at),
     status: status as OpsPinStatus,
@@ -578,10 +598,12 @@ export function parseStaticPinsState(text: string): OpsStaticPinsState | null {
     containers,
     rows,
     skipped,
+    stale,
     missing,
     wrong,
     missingRows,
     wrongRows,
+    staleRows,
   };
 }
 
@@ -2120,10 +2142,12 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
         containers: s.containers,
         graded: s.rows,
         skipped: s.skipped,
+        stale: s.stale,
         missing: s.missing,
         wrong: s.wrong,
         missingRows: s.missingRows,
         wrongRows: s.wrongRows,
+        staleRows: s.staleRows,
       };
 
       // Same division the cert leg makes: one dead crontab line must not become two
@@ -2194,6 +2218,10 @@ export const CHECK_DEFS: Array<OpsCheckDef<OpsCtx>> = [
         status: "PASS",
         message: `all ${s.rows} graded pin(s) are present in ${s.containers} container(s) of project ${s.project}, so no ERP request needs Docker's DNS${
           s.skipped > 0 ? ` (${s.skipped} declared for one-shot services with no container right now)` : ""
+        }${
+          s.stale > 0
+            ? ` — and ${s.stale} more (${s.staleRows.join(", ")}) belong to a service whose container exists but is stopped, so nothing resolves through them today; the catch is that docker start brings such a helper back with whatever config it was created with`
+            : ""
         }`,
         metadata,
       };

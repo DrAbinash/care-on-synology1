@@ -917,9 +917,14 @@ see container config the api container cannot). It parses the pins out of
 `docker ps` + `docker inspect`, and writes
 `/volume1/docker/care-deploy-logs/static-pins-state`. The Operational-health page
 turns that into a **Container Pins** tile and `ops.static_addressing` names each
-absent pin as `service/TYPE/name`. It grades only services that have a container, so
-the three one-shot helpers (`db-patch-v2`, `schema-verify`, `migrate`) do not hold a
-permanent red on an idle stack.
+absent pin as `service/TYPE/name`. It grades only services whose container is
+*running*, so the one-shot helpers do not hold a permanent red: the first production
+tick on 2026-11-30 found `care-db-patch-v2` and `care-schema-verify` sitting
+`Exited (0) 10 days ago` with empty `ExtraHosts` and reported `unpinned missing=2`
+while the four services that answer for the clinic were pinned correctly. A stopped
+container resolves nothing, so those pins are now counted as `stale` and named in the
+PASS sentence — not ignored, because `docker start` on such a helper brings it back
+with whatever config it was created with.
 
 Nothing in the leg recreates a container. Re-applying a dropped pin is a recreate,
 which is a clinic-hours decision — take the deploy lock first, then use form 2 above,

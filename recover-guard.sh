@@ -595,52 +595,65 @@ catch_static_pins() {
     fi
   fi
 
-  rows="0"; missing="0"; wrong="0"; skipped="0"; miss_rows=""; wrong_rows=""
+  rows="0"; missing="0"; wrong="0"; skipped="0"; stale="0"; miss_rows=""; wrong_rows=""; stale_rows=""
   if [ -z "$status" ]; then
     # Three sections through one join, split by sentinel lines rather than by files,
     # because the live side is built in a subshell: mode 0 collects the declared
-    # rows, mode 1 which services have a container at all, mode 2 what those
-    # containers actually hold.
+    # rows, mode 1 which services have a container and whether it is up, mode 2 what
+    # those containers actually hold.
     #
-    # The middle section is what stops a permanent red. Three of the ten pins this
-    # file declares belong to one-shot helpers (db-patch-v2, schema-verify, migrate)
-    # that exist only while a deploy is running them, so grading them against an
-    # idle stack reports 3 missing on a perfectly healthy box. A declared service
-    # with no container is SKIPPED, and the count is written out so the panel can
-    # say how much of the file it actually looked at. An actual-only entry is never
-    # a fault: a container may hold a host the file does not declare.
+    # The middle section is what stops a permanent red, and it has to key on the
+    # container's STATE rather than its existence. Measured on the NAS 2026-11-30,
+    # the first tick this leg ever ran: care-db-patch-v2 and care-schema-verify are
+    # "Exited (0) 10 days ago" with empty ExtraHosts, because they were created by
+    # the one-off deploys that ran them and nobody deletes a stopped container. The
+    # four services that actually answer for the clinic (api, web, db, redis) were
+    # pinned correctly, and the record still read status=unpinned missing=2 — a red
+    # tile for two helpers that cannot resolve anything while they are shut down.
+    # So: a running container is graded, a stopped one is counted as `stale` and
+    # named, and a service with no container at all is `skipped`. A stopped helper
+    # is not free of the fault — `docker start` would bring it back unpinned — which
+    # is why it is written out and shown rather than dropped. An actual-only entry
+    # is never a fault: a container may hold a host the file does not declare.
     tally="$(printf '%s\n%s\n%s\n%s\n%s\n' \
-        "$declared" '@@SERVICES' "$(printf '%s\n' "$live" | cut -d'|' -f2)" \
+        "$declared" '@@SERVICES' "$live" \
         '@@LIVE' "$(pins_live "$live")" | awk '
       NF == 1 && $1 == "@@SERVICES" { mode = 1; next }
       NF == 1 && $1 == "@@LIVE"     { mode = 2; next }
-      mode == 1 && NF >= 1 { if ($1 != "") have[$1] = 1; next }
+      mode == 1 && NF == 1 {
+        split($1, q, "|")
+        if (q[2] != "") { if (q[3] == "running") run[q[2]] = 1; else stopped[q[2]] = 1 }
+        next
+      }
       NF == 4 {
         k = $1 SUBSEP $2 SUBSEP $3
         if (mode == 0) { want[k] = $4; if (!(k in seen)) { seen[k] = 1; order[++n] = k } }
         else act[k] = $4
       }
       END {
-        m = 0; w = 0; s = 0; t = 0; mi = ""; wo = ""
+        m = 0; w = 0; s = 0; t = 0; st = 0; mi = ""; wo = ""; si = ""
         for (i = 1; i <= n; i++) {
           k = order[i]
           split(k, p, SUBSEP)
-          if (!(p[1] in have)) { s++; continue }
+          if (!(p[1] in run)) {
+            if (p[1] in stopped) { st++; si = si (si == "" ? "" : ",") k } else { s++ }
+            continue
+          }
           t++
           if (!(k in act)) { m++; mi = mi (mi == "" ? "" : ",") k; continue }
           if (want[k] != act[k]) { w++; wo = wo (wo == "" ? "" : ",") k }
         }
-        gsub(SUBSEP, "/", mi); gsub(SUBSEP, "/", wo)
-        printf "%d %d %d %d\n%s\n%s\n", t, m, w, s, mi, wo
+        gsub(SUBSEP, "/", mi); gsub(SUBSEP, "/", wo); gsub(SUBSEP, "/", si)
+        printf "%d %d %d %d %d\n%s\n%s\n%s\n", t, m, w, s, st, mi, wo, si
       }')"
-    { IFS=' ' read -r rows missing wrong skipped; IFS= read -r miss_rows; IFS= read -r wrong_rows; } <<TALLY
+    { IFS=' ' read -r rows missing wrong skipped stale; IFS= read -r miss_rows; IFS= read -r wrong_rows; IFS= read -r stale_rows; } <<TALLY
 $tally
 TALLY
     # A tally the awk never printed must not read as "0 declared pins", because zero
     # is the number that makes every verdict below pass. Non-numeric says so as its
     # own status.
-    case "$rows$missing$wrong$skipped" in
-      ''|*[!0-9]*) status="no-tally"; rows=0; missing=0; wrong=0; skipped=0 ;;
+    case "$rows$missing$wrong$skipped$stale" in
+      ''|*[!0-9]*) status="no-tally"; rows=0; missing=0; wrong=0; skipped=0; stale=0; miss_rows=""; wrong_rows=""; stale_rows="" ;;
     esac
     if [ -z "$status" ]; then
       if [ "$missing" != "0" ]; then
@@ -666,8 +679,10 @@ TALLY
     printf 'skipped=%s\n' "$skipped"
     printf 'missing=%s\n' "$missing"
     printf 'wrong=%s\n' "$wrong"
+    printf 'stale=%s\n' "$stale"
     printf 'missing_rows=%s\n' "$miss_rows"
     printf 'wrong_rows=%s\n' "$wrong_rows"
+    printf 'stale_rows=%s\n' "$stale_rows"
   } > "$TMP" 2>/dev/null
   if [ -s "$TMP" ]; then
     mv -f "$TMP" "$PIN_STATE" 2>/dev/null || log "PINS — cannot write $PIN_STATE, so the panel keeps its last verdict."
