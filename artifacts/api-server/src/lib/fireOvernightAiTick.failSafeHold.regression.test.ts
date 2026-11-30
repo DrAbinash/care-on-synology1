@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { hasDatabaseUrl } from "../testSupport/apiTestApp";
 import { failSafeHeldOps, resolveLegacyHoldClaimFilter } from "./ai/overnightOpsControls";
+import { QWEN3_VL_TOKENS_PER_VISION_IMAGE } from "./ai/contextBudget";
 
 const dbAvailable = hasDatabaseUrl();
 
@@ -77,6 +78,7 @@ describe.skipIf(!dbAvailable)("fireOvernightAiTick × failSafeHeldOps (unreadabl
         concurrency: 1,
         maxImages: 1,
         imageCapReason: "test",
+        tokensPerImage: QWEN3_VL_TOKENS_PER_VISION_IMAGE,
         safeMode: false,
         overnightPaused: false,
         pauseReason: null,

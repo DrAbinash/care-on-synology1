@@ -4,7 +4,7 @@
  * Self-test "PRODUCTION AUTO POLICY" and shadowPipeline MUST call the same
  * resolve + budget + error classification path. No second resolver.
  */
-import { estimateVisionPromptTokens, maxImagesForContextBudget } from "./contextBudget";
+import { estimateVisionPromptTokens, maxImagesForContextBudget, visionTokensPerImageForModel } from "./contextBudget";
 import {
   classifyResourceFailure,
   parseGpuOutOfMemory,
@@ -30,6 +30,8 @@ export interface ProductionVisionPolicy {
   concurrency: 1;
   maxImages: number;
   imageCapReason: string;
+  /** Tokens one rendered film costs THIS model — the figure the cap was priced with. */
+  tokensPerImage: number;
   safeMode: boolean;
   overnightPaused: boolean;
   pauseReason: string | null;
@@ -70,6 +72,12 @@ export const OVERNIGHT_SAFE_MODE_NUM_PREDICT_TOKENS = 1024;
  * certify a film count that left the answer a quarter of the room it had asked for, and the
  * draft came back HTTP 200 with nothing in it. A caller that has to name the reserve it is
  * guarding cannot make that mistake again, and cannot make it silently.
+ *
+ * `tokensPerImage` is the same lesson one level further down: this guard and
+ * `buildProductionVisionPolicy` must price a film with the SAME number, and that number
+ * belongs to the model, not to the lane. Left out, both readers fall back to the April
+ * gemma figure and a qwen3-vl request gets certified at a count the box refuses — measured
+ * 2026-11-30: 4 sheets refused at 17,359 against 16,384.
  */
 export function preflightReduceImagesForContext(opts: {
   requestedImages: number;
@@ -77,6 +85,7 @@ export function preflightReduceImagesForContext(opts: {
   promptLength?: number;
   outputReserveTokens: number;
   minImages?: number;
+  tokensPerImage?: number;
 }): PreflightImageBudgetResult {
   const minImages = Math.max(1, opts.minImages ?? 1);
   const requested = Math.max(0, Math.floor(opts.requestedImages));
@@ -87,6 +96,7 @@ export function preflightReduceImagesForContext(opts: {
   let estimated = estimateVisionPromptTokens({
     imageCount: Math.max(1, n),
     promptLength: opts.promptLength,
+    tokensPerImage: opts.tokensPerImage,
   });
   let reduced = false;
   let reason: string | null = null;
@@ -97,6 +107,7 @@ export function preflightReduceImagesForContext(opts: {
     estimated = estimateVisionPromptTokens({
       imageCount: n,
       promptLength: opts.promptLength,
+      tokensPerImage: opts.tokensPerImage,
     });
   }
 
@@ -145,12 +156,21 @@ export function buildProductionVisionPolicy(opts: {
   });
   // Resolved before the image cap, because the cap has to reserve the answer room this
   // same policy will ask for as num_predict. With a 1,024 reserve against a 4,096 request
-  // the cap was 13 films at num_ctx=16384 — 13 x 1,076 ≈ 14,000 of the 16,384 window — and
-  // the answer came back HTTP 200 with nothing in it. Reserving 4,096 caps it at 10.
+  // the cap was 13 films at num_ctx=16384 for a gemma-class film (13 x 1,076 ≈ 14,000 of
+  // the 16,384 window) — and the answer came back HTTP 200 with nothing in it. Reserving
+  // 4,096 caps that class at 10. The per-film price is the other half of that arithmetic
+  // and it is NOT model-independent: a qwen3-vl sheet costs 4,161, so the same window
+  // holds 2 of them, not 10.
   const maxTokens = ops.safeMode
     ? OVERNIGHT_SAFE_MODE_NUM_PREDICT_TOKENS
     : OVERNIGHT_NUM_PREDICT_TOKENS;
-  const budget = maxImagesForContextBudget({ numCtx, hardCap: 20, outputReserveTokens: maxTokens });
+  const tokensPerImage = visionTokensPerImageForModel(opts.model);
+  const budget = maxImagesForContextBudget({
+    numCtx,
+    hardCap: 20,
+    outputReserveTokens: maxTokens,
+    tokensPerImage,
+  });
   const cap = resolveOvernightImageCap({
     imageCap: ops.imageCap,
     safeMode: ops.safeMode,
@@ -167,6 +187,7 @@ export function buildProductionVisionPolicy(opts: {
     concurrency: 1,
     maxImages: cap.maxImages,
     imageCapReason: cap.reason,
+    tokensPerImage,
     safeMode: ops.safeMode,
     overnightPaused: ops.paused,
     pauseReason: ops.pauseReason,
