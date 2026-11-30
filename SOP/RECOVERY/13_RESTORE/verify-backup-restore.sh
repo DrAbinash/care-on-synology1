@@ -121,7 +121,9 @@ echo "✅ Artifact: ${BACKUP}"
 note "size: $(du -h "${BACKUP}" | cut -f1)   modified: $(date -r "${BACKUP}" '+%Y-%m-%d %H:%M:%S')"
 
 # ── 1b. The sidecar the backup job wrote, if there is one ─────────────────────
-# scripts/synology-nas-backup.sh records WHAT it captured next to the artifact.
+# A backup job records WHAT it captured next to the artifact:
+# scripts/synology-nas-backup.sh, and the in-app scheduler for its own DB/FULL
+# artifacts (artifacts/api-server/src/lib/backupMetaSidecar.ts).
 # That turns "is this our database?" from an inference out of a file name into a
 # checked fact, and it catches an artifact whose bytes changed after publication
 # (a partial copy off a half-mounted share, a hand-edited file, bit rot) before
@@ -144,7 +146,7 @@ if [[ -f "${BACKUP}.meta" ]]; then
   if [[ "${CENSUS_EDGES:-0}" -gt 0 ]]; then
     note "census: ${CENSUS_EDGES} table(s) bracketed at dump time ($(meta_get census_tables))"
   else
-    note "census: none. This artifact cannot be shown to hold what the database held when it was dumped — only that its highest ids look plausible. Verify a backup taken by the current scripts/synology-nas-backup.sh to get a proof the deploy gate will call complete."
+    note "census: none. This artifact cannot be shown to hold what the database held when it was dumped — only that its highest ids look plausible. Only a DB/FULL artifact written by the current scripts/synology-nas-backup.sh, or by the in-app backup job, carries a census, and only a census earns the deploy gate's complete."
   fi
   if [[ -z "${SOURCE_DB}" ]]; then
     # scripts/synology-backup.sh pulls the CLOUD instance and cannot name its
