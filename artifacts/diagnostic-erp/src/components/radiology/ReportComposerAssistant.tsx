@@ -826,7 +826,9 @@ export function ReportComposerAssistant(props: Props) {
         // no longer the whole sentence. A radiologist has to learn from this panel which
         // door is shut and what to click, not that some string called
         // `cloud_image_sources_not_attested` exists.
-        const said = describeComposeFailure(props.job.safeError, provenance.degradedReason);
+        const said = describeComposeFailure(props.job.safeError, provenance.degradedReason, {
+          imagesLoaded: provenance.imagesLoaded,
+        });
         return (
           <div
             className="rounded-md border border-red-200 bg-red-50 px-2 py-1.5 text-[11px] text-red-950 space-y-0.5"
