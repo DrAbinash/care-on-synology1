@@ -401,7 +401,11 @@ function OvernightAiDraftCell({
   const startedAgo = formatRelativeAgo(ai?.startedAt);
   const completedAt = formatIstTime(ai?.completedAt);
   let detail: string | null = null;
-  if (display === "QUEUED" || display === "RETRYING") {
+  if (display === "HELD") {
+    detail = ["Held by backlog hold", queuedAgo ? `Queued ${queuedAgo}` : null].filter(Boolean).join(" · ");
+  } else if (display === "OUT_OF_WINDOW") {
+    detail = ["Outside study age window", queuedAgo ? `Queued ${queuedAgo}` : null].filter(Boolean).join(" · ");
+  } else if (display === "QUEUED" || display === "RETRYING") {
     const pos = ai?.queuePosition != null ? `Queue #${ai.queuePosition}` : null;
     detail = [pos, queuedAgo ? `Queued ${queuedAgo}` : null].filter(Boolean).join(" · ");
   } else if (display === "RUNNING") {
@@ -418,7 +422,10 @@ function OvernightAiDraftCell({
     detail = startedAgo ? `No progress ${startedAgo}` : "Stale worker lock";
   }
   const label = overnightMode
-    ? (display === "NONE" ? "—" : display === "STUCK" ? "STUCK?" : display)
+    ? (display === "NONE" ? "—"
+      : display === "STUCK" ? "STUCK?"
+        : display === "OUT_OF_WINDOW" ? "OUT OF WINDOW"
+          : display)
     : (entry.aiDraftStatus === "NONE" ? "—" : entry.aiDraftStatus);
 
   return (

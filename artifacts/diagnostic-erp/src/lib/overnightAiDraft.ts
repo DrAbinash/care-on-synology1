@@ -15,6 +15,8 @@ export type OvernightDisplayStatus =
   | "GPU_MEMORY"
   | "PAUSED"
   | "STUCK"
+  | "HELD"
+  | "OUT_OF_WINDOW"
   | "NONE";
 
 export interface OvernightAiPayload {
@@ -154,6 +156,8 @@ export const OVERNIGHT_STATUS_STYLE: Record<OvernightDisplayStatus, string> = {
   GPU_MEMORY: "bg-rose-50 text-rose-900 border-rose-300",
   PAUSED: "bg-yellow-50 text-yellow-900 border-yellow-300",
   STUCK: "bg-rose-50 text-rose-800 border-rose-300",
+  HELD: "bg-slate-100 text-slate-800 border-slate-300",
+  OUT_OF_WINDOW: "bg-yellow-50 text-yellow-800 border-yellow-300",
   NONE: "bg-gray-100 text-gray-600 border-gray-200",
 };
 
@@ -170,7 +174,7 @@ function rank(status: OvernightDisplayStatus): number {
     return 2;
   }
   if (status === "EMPTY" || status === "QUARANTINED") return 3;
-  if (status === "QUEUED" || status === "RETRYING") return 4;
+  if (status === "QUEUED" || status === "RETRYING" || status === "HELD" || status === "OUT_OF_WINDOW") return 4;
   return 5;
 }
 
@@ -192,7 +196,7 @@ export function compareOvernightWorklistRows(
   if (sa === "READY" || sa === "EMPTY" || sa === "QUARANTINED") {
     return ts(b.overnightAi?.completedAt) - ts(a.overnightAi?.completedAt);
   }
-  if (sa === "QUEUED" || sa === "RETRYING") {
+  if (sa === "QUEUED" || sa === "RETRYING" || sa === "HELD" || sa === "OUT_OF_WINDOW") {
     const pa = a.overnightAi?.queuePosition ?? Number.MAX_SAFE_INTEGER;
     const pb = b.overnightAi?.queuePosition ?? Number.MAX_SAFE_INTEGER;
     return pa - pb;

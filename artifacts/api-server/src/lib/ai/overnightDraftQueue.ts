@@ -16,6 +16,8 @@ import {
 } from "./overnightAiDraftStatus";
 import { markJobRetryable } from "../radiologyJobs";
 import type { RadiologyJobStatus } from "../radiologyJobRules";
+import { getOvernightOpsControls, getSchedulerConfig } from "./clinicalConfigService";
+import { resolveOvernightClaimWindow, type OvernightClaimWindow } from "./overnightClaimWindow";
 
 const IN_FLIGHT: RadiologyJobStatus[] = ["pending", "retrying", "running"];
 
@@ -114,13 +116,37 @@ export function queuePositionsByJobId(
   return pos;
 }
 
+/**
+ * The claim window the drain itself will apply on its next tick, for the
+ * display to reflect. On unreadable ops the drain refuses to claim (prefer
+ * HELD), so the display fails closed the same way: hold everything.
+ */
+async function displayClaimWindow(now: Date): Promise<OvernightClaimWindow> {
+  try {
+    const ops = await getOvernightOpsControls();
+    const sched = await getSchedulerConfig();
+    return resolveOvernightClaimWindow({
+      ops,
+      studyAgeWindow: sched.studyAgeWindow,
+      studyAgeCustomFrom: sched.studyAgeCustomFrom,
+      studyAgeCustomTo: sched.studyAgeCustomTo,
+      now,
+    });
+  } catch {
+    return { window: "all", ageFrom: null, holdBefore: now, releasedJobIds: [] };
+  }
+}
+
 export async function enrichWorklistOvernightAi<T extends {
   studyInstanceUID?: string | null;
   aiDraftStatus?: string | null;
   aiDraftJson?: string | null;
 }>(rows: T[], now = new Date()): Promise<Array<T & { overnightAi: OvernightDisplay; overnightEligible?: boolean }>> {
   const uids = rows.map((r) => r.studyInstanceUID).filter((u): u is string => !!u);
-  const jobs = await listActiveShadowJobs(uids.length > 0 ? uids : undefined);
+  const [jobs, claimWindow] = await Promise.all([
+    listActiveShadowJobs(uids.length > 0 ? uids : undefined),
+    displayClaimWindow(now),
+  ]);
   const byUid = pickLatestJobByUid(jobs);
   const positions = queuePositionsByJobId(jobs);
   return rows.map((r) => {
@@ -143,6 +169,7 @@ export async function enrichWorklistOvernightAi<T extends {
       queuePosition: job?.jobId != null ? positions.get(job.jobId) ?? null : null,
       now,
       aiDraftPointer,
+      claimWindow,
     });
     return { ...r, overnightAi };
   });

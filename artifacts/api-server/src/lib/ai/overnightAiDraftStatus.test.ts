@@ -246,3 +246,146 @@ describe("count buckets", () => {
     expect(overnightCountBucket("NONE")).toBeNull();
   });
 });
+
+describe("claim-gate honesty in buildOvernightDisplay", () => {
+  // The drain's own gates, as resolveOvernightClaimWindow resolves them from
+  // production's shape: a legacy cutover hold from Aug 1 and a "today" window
+  // whose lower bound is NOW midnight.
+  const HOLD_BEFORE = new Date("2026-08-01T00:00:00.000Z");
+  const AGE_FROM = new Date("2026-08-17T00:00:00.000Z");
+  const CLAIM_WINDOW = {
+    window: "today" as const,
+    ageFrom: AGE_FROM,
+    holdBefore: HOLD_BEFORE,
+    releasedJobIds: [7] as number[],
+  };
+
+  function pendingJob(jobId: number, createdAt: Date, jobStatus = "pending") {
+    return {
+      jobId,
+      jobStatus,
+      queuedAt: createdAt,
+      startedAt: null,
+      completedAt: null,
+      lastAttemptAt: null,
+      attemptCount: jobStatus === "retrying" ? 2 : 0,
+      lastError: null,
+      lockedAt: null,
+      lockedBy: null,
+    };
+  }
+
+  it("reclassifies a job the legacy hold refuses as HELD, not QUEUED", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(20, new Date("2026-07-20T00:00:00.000Z")),
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(d.displayStatus).toBe("HELD");
+    // A held row is not in the runnable queue, so it claims no position,
+    // offers no Retry (the gates would refuse it again), and stays cancellable.
+    expect(d.queuePosition).toBeNull();
+    expect(d.canRetry).toBe(false);
+    expect(d.canCancel).toBe(true);
+  });
+
+  it("reclassifies a post-hold job the study age window refuses as OUT_OF_WINDOW", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(21, new Date("2026-08-10T00:00:00.000Z")),
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(d.displayStatus).toBe("OUT_OF_WINDOW");
+    expect(d.canRetry).toBe(false);
+  });
+
+  it("keeps QUEUED (with its position) for a job both gates admit", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(30, new Date("2026-08-17T06:00:00.000Z")),
+      queuePosition: 2,
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(d.displayStatus).toBe("QUEUED");
+    expect(d.queuePosition).toBe(2);
+  });
+
+  it("an allowlisted job id bypasses both gates, like the drain does", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(7, new Date("2026-07-01T00:00:00.000Z")),
+      queuePosition: 1,
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(d.displayStatus).toBe("QUEUED");
+    expect(d.queuePosition).toBe(1);
+  });
+
+  it("reclassifies RETRYING too, and leaves RUNNING and terminal states alone", () => {
+    const held = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(40, new Date("2026-07-20T00:00:00.000Z"), "retrying"),
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(held.displayStatus).toBe("HELD");
+
+    const running = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: { ...pendingJob(41, new Date("2026-07-20T00:00:00.000Z")), jobStatus: "running", startedAt: NOW, lockedAt: NOW },
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(running.displayStatus).toBe("RUNNING");
+
+    const dead = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: { ...pendingJob(42, new Date("2026-07-20T00:00:00.000Z")), jobStatus: "abandoned" },
+      now: NOW,
+      claimWindow: CLAIM_WINDOW,
+    });
+    expect(dead.displayStatus).toBe("ERROR");
+  });
+
+  it("without a claim window the display must not guess, so PENDING stays QUEUED", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(20, new Date("2026-07-20T00:00:00.000Z")),
+      now: NOW,
+    });
+    expect(d.displayStatus).toBe("QUEUED");
+    expect(d.queuePosition).toBeNull();
+  });
+
+  it("a fail-closed window (hold everything) holds everything, mirroring the drain", () => {
+    const d = buildOvernightDisplay({
+      worklistAiDraftStatus: "PENDING",
+      job: pendingJob(50, new Date("2026-08-17T11:00:00.000Z")),
+      now: NOW,
+      claimWindow: { window: "all", ageFrom: null, holdBefore: NOW, releasedJobIds: [] },
+    });
+    expect(d.displayStatus).toBe("HELD");
+  });
+
+  it("sorts the stalled statuses beside the queue and counts them in no bucket", () => {
+    expect(overnightSortRank("HELD")).toBe(overnightSortRank("QUEUED"));
+    expect(overnightSortRank("OUT_OF_WINDOW")).toBe(overnightSortRank("RETRYING"));
+    expect(overnightSortRank("ERROR")).toBeLessThan(overnightSortRank("HELD"));
+    expect(overnightCountBucket("HELD")).toBeNull();
+    expect(overnightCountBucket("OUT_OF_WINDOW")).toBeNull();
+  });
+
+  it("orders stalled rows FIFO by job id like queued rows", () => {
+    const rows = [
+      { displayStatus: "HELD" as const, completedAt: null, startedAt: null, lastAttemptAt: null, queuePosition: null, queuedAt: "t", jobId: 30 },
+      { displayStatus: "OUT_OF_WINDOW" as const, completedAt: null, startedAt: null, lastAttemptAt: null, queuePosition: null, queuedAt: "t", jobId: 20 },
+      { displayStatus: "HELD" as const, completedAt: null, startedAt: null, lastAttemptAt: null, queuePosition: null, queuedAt: "t", jobId: 10 },
+    ];
+    const sorted = [...rows].sort(compareOvernightDraftRows);
+    expect(sorted.map((r) => r.jobId)).toEqual([10, 20, 30]);
+  });
+});
