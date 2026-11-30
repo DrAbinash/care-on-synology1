@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { readModularWorkspaceSrc } from "./readModularWorkspaceSrc";
 
 const SRC = resolve(__dirname, "..");
-const read = (rel: string) => readFileSync(resolve(SRC, rel), "utf8");
+const read = (rel: string) =>
+  readFileSync(resolve(SRC, rel), "utf8").replace(/\r\n/g, "\n");
 const workspace = readModularWorkspaceSrc(SRC);
 const tools = read("components/radiology/ReportingToolsPanel.tsx");
 const quickSelect = read("components/radiology/zai-workspace/quick-select-strip.tsx");

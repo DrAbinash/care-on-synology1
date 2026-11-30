@@ -134,7 +134,7 @@ describe("frozenKeyImages helpers", () => {
     // count: sortOrder is assigned max+1 and never compacted, so a mid-list
     // DELETE leaves gaps and a count-based offset let picker refs sort
     // BETWEEN frozen rows, splitting the frozen rail.
-    const src = readFileSync(new URL("./frozenKeyImages.ts", import.meta.url), "utf8");
+    const src = readFileSync(new URL("./frozenKeyImages.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
     const anchor = src.indexOf("const additional = continueAfterFrozen(");
     expect(anchor).toBeGreaterThan(0);
     const caseB = src.slice(anchor, anchor + 500);

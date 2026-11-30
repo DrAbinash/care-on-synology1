@@ -34,7 +34,8 @@ import { fileURLToPath } from "node:url";
 //      parallel engine, which is the only contract left that they can honour.
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (rel: string) => readFileSync(join(SRC, rel), "utf8");
+const read = (rel: string) =>
+  readFileSync(join(SRC, rel), "utf8").replace(/\r\n/g, "\n");
 
 const app = read("App.tsx");
 const worklist = read("pages/RadiologyWorklist.tsx");
