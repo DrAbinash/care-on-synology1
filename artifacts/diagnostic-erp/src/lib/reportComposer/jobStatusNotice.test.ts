@@ -224,12 +224,13 @@ describe("describeComposeFailure (E2: every refusal is a sentence, never a bare 
 
 describe("the budget remedy knows whether the request had images at all", () => {
   /**
-   * Every budget refusal the production audit has recorded came from a FULL_REPORT
-   * text path — no images were ever sent — so "Select fewer images" names a knob the
-   * radiologist never turned. The job row's own provenance is the discriminator: the
-   * server writes `imagesLoaded: 0` on the text path and a real count on the vision
-   * path, so an explicit 0 narrows the remedy and anything else — including an old
-   * job with no provenance at all — keeps the combined sentence.
+   * The server raises the budget refusal on BOTH paths: the vision path with a real
+   * image count (production has recorded 3/3/1/4 — the combined remedy is right for
+   * those and stays), and the text path with `imagesLoaded: 0`, where no image was
+   * ever sent and "Select fewer images" names a knob nobody turned. The job row's
+   * own provenance is the discriminator: an explicit 0 narrows the remedy, and
+   * anything else — including an old job with no provenance at all — keeps the
+   * combined sentence.
    */
   const budget = "composer_context_budget_exceeded";
 
