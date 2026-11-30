@@ -60,6 +60,7 @@ import {
   maxImagesForContextBudget,
   parseOllamaContextExceeded,
   resolveInteractiveDraftNumCtx,
+  visionTokensPerImageForModel,
 } from "./contextBudget";
 import { OVERNIGHT_NUM_PREDICT_TOKENS } from "./productionVisionPolicy";
 import {
@@ -744,6 +745,7 @@ async function runGenerateAiForTaskProbe(opts: {
   const estimatedRequestTokens = estimateVisionPromptTokens({
     imageCount: opts.images.length,
     promptLength: prompt.length,
+    tokensPerImage: visionTokensPerImageForModel(opts.model),
   });
 
   if (!opts.imageFetchOk || opts.images.length === 0) {
@@ -1137,6 +1139,7 @@ async function runGpuContextMatrixSection(opts: {
     const est = estimateVisionPromptTokens({
       imageCount: cell.imageCount,
       promptLength: INFRA_PROBE_PROMPT.length,
+      tokensPerImage: visionTokensPerImageForModel(model),
     });
     const gp = await runGenerateAiForTaskProbe({
       label: `GPU/context ${cell.imageCount}@${cell.numCtx}`,
@@ -1281,11 +1284,14 @@ async function executeSelfTest(
       // The same reserve the lane caps with, so this readout and the policy below cannot
       // disagree about how many films overnight will send.
       outputReserveTokens: OVERNIGHT_NUM_PREDICT_TOKENS,
+      // And the same per-film price, for the same reason: a qwen3-vl sheet costs 4,161
+      // tokens, not the 1,076 this readout used to print for every model on the box.
+      tokensPerImage: visionTokensPerImageForModel(model),
     });
     technical.overnightImageBudget = {
       ...overnightBudget,
-      estimatedTokensIf20: estimateVisionPromptTokens({ imageCount: 20 }),
-      estimatedTokensAtCap: estimateVisionPromptTokens({ imageCount: overnightBudget.maxImages }),
+      estimatedTokensIf20: estimateVisionPromptTokens({ imageCount: 20, tokensPerImage: visionTokensPerImageForModel(model) }),
+      estimatedTokensAtCap: estimateVisionPromptTokens({ imageCount: overnightBudget.maxImages, tokensPerImage: visionTokensPerImageForModel(model) }),
       note: "Overnight was hard-capped at 20; now capped by context budget to avoid mass abandonments.",
     };
     upsertStep(job, {
@@ -1929,6 +1935,7 @@ async function executeSelfTest(
       const est = estimateVisionPromptTokens({
         imageCount: n,
         promptLength: INFRA_PROBE_PROMPT.length,
+        tokensPerImage: visionTokensPerImageForModel(model),
       });
       const numCtx = suggestDiagnosticNumCtx(est);
       upsertStep(job, {
@@ -2029,6 +2036,7 @@ async function executeSelfTest(
         numCtx: policy.numCtx,
         promptLength: 3500,
         outputReserveTokens: policy.maxTokens,
+        tokensPerImage: policy.tokensPerImage,
       });
       selected = selected.slice(0, pre.selectedImages);
       const anchors = selected.map((img, idx) => ({
@@ -2204,6 +2212,7 @@ async function executeSelfTest(
       estimatedTokens: estimateVisionPromptTokens({
         imageCount: img6.length,
         promptLength: INFRA_PROBE_PROMPT.length,
+        tokensPerImage: visionTokensPerImageForModel(model),
       }),
     });
 

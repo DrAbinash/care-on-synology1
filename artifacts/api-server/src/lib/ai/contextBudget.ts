@@ -97,6 +97,33 @@ export function estimateVisionPromptTokens(opts: {
   return Math.max(1, opts.imageCount) * per + Math.max(0, textTok - 200);
 }
 
+/**
+ * What one rendered film costs the model a request is about to be sent to.
+ *
+ * `EMPIRICAL_TOKENS_PER_VISION_IMAGE` is one April 2026 gemma payload, and until now it
+ * was the only number every film budget used — so the budget certified a qwen3-vl request
+ * that the box then refused outright. Measured on the clinic AI PC 2026-11-30, same study,
+ * same rendered sheets, `num_ctx=16384`:
+ *  - `gemma3:12b` 10 sheets → `prompt_eval` 4,482
+ *  - `medgemma1.5:4b` 10 sheets → `prompt_eval` 4,482 — identical, because both advertise
+ *    the `gemma3/clip` tower; the 4 B model is a smaller head, not a smaller eye.
+ *  - `qwen3-vl:8b` 10 sheets → refused; 4 sheets → refused again, and the refusal text
+ *    carried the pair 17,359 against 16,384. Its prompt was 3,660 characters ≈ 715
+ *    billable text tokens on this estimator's own convention, so the sheets cost
+ *    (17,359 − 715) ÷ 4 = 4,161 each — 3.9× the constant above.
+ *
+ * 4,161 is the conservative reading. If Ollama's 17,359 already includes the
+ * `num_predict` reserve of 4,096, the true cost is 3,137 per sheet, which would fit 3
+ * rather than 2 into the same window; 2 is what fits under both readings, and a draft
+ * from two sheets beats the HTTP 400 the lane files today at any count.
+ */
+export const QWEN3_VL_TOKENS_PER_VISION_IMAGE = Math.ceil((17_359 - 715) / 4);
+
+export function visionTokensPerImageForModel(model: string | null | undefined): number {
+  const m = String(model || "").trim().toLowerCase();
+  return m.startsWith("qwen3-vl") ? QWEN3_VL_TOKENS_PER_VISION_IMAGE : EMPIRICAL_TOKENS_PER_VISION_IMAGE;
+}
+
 export function contextHeadroom(opts: {
   availableContext: number;
   estimatedOrRequestTokens: number;

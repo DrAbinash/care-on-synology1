@@ -243,6 +243,7 @@ export function makeAiShadowPipelineHandler(overrides: Partial<ShadowPipelineDep
       promptLength: 3500,
       outputReserveTokens: policy.maxTokens,
       minImages: 1,
+      tokensPerImage: policy.tokensPerImage,
     });
     if (preflight.selectedImages < rendered.length) {
       rendered = rendered.slice(0, preflight.selectedImages);
