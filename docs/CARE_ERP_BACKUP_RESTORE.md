@@ -102,8 +102,9 @@ that isn't schema-complete, restores into a **throwaway** container with no
 published port and `ON_ERROR_STOP=1`, then checks patients/bills actually landed.
 It prints `🎉 PASS` or tells you exactly what's wrong.
 
-If the artifact has a `.meta` sidecar (written by `scripts/synology-nas-backup.sh`
-since this change), what the job recorded is checked before any restore starts:
+If the artifact has a `.meta` sidecar (written by `scripts/synology-nas-backup.sh`,
+and by the in-app backup job since `artifacts/api-server/src/lib/backupMetaSidecar.ts`),
+what the job recorded is checked before any restore starts:
 
 * `source_database` must equal `DB_NAME` (default `diagnostic_erp`) — so a copy of
   the wrong database, with a plausible file name, is refused rather than restored
@@ -120,9 +121,11 @@ since this change), what the job recorded is checked before any restore starts:
   is holding so you know before the restore; the grading, and the `UNKNOWN` the
   deploy gate holds a census-free proof at, happen in `restoreVerification.ts`.
 
-Artifacts without a sidecar (older copies, the in-app scheduler's own files) still
-get the full restore proof; the script just says plainly that the source database
-is not confirmed.
+An artifact with no sidecar — one taken before either producer existed, or one from a
+`CONFIG` job, whose scope holds no clinical table to census — still gets the full
+restore proof; the script just says plainly that the source database is not confirmed,
+and the in-app verifier grades `backup_census_match` **unverified** rather than letting
+the live high-water bound stand in for a measurement that was never taken.
 
 ### What each green light actually proves — and what it does not
 

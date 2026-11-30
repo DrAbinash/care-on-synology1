@@ -30,7 +30,9 @@ import {
   RESTORE_VERIFY_SCHEDULE_DEFAULT,
   describeRestoreVerifyCadence,
 } from "./lib/restoreVerifySchedulePure";
-import { latestVerifiableBackupArtifact, describeBackupArtifactSource } from "./lib/backupArtifact";
+import { latestVerifiableBackupArtifact, describeBackupArtifactSource, RESTORE_VERIFIABLE_BACKUP_TYPES } from "./lib/backupArtifact";
+import { buildBackupMeta, buildCensusBracket, backupMetaPath, type RawCensusRow } from "./lib/backupMetaSidecar";
+import { RESTORE_CORE_TABLES, censusSql } from "./lib/restoreVerification";
 import { resolveClinicalArchiveDir } from "./lib/clinicalArchiveLocation";
 import {
   startDimsePullAgent,
@@ -756,6 +758,44 @@ function backupJobLockKey(jobId: number): string {
   return `care:backup-job:${jobId}`;
 }
 
+/**
+ * One edge of the backup-time census, as `censusSql()` selects it.
+ *
+ * The SQL and the judged table list are taken from the verifier's own module, so there
+ * is one definition of "census" in this product — a producer and a consumer that drifted
+ * apart would each be happy and the artifact would prove nothing.
+ *
+ * Throws with the database's own words: the caller decides what to do with a census
+ * that could not be taken, and a swallowed error is how a sidecar starts claiming a
+ * bracket it never measured.
+ */
+async function takeBackupCensusEdge(): Promise<RawCensusRow[]> {
+  const res = await db.execute<Record<string, string>>(sql.raw(censusSql(RESTORE_CORE_TABLES)));
+  const rows = (res as unknown as { rows?: RawCensusRow[] }).rows ?? (res as unknown as RawCensusRow[]);
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * Which database this job dumped, and what server it was on — the two facts that let an
+ * operator tell a right-database artifact from a plausible-looking wrong one. Best effort:
+ * a sidecar that omits them is audited as "no source_database recorded", which is the
+ * truth, whereas guessing from `DATABASE_URL` would put a connection string's contents
+ * into a file that gets pasted into tickets.
+ */
+async function readBackupSourceIdentity(): Promise<{ sourceDatabase: string | null; serverVersion: string | null }> {
+  try {
+    const res = await db.execute<Record<string, string>>(
+      sql.raw("SELECT current_database() AS source_database, current_setting('server_version') AS server_version"),
+    );
+    const rows = (res as unknown as { rows?: Array<Record<string, string>> }).rows
+      ?? (res as unknown as Array<Record<string, string>>);
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    return { sourceDatabase: row?.source_database ?? null, serverVersion: row?.server_version ?? null };
+  } catch {
+    return { sourceDatabase: null, serverVersion: null };
+  }
+}
+
 export async function fireScheduledBackups(source: BackupTrigger = "cron"): Promise<void> {
   const { backupJobsTable, backupJobLogsTable } = await import("@workspace/db/schema");
   // Failure alerts used to call `sendBackupFailureEmail()` directly on every failed run. With the
@@ -893,6 +933,30 @@ export async function fireScheduledBackups(source: BackupTrigger = "cron"): Prom
           };
           const tableFilter = scopedTables[job.backupType];
 
+          // The census brackets the dump, so it is worth taking only for a scope that
+          // contains the clinical tables the restore proof judges. A CONFIG artifact
+          // carrying a census of `patient_reports` would be a claim about rows it does
+          // not hold, which is worse than carrying no claim.
+          const bracketsCensus = RESTORE_VERIFIABLE_BACKUP_TYPES.includes(job.backupType);
+          let censusBefore: RawCensusRow[] | null = null;
+          let censusAfter: RawCensusRow[] | null = null;
+          let censusBeforeError: string | null = null;
+          let censusAfterError: string | null = null;
+
+          // The near edge, before pg_dump opens. A census taken after the dump is a
+          // description of the database as it is now, which is the argument the live
+          // high-water bound already makes — the bracket only has force because each
+          // number was recorded at the instant it applies to.
+          if (bracketsCensus) {
+            try {
+              censusBefore = await takeBackupCensusEdge();
+            } catch (censusErr) {
+              // A census that cannot be taken must never cost the clinic its backup.
+              censusBeforeError = censusErr instanceof Error ? censusErr.message : String(censusErr);
+              console.warn(`[cron] backup job #${job.id}: pre-dump census failed, the artifact will carry no bracket`, censusBeforeError);
+            }
+          }
+
           // Which exporter actually produced the artifact is recorded below. The
           // two are NOT interchangeable for disaster recovery: pg_dump is
           // schema-complete, the fallback emits TRUNCATE + INSERT only (see its
@@ -911,6 +975,19 @@ export async function fireScheduledBackups(source: BackupTrigger = "cron"): Prom
             console.warn(`[cron] pg_dump unavailable for backup job #${job.id}, using fallback exporter:`, pgDumpErr);
             usedPgDump = false;
             dump = await exportDatabaseSqlFallback(tableFilter);
+          }
+
+          // The far edge, taken here rather than after encryption on purpose: every
+          // second between the dump finishing and this query running is a second the
+          // clinic kept writing into, and a wide bracket is a census that proves less.
+          // (Same reasoning, same wording, in scripts/synology-nas-backup.sh.)
+          if (bracketsCensus && !censusBeforeError) {
+            try {
+              censusAfter = await takeBackupCensusEdge();
+            } catch (censusErr) {
+              censusAfterError = censusErr instanceof Error ? censusErr.message : String(censusErr);
+              console.warn(`[cron] backup job #${job.id}: post-dump census failed, the artifact will carry no bracket`, censusAfterError);
+            }
           }
 
           sizeBytes = dump.sizeBytes;
@@ -1030,6 +1107,58 @@ export async function fireScheduledBackups(source: BackupTrigger = "cron"): Prom
               notes += " WARNING: pg_dump was unavailable, so this artifact is DATA ONLY (TRUNCATE + INSERT, no CREATE TABLE/INDEX). " +
                 "It can only be restored into a database whose schema already exists — run migrations first. " +
                 "Install the postgresql-client package in the api image to get schema-complete backups.";
+            }
+
+            // The sidecar, written last and only for a published artifact, so a file can never
+            // arrive with evidence beside it that describes a different run.
+            //
+            // This is the half of the restore proof the scheduler used to withhold. The nightly
+            // check opens the newest DB/FULL artifact in backup_job_logs — a file this job wrote —
+            // and graded it `unverified` for completeness because only
+            // scripts/synology-nas-backup.sh produced a census. The evidence has to come from the
+            // producer that is actually running.
+            if (bracketsCensus) {
+              const bracket = buildCensusBracket({
+                tables: RESTORE_CORE_TABLES,
+                before: censusBefore,
+                after: censusAfter,
+                beforeError: censusBeforeError,
+                afterError: censusAfterError,
+              });
+              const metaPath = backupMetaPath(dest);
+              const source = await readBackupSourceIdentity();
+              let sidecarWritten = false;
+              try {
+                const partial = `${metaPath}.partial`;
+                await fsp.writeFile(partial, buildBackupMeta({
+                  artifact: nodePath.basename(dest),
+                  createdUtc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+                  sourceDatabase: source.sourceDatabase,
+                  serverVersion: source.serverVersion,
+                  exporter: usedPgDump ? "pg_dump" : "fallback",
+                  schemaComplete: usedPgDump,
+                  bytes: artifactDigest.bytes,
+                  encrypted: "yes",
+                  sha256Artifact: artifactDigest.hex,
+                  bracket,
+                }), { mode: PRIVATE_FILE_MODE });
+                await fsp.chmod(partial, PRIVATE_FILE_MODE).catch(() => {});
+                await fsp.rename(partial, metaPath);
+                sidecarWritten = true;
+              } catch (metaErr) {
+                // Never fail a backup over its paperwork — the artifact on disk is proven and
+                // must still be recorded as a success. But say so in the row the operator reads,
+                // rather than leaving a census-free artifact that looks like it was never meant
+                // to have a census.
+                console.warn(`[cron] backup job #${job.id}: could not write ${metaPath}`, metaErr);
+                notes += ` WARNING: the .meta sidecar could not be written (${metaErr instanceof Error ? metaErr.message : String(metaErr)}), ` +
+                  "so this artifact carries no backup-time census.";
+              }
+              if (sidecarWritten) {
+                notes += bracket.lines.length
+                  ? ` Census: ${bracket.tables.length} table(s) bracketed at dump time.`
+                  : ` Census: none (${bracket.error}).`;
+              }
             }
           } finally {
             // The unencrypted intermediate dump must not linger on disk — except when the artifact
