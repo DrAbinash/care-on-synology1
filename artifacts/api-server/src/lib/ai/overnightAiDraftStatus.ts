@@ -14,8 +14,18 @@
  * This module derives QUEUED vs RUNNING vs STUCK from job fields and trusts
  * worklist clinicalStatus for READY / EMPTY / QUARANTINED.
  * It does not invent a new queue.
+ *
+ * QUEUED/RETRYING are promises the 60-second drain must be able to keep. When
+ * the caller supplies the drain's own claim window, a pending/retrying job the
+ * gates refuse to claim is reclassified to HELD (legacy cutover hold) or
+ * OUT_OF_WINDOW (study age window) — the same two buckets, names and remedies
+ * the Draft Automation panel already reports — instead of promising a draft
+ * that will not arrive. Measured in production 2026-11-30: 210 worklist rows
+ * displayed QUEUED/RETRYING and the drain's gates would claim 0 of them (199
+ * held, 11 out of window).
  */
 import { isStaleRunning, type RadiologyJobStatus } from "../radiologyJobRules";
+import { classifyOvernightClaimBucket, type OvernightClaimWindow } from "./overnightClaimWindow";
 
 export const OVERNIGHT_STALE_RUNNING_MS = 10 * 60_000;
 
@@ -31,6 +41,8 @@ export type OvernightDisplayStatus =
   | "GPU_MEMORY"
   | "PAUSED"
   | "STUCK"
+  | "HELD"
+  | "OUT_OF_WINDOW"
   | "NONE";
 
 export interface OvernightJobSnapshot {
@@ -80,6 +92,10 @@ export function canCancelOvernightJob(jobStatus: string | null | undefined): boo
 }
 
 export function canRetryOvernightJob(displayStatus: OvernightDisplayStatus): boolean {
+  // HELD / OUT_OF_WINDOW are deliberately absent: the retry door re-marks an
+  // existing row retryable, and the claim gates would refuse it again — a Retry
+  // press that cannot change the outcome is the same false promise this module
+  // just stopped making. Release the row in Draft Automation instead.
   return (
     displayStatus === "ERROR" ||
     displayStatus === "EMPTY" ||
@@ -183,6 +199,9 @@ export function buildOvernightDisplay(input: {
   staleMs?: number;
   /** Parsed radiology_worklist.ai_draft_json — used to correct legacy empty READY. */
   aiDraftPointer?: Record<string, unknown> | null;
+  /** The drain's claim gates. null/absent = caller cannot read them; the
+   *  job is then still shown QUEUED rather than guessed at. */
+  claimWindow?: OvernightClaimWindow | null;
 }): OvernightDisplay {
   const job = input.job;
   let displayStatus = deriveOvernightDisplayStatus({
@@ -193,6 +212,19 @@ export function buildOvernightDisplay(input: {
     staleMs: input.staleMs,
   });
   displayStatus = refineDisplayStatusFromAiDraftPointer(displayStatus, input.aiDraftPointer);
+  if (
+    (displayStatus === "QUEUED" || displayStatus === "RETRYING")
+    && input.claimWindow
+    && typeof job?.jobId === "number"
+    && job.queuedAt != null
+  ) {
+    const bucket = classifyOvernightClaimBucket(input.claimWindow, {
+      id: job.jobId,
+      createdAt: job.queuedAt,
+    });
+    if (bucket === "held_legacy") displayStatus = "HELD";
+    if (bucket === "out_of_window") displayStatus = "OUT_OF_WINDOW";
+  }
   return {
     displayStatus,
     jobId: job?.jobId ?? null,
@@ -230,6 +262,8 @@ export function overnightSortRank(status: OvernightDisplayStatus): number {
       return 3;
     case "QUEUED":
     case "RETRYING":
+    case "HELD":
+    case "OUT_OF_WINDOW":
       return 4;
     default:
       return 5;
@@ -274,7 +308,9 @@ export function compareOvernightDraftRows(a: OvernightSortRow, b: OvernightSortR
     case "STUCK":
       return ts(b.lastAttemptAt) - ts(a.lastAttemptAt);
     case "QUEUED":
-    case "RETRYING": {
+    case "RETRYING":
+    case "HELD":
+    case "OUT_OF_WINDOW": {
       const pa = a.queuePosition ?? Number.MAX_SAFE_INTEGER;
       const pb = b.queuePosition ?? Number.MAX_SAFE_INTEGER;
       if (pa !== pb) return pa - pb;
@@ -309,6 +345,8 @@ export function overnightCountBucket(
     case "GPU_MEMORY":
     case "PAUSED":
       return "errors";
+    // HELD / OUT_OF_WINDOW are refused by the operator's own claim gates, so
+    // they must not inflate the queued count a queue-drain would have to honour.
     default:
       return null;
   }
