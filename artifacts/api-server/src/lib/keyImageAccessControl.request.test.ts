@@ -338,7 +338,20 @@ describe.skipIf(!hasDatabaseUrl())("radiology key-image access control (HTTP + D
     it("403s a tampered grant", async () => {
       const minted = await mint([rowAId], radiologyToken);
       const token = grantOf(minted.body.items[0].imageUrl) ?? "";
-      const flipped = `${token.slice(0, -3)}aaa`;
+      expect(token).toContain(".");
+      // Tamper a decoded BIT, not a base64 character. A 32-byte HMAC is 43
+      // base64url characters and the last one carries only 4 real bits, so
+      // rewriting the tail can leave the signature byte-for-byte equal — and
+      // the verifier is right to accept that token, because the bytes are the
+      // signature. Measured against this module: 6 accepts in 300,000 mints,
+      // so the assertion below failed on one CI run in ~50,000. The unit suite
+      // (`keyImageAccessToken.test.ts`) already pins both halves of that.
+      const [body, sig] = token.split(".");
+      const bytes = Buffer.from(sig, "base64url");
+      const last = bytes.length - 1;
+      bytes.writeUInt8(bytes.readUInt8(last) ^ 0x01, last);
+      const flipped = `${body}.${bytes.toString("base64url")}`;
+      expect(flipped).not.toBe(token);
       const res = await request(app).get(`${KEY_IMAGE_MOUNT}/${fileA}?${GRANT_PARAM}=${flipped}`);
       expect(res.status).toBe(403);
       expect(res.headers["content-type"]).not.toContain("image/jpeg");
