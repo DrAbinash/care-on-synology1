@@ -338,7 +338,20 @@ describe.skipIf(!hasDatabaseUrl())("radiology key-image access control (HTTP + D
     it("403s a tampered grant", async () => {
       const minted = await mint([rowAId], radiologyToken);
       const token = grantOf(minted.body.items[0].imageUrl) ?? "";
-      const flipped = `${token.slice(0, -3)}aaa`;
+      expect(token, "the mint call returned no grant to tamper with").toContain(".");
+      const [body, sig] = token.split(".");
+      // Flip a decoded BIT, not a base64 character. The 43rd character of a
+      // 32-byte HMAC carries only 4 real bits, so rewriting the tail to "aaa" —
+      // which is what this line used to do — leaves the signature byte-identical
+      // whenever the token ends `aaY`, `aaZ` or `aab`: the "tampered" URL is then
+      // genuinely valid and the mount is right to serve it. That happened on
+      // 2026-11-29 (CI run 46303561642, 1 failed of 23,374) and read as a
+      // security regression on an unrelated PR. `keyImageAccessToken.test.ts:80`
+      // already documents the same trap for the same reason.
+      const tampered = Buffer.from(sig, "base64url");
+      tampered[tampered.length - 1] ^= 0x01;
+      const flipped = `${body}.${tampered.toString("base64url")}`;
+      expect(flipped).not.toBe(token);
       const res = await request(app).get(`${KEY_IMAGE_MOUNT}/${fileA}?${GRANT_PARAM}=${flipped}`);
       expect(res.status).toBe(403);
       expect(res.headers["content-type"]).not.toContain("image/jpeg");
