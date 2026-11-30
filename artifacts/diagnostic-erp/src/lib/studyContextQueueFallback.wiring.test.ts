@@ -25,8 +25,15 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (rel: string) => readFileSync(join(SRC, rel), "utf8");
-const readAbs = (p: string) => readFileSync(p, "utf8");
+// Several pins below match multi-line source text. A Windows checkout hands
+// these files back with CRLF endings and every `\n` inside a pin stops
+// matching — and worse, the negative pins go VACUOUS (the LF pattern can
+// never be found in CRLF text, so a re-grown queue-row gate would pass).
+// Normalising before matching makes the suite checkout-independent.
+const read = (rel: string) =>
+  readFileSync(join(SRC, rel), "utf8").replace(/\r\n/g, "\n");
+const readAbs = (p: string) =>
+  readFileSync(p, "utf8").replace(/\r\n/g, "\n");
 // The api-server package sits beside diagnostic-erp under artifacts/.
 const API = join(SRC, "..", "..", "api-server", "src");
 
