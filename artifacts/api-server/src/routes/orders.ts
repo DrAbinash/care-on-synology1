@@ -9,6 +9,7 @@ import {
   UpdateOrderBody,
 } from "@workspace/api-zod";
 import { sanitizePatient } from "./patients";
+import { getWalkInLedgerId } from "./ledgers";
 import { getSlowThresholdMs } from "../lib/requestMetrics";
 import { nextDocumentCounter, istYearMonth, syncOrderNumberSeqForward } from "../lib/documentNumberCounters";
 import { FULL_ACCESS_ROLES } from "../middleware/requireStaffAuth";
@@ -374,8 +375,11 @@ export async function createOrderHandler(req: StaffAuthRequest, res: Response): 
 
   const totalAmount = moneyAdd(...lineItems.map((t) => t.price));
 
-  // Resolve ledger from doctor (fallback: default ledger 1)
-  const ledgerId = resolvedDoctor?.ledgerId ?? 1;
+  // A referred order belongs to the referring doctor's book; a referral-less desk
+  // case belongs to the Walk-in book — the same rule resolveLedgerForOrder applies
+  // in bills.ts. With no book flagged getWalkInLedgerId() is 1, so an installation
+  // that never designates one stamps exactly what it stamped before.
+  const ledgerId = resolvedDoctor?.ledgerId ?? (await getWalkInLedgerId());
 
   // Insert the order and its line items in ONE transaction: a single commit
   // (one WAL fsync) instead of two, and a crash between the two inserts can
