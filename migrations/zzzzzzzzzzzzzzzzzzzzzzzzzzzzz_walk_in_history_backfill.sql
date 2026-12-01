@@ -7,8 +7,8 @@
 -- book carries ledgers.is_walk_in (artifacts/api-server/src/routes/orders.ts,
 -- resolver getWalkInLedgerId() in routes/ledgers.ts). That is the fix from PR
 -- #1542, and it only affects new work. Everything filed before it is still in
--- book 1, which since that PR is named "Doctors No Books" and is meant to hold
--- referred cases only. So the WALK-IN register reads as though the clinic saw
+-- book 1, which that PR re-seeded as 'Doctors (No Separate Book)' to hold referred
+-- cases only. So the WALK-IN register reads as though the clinic saw
 -- its first walk-in patient in December 2026. This file moves the past so it
 -- matches the present.
 --
