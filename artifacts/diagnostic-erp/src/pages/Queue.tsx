@@ -33,10 +33,15 @@ type TestToken = {
   calledAt: string | null;
   createdAt: string;
   source: string | null;
+  ledgerId: number | null;
+  ledgerName: string | null;
 };
 
-type Ledger = { id: number; name: string };
+type Book = { id: number; name: string; isWalkIn: boolean };
 type Department = { department: string; roomNumber: string };
+
+/** One book's money, or every book's work. */
+type BookScope = number | "all";
 
 const STATUS_META: Record<TestToken["status"], { label: string; bg: string; border: string; pillBg: string; icon: React.ComponentType<{ size?: number; className?: string }> }> = {
   waiting:  { label: "Waiting",  bg: "bg-amber-500/5 dark:bg-amber-500/10", border: "border-amber-200 dark:border-amber-900/50", pillBg: "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800", icon: Hourglass },
@@ -47,8 +52,16 @@ const STATUS_META: Record<TestToken["status"], { label: string; bg: string; bord
 
 export default function QueuePage() {
   const qc = useQueryClient();
-  const [ledgerId, setLedgerId] = useState<number>(() => {
-    try { return Number(localStorage.getItem("queue:ledgerId") || "1") || 1; } catch { return 1; }
+  const [book, setBook] = useState<BookScope>(() => {
+    // A book is a money label stamped when the order was created; this page is
+    // the work board. An operator who never chose a book sees all of them, so a
+    // case that landed in another book after the walk-in refile is still callable.
+    try {
+      const saved = localStorage.getItem("queue:ledgerId");
+      if (saved === null || saved === "") return "all";
+      if (saved.trim().toLowerCase() === "all") return "all";
+      return Number(saved) || 1;
+    } catch { return "all"; }
   });
   const [department, setDepartment] = useState<string>(() => {
     // A nav link can deep-link straight into a department's queue (e.g. the
@@ -80,8 +93,8 @@ export default function QueuePage() {
   });
 
   // Persist filter selections so they survive page refresh
-  const handleSetLedgerId = (v: number) => {
-    setLedgerId(v);
+  const handleSetBook = (v: BookScope) => {
+    setBook(v);
     try { localStorage.setItem("queue:ledgerId", String(v)); } catch {}
   };
   const handleSetDepartment = (v: string) => {
@@ -93,11 +106,13 @@ export default function QueuePage() {
     try { localStorage.setItem("queue:statusFilter", v); } catch {}
   };
 
-  const { data: ledgersData } = useQuery<{ ledgers: Ledger[] }>({
-    queryKey: ["ledgers"],
-    queryFn: () => api.get("/api/ledgers"),
+  // Books come from this page's own router: /api/ledgers needs the
+  // /accounting permission, which a queue-only operator does not have, and it
+  // answers with a bare array while both of its callers read `{ ledgers }`.
+  const { data: books = [] } = useQuery<Book[]>({
+    queryKey: ["test-token-books"],
+    queryFn: () => api.get("/api/test-tokens/books"),
   });
-  const ledgers = ledgersData?.ledgers ?? [];
 
   const { data: departments = [] } = useQuery<Department[]>({
     queryKey: ["test-token-departments"],
@@ -105,10 +120,10 @@ export default function QueuePage() {
   });
 
   const { data: tokens = [], isFetching, refetch } = useQuery<TestToken[]>({
-    queryKey: ["test-tokens-today", ledgerId, department, search],
+    queryKey: ["test-tokens-today", book, department, search],
     queryFn: () => {
       const params = new URLSearchParams();
-      params.set("ledgerId", String(ledgerId));
+      params.set("ledgerId", String(book));
       if (department !== "all") params.set("department", department);
       if (search.trim()) params.set("search", search.trim());
       return api.get(`/api/test-tokens/today?${params.toString()}`);
@@ -229,6 +244,10 @@ export default function QueuePage() {
     } catch { /* ignore */ }
   };
 
+  // In the combined view two books can both hold "#7 · CT", so each card has to
+  // say which money it belongs to. Under a single book the label is noise.
+  const showBook = book === "all";
+
   return (
     <div className="p-4 md:p-6 space-y-6">
       <PageHeader
@@ -297,11 +316,12 @@ export default function QueuePage() {
       <div className="bg-card border border-card-border rounded-xl p-4 space-y-4 shadow-sm">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-muted-foreground uppercase">Ledger</span>
-            <Select value={String(ledgerId)} onValueChange={(v) => handleSetLedgerId(Number(v))}>
+            <span className="text-xs font-semibold text-muted-foreground uppercase">Book</span>
+            <Select value={String(book)} onValueChange={(v) => handleSetBook(v.trim().toLowerCase() === "all" ? "all" : Number(v))}>
               <SelectTrigger className="w-40 h-9 text-xs"><SelectValue /></SelectTrigger>
               <SelectContent>
-                {ledgers.map((l) => <SelectItem key={l.id} value={String(l.id)}>{l.name}</SelectItem>)}
+                <SelectItem value="all">All books</SelectItem>
+                {books.map((l) => <SelectItem key={l.id} value={String(l.id)}>{l.name}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
@@ -407,6 +427,7 @@ export default function QueuePage() {
               deptName={deptName}
               items={items}
               settings={settings}
+              showBook={showBook}
               onSetStatus={(id, status) => setStatus.mutate({ id, status })}
               onCall={(id) => callServing.mutate(id)}
               onTogglePriority={(t) => togglePriority.mutate({ id: t.id, priority: t.priority > 0 ? 0 : 5 })}
@@ -418,6 +439,7 @@ export default function QueuePage() {
           deptName={department === "all" ? "Queue Details" : department}
           items={filteredTokens}
           settings={settings}
+          showBook={showBook}
           onSetStatus={(id, status) => setStatus.mutate({ id, status })}
           onCall={(id) => callServing.mutate(id)}
           onTogglePriority={(t) => togglePriority.mutate({ id: t.id, priority: t.priority > 0 ? 0 : 5 })}
@@ -428,11 +450,12 @@ export default function QueuePage() {
 }
 
 function DepartmentSection({
-  deptName, items, settings, onSetStatus, onCall, onTogglePriority,
+  deptName, items, settings, showBook, onSetStatus, onCall, onTogglePriority,
 }: {
   deptName: string;
   items: TestToken[];
   settings: any;
+  showBook: boolean;
   onSetStatus: (id: number, status: TestToken["status"]) => void;
   onCall: (id: number) => void;
   onTogglePriority: (t: TestToken) => void;
@@ -535,6 +558,7 @@ function DepartmentSection({
                               key={t.id}
                               t={t}
                               avgWait={avgWait}
+                              showBook={showBook}
                               position={waitingPositions.get(t.id)}
                               onSetStatus={onSetStatus}
                               onCall={onCall}
@@ -557,6 +581,7 @@ function DepartmentSection({
                               key={t.id}
                               t={t}
                               avgWait={avgWait}
+                              showBook={showBook}
                               position={waitingPositions.get(t.id)}
                               onSetStatus={onSetStatus}
                               onCall={onCall}
@@ -574,6 +599,7 @@ function DepartmentSection({
                       key={t.id}
                       t={t}
                       avgWait={avgWait}
+                      showBook={showBook}
                       position={waitingPositions.get(t.id)}
                       onSetStatus={onSetStatus}
                       onCall={onCall}
@@ -591,11 +617,12 @@ function DepartmentSection({
 }
 
 function TokenCard({
-  t, position, avgWait, onSetStatus, onCall, onTogglePriority,
+  t, position, avgWait, showBook, onSetStatus, onCall, onTogglePriority,
 }: {
   t: TestToken;
   position?: number;
   avgWait: number;
+  showBook: boolean;
   onSetStatus: (id: number, status: TestToken["status"]) => void;
   onCall: (id: number) => void;
   onTogglePriority: (t: TestToken) => void;
@@ -631,6 +658,14 @@ function TokenCard({
           <span className="text-2xl font-black tabular-nums text-slate-800 dark:text-slate-100 leading-none">#{t.tokenNo}</span>
           {isVip && <span title="VIP Priority"><Crown size={12} className="text-amber-500 fill-amber-500 animate-bounce" /></span>}
           {t.source === "online" && <span title="Online website booking"><Globe size={11} className="text-blue-500" /></span>}
+          {showBook && t.ledgerName && (
+            <span
+              title="Book ledger this case was billed to"
+              className="text-[10px] font-bold text-slate-600 dark:text-slate-300 bg-muted border border-card-border rounded px-1.5 py-0.5 whitespace-nowrap"
+            >
+              {t.ledgerName}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
           {/* Priority Star toggle button */}

@@ -2,7 +2,7 @@ import { Router, type IRouter } from "express";
 import { db } from "@workspace/db";
 import {
   testTokensTable, testsTable, patientsTable, ordersTable,
-  orderTestsTable, billsTable, modalitiesTable,
+  orderTestsTable, billsTable, modalitiesTable, ledgersTable,
 } from "@workspace/db/schema";
 import { and, asc, desc, eq, isNull, ilike, or, sql } from "drizzle-orm";
 import { queueBroadcaster } from "../lib/queueBroadcast";
@@ -13,11 +13,30 @@ export const testTokensRouter: IRouter = Router();
 
 export { deriveBillTokenFromTestTokens } from "../lib/deriveBillToken";
 
-function ledgerScope(ledgerId: number) {
-  return ledgerId === 1
-    ? or(eq(testTokensTable.ledgerId, 1), isNull(testTokensTable.ledgerId))
-    : eq(testTokensTable.ledgerId, ledgerId);
+/**
+ * A book is a money label stamped when the order is created (`orders.ts`), while
+ * this queue is a work board: the same operator calls patients regardless of
+ * which book paid for them. `ledgerId=all` therefore sees every book, and each
+ * row has to name its own, because two books can both issue `USG-1` on a day.
+ */
+export type LedgerScope = number | "all";
+
+export function parseLedgerScope(raw: unknown): LedgerScope | null {
+  if (typeof raw === "string" && raw.trim().toLowerCase() === "all") return "all";
+  const n = Number(raw);
+  if (raw === undefined || raw === "" || !Number.isInteger(n) || n <= 0) return null;
+  return n;
 }
+
+export function ledgerScopeForTestTokens(scope: LedgerScope) {
+  if (scope === "all") return undefined;
+  return scope === 1
+    ? or(eq(testTokensTable.ledgerId, 1), isNull(testTokensTable.ledgerId))
+    : eq(testTokensTable.ledgerId, scope);
+}
+
+// Legacy rows carry ledger_id NULL, which is book 1's number space.
+const tokenLedgerIdExpr = sql<number>`COALESCE(${testTokensTable.ledgerId}, 1)`;
 
 // Atomic per-(ledger, date, department) token allocator.
 //
@@ -89,14 +108,13 @@ export async function generateTestToken(opts: {
   throw new Error("generateTestToken: exhausted retries");
 }
 
-// GET /api/test-tokens/today?ledgerId=N&date=YYYY-MM-DD&department=USG&search=...
+// GET /api/test-tokens/today?ledgerId=N|all&date=YYYY-MM-DD&department=USG&search=...
 testTokensRouter.get("/today", async (req, res): Promise<void> => {
-  const raw = req.query.ledgerId;
-  const ledgerId = Number(raw);
-  if (raw === undefined || raw === "" || !Number.isInteger(ledgerId) || ledgerId <= 0) {
+  const ledgerId = parseLedgerScope(req.query.ledgerId);
+  if (ledgerId === null) {
     res.status(400).json({
       error: "Invalid request",
-      details: [{ path: ["ledgerId"], message: "ledgerId is required and must be a positive integer" }],
+      details: [{ path: ["ledgerId"], message: "ledgerId is required and must be a positive integer or 'all'" }],
     });
     return;
   }
@@ -104,7 +122,8 @@ testTokensRouter.get("/today", async (req, res): Promise<void> => {
   const department = (req.query.department as string) || "";
   const search = (req.query.search as string)?.trim() || "";
 
-  const conds = [eq(testTokensTable.tokenDate, date), ledgerScope(ledgerId)];
+  const scope = ledgerScopeForTestTokens(ledgerId);
+  const conds = [eq(testTokensTable.tokenDate, date), ...(scope ? [scope] : [])];
   if (department && department !== "all") conds.push(eq(testTokensTable.department, department));
 
   const rows = await db
@@ -131,13 +150,18 @@ testTokensRouter.get("/today", async (req, res): Promise<void> => {
       calledAt: testTokensTable.calledAt,
       createdAt: testTokensTable.createdAt,
       source: testTokensTable.source,
+      ledgerId: tokenLedgerIdExpr,
+      ledgerName: sql<string>`COALESCE(${ledgersTable.name}, '')`,
     })
     .from(testTokensTable)
     .leftJoin(patientsTable, eq(patientsTable.id, testTokensTable.patientId))
     .leftJoin(testsTable, eq(testsTable.id, testTokensTable.testId))
     .leftJoin(billsTable, eq(billsTable.id, testTokensTable.billId))
+    .leftJoin(ledgersTable, eq(ledgersTable.id, tokenLedgerIdExpr))
     .where(and(...conds))
-    .orderBy(desc(testTokensTable.priority), asc(testTokensTable.tokenNo));
+    // id breaks ties because token numbers repeat across books, and the combined
+    // board would otherwise reorder between two polls of the same rows.
+    .orderBy(desc(testTokensTable.priority), asc(testTokensTable.tokenNo), asc(testTokensTable.id));
 
   let filtered = rows;
   if (search) {
@@ -167,6 +191,24 @@ testTokensRouter.get("/departments", async (_req, res) => {
     if (!map.has(r.department)) map.set(r.department, r.roomNumber || "");
   }
   res.json(Array.from(map, ([department, roomNumber]) => ({ department, roomNumber })));
+});
+
+// GET /api/test-tokens/books — the books the Queue picker offers.
+//
+// /api/ledgers also lists books, but it is mounted behind the `/accounting`
+// permission and returns bill/patient/revenue counts, so a staff user who can
+// open the Queue cannot call it. This is the same router, the same `/queue`
+// permission, and identity fields only — no money, no patient.
+testTokensRouter.get("/books", async (_req, res) => {
+  const rows = await db
+    .select({
+      id: ledgersTable.id,
+      name: ledgersTable.name,
+      isWalkIn: ledgersTable.isWalkIn,
+    })
+    .from(ledgersTable)
+    .orderBy(asc(ledgersTable.id));
+  res.json(rows);
 });
 
 // PATCH /api/test-tokens/:id  { status?, priority? }
