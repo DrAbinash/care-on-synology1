@@ -20,7 +20,14 @@ import { appointmentsTable, appointmentCounterTable, patientsTable, doctorsTable
 // fixed pre-imported table list — this avoids needing the workspace's
 // TS-source schema package inside a synchronous vi.hoisted() factory, which
 // its extensionless internal imports can't resolve under plain require().
-const { tableStores, storeFor, matches, pick } = vi.hoisted(() => {
+// POST /appointments now consults getWalkInLedgerId() for a booking with no doctor,
+// which reads ledgers through @workspace/db — the module this file mocks. The real
+// table object cannot be imported into a hoisted factory (see the note above), so the
+// mock hands out a stand-in whose keys resolve through the same generic
+// fieldNameFor() path as the real tables. Its store is seeded empty in beforeEach, so
+// the resolver answers 1 exactly as it does on an installation that never designates
+// a Walk-in book — which is the case this file's walk-in arm is about.
+const { tableStores, storeFor, matches, pick, ledgersMock } = vi.hoisted(() => {
   const tableStores = new WeakMap<any, any[]>();
   function storeFor(table: any): any[] {
     if (!tableStores.has(table)) tableStores.set(table, []);
@@ -48,7 +55,7 @@ const { tableStores, storeFor, matches, pick } = vi.hoisted(() => {
     for (const [key, col] of Object.entries(cols)) out[key] = row[fieldNameFor(col, table)];
     return out;
   }
-  return { tableStores, storeFor, matches, pick };
+  return { tableStores, storeFor, matches, pick, ledgersMock: { id: "id", isWalkIn: "isWalkIn" } };
 });
 
 vi.mock("drizzle-orm", () => ({
@@ -60,6 +67,7 @@ vi.mock("drizzle-orm", () => ({
 }));
 
 vi.mock("@workspace/db", () => ({
+  ledgersTable: ledgersMock,
   db: {
     select: (cols?: Record<string, any>) => ({
       from: (table: any) => {
@@ -137,6 +145,10 @@ describe("POST /appointments — double-booking conflict check", () => {
     seed(appointmentCounterTable, []);
     seed(patientsTable, [{ id: 1, ledgerId: 1 }, { id: 2, ledgerId: 1 }]);
     seed(doctorsTable, [{ id: 7, ledgerId: 1 }, { id: 42, ledgerId: 1 }, { id: 99, ledgerId: 1 }]);
+    // Empty ledger store = no book flagged is_walk_in, so the walk-in resolver
+    // answers 1. Book routing is a separate concern (walkInBook.request.test.ts,
+    // against a real database); this file is about slot conflicts.
+    seed(ledgersMock, []);
   });
 
   test("blocks with 409 when the same doctor already has a SCHEDULED appointment in that exact slot", async () => {

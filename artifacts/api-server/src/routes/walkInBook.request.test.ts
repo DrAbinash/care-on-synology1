@@ -1,5 +1,5 @@
 /**
- * ordersWalkInBook.request.test.ts — which BOOK does a desk case get stamped with?
+ * walkInBook.request.test.ts — which BOOK does a desk case get stamped with?
  *
  * WHY THIS EXISTS AT REQUEST LEVEL. The repo already covers the ledger with
  * readFileSync assertions, and AGENTS.md records what that bought: the grep test for
@@ -16,7 +16,14 @@
  * src/lib/walkInBookBootSql.test.ts, because the request harness never imports
  * src/index.ts, which calls app.listen() at module scope.
  *
- * THE FOUR OUTCOMES THAT WOULD EACH LOOK FINE ON SCREEN AND BE WRONG:
+ * ONE FILE, THREE ROUTES. Orders, billing/save and appointments are all under test
+ * because the suite has to own the walk-in flag while it runs, and the flag is one
+ * boolean on a shared row: two files clearing and restoring it would interfere with
+ * each other the moment anything runs them in parallel (CI's own command is
+ * sequential, but a plain `pnpm test` is not). Keeping the mutation inside one file
+ * is what makes the assertions deterministic.
+ *
+ * THE FIVE OUTCOMES THAT WOULD EACH LOOK FINE ON SCREEN AND BE WRONG:
  *   1. A referral-less order stays in book 1 while a walk-in book is designated —
  *      the book exists, the portal shows it, and it never receives anything. This
  *      was the state of the code before this PR (orders.ts fell back to a literal 1).
@@ -25,7 +32,10 @@
  *      are read from.
  *   3. A bill that follows its order's book for the row but numbers from another
  *      book's sequence, since bill numbers are allocated per ledger.
- *   4. Any of the above changing when NO book is designated. An installation that
+ *   4. An appointment booked with the picker's "None" option (Appointments.tsx:425)
+ *      landing in book 1 while the same case's order and bill land in the Walk-in
+ *      book, so the new book's appointment count reads zero forever.
+ *   5. Any of the above changing when NO book is designated. An installation that
  *      never touches the portal must behave byte-for-byte as it did before, which is
  *      why arm 1 runs with every flag cleared rather than assuming one.
  *
@@ -44,6 +54,8 @@ import {
   doctorsTable,
   ordersTable,
   billsTable,
+  patientsTable,
+  appointmentsTable,
 } from "@workspace/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { createTestApp, hasDatabaseUrl } from "../testSupport/apiTestApp";
@@ -53,13 +65,15 @@ import { getWalkInLedgerId } from "./ledgers";
 const dbAvailable = hasDatabaseUrl();
 const marker = `vitest-${randomUUID().slice(0, 8)}`;
 
-describe.skipIf(!dbAvailable)("POST /api/orders — walk-in book stamping (request level)", () => {
+describe.skipIf(!dbAvailable)("the designated walk-in book (request level)", () => {
   let app: Express;
   let fx: BillingFixture;
   let walkInBookId = 0;
   let doctorBookId = 0;
   let doctorId = 0;
+  let booklessDoctorId = 0;
   let preFlagged: number[] = [];
+  const extraPatients: number[] = [];
 
   async function designate(bookId: number, on: boolean): Promise<void> {
     await db.update(ledgersTable).set({ isWalkIn: on }).where(eq(ledgersTable.id, bookId));
@@ -97,13 +111,32 @@ describe.skipIf(!dbAvailable)("POST /api/orders — walk-in book stamping (reque
       .values({ name: `Vitest Ref ${marker}`, specialization: "Neurology", ledgerId: doctorBookId })
       .returning();
     doctorId = doc.id;
+
+    // A doctor with no book of his own: his referred work is what book 1 is for.
+    const [plainDoc] = await db
+      .insert(doctorsTable)
+      .values({ name: `Vitest Unbooked ${marker}`, specialization: "Radiology" })
+      .returning();
+    booklessDoctorId = plainDoc.id;
   }, 120_000);
 
   afterAll(async () => {
-    // Bills and orders first: they carry the ledger stamp this suite wrote, and the
+    // Appointments first: the fixture's cleanup knows patients, orders and bills but
+    // not this table, and the patient row cannot go while it is referenced.
+    const patients = fx?.patientId ? [fx.patientId, ...extraPatients] : extraPatients;
+    for (const pid of patients) {
+      await db.delete(appointmentsTable).where(eq(appointmentsTable.patientId, pid)).catch(() => {});
+    }
+    // Bills and orders next: they carry the ledger stamp this suite wrote, and the
     // fixture's own cleanup is the one that knows their ids.
     await fx?.cleanup?.().catch(() => {});
+    for (const pid of extraPatients) {
+      await db.delete(patientsTable).where(eq(patientsTable.id, pid)).catch(() => {});
+    }
     if (doctorId) await db.delete(doctorsTable).where(eq(doctorsTable.id, doctorId)).catch(() => {});
+    if (booklessDoctorId) {
+      await db.delete(doctorsTable).where(eq(doctorsTable.id, booklessDoctorId)).catch(() => {});
+    }
     if (walkInBookId) await db.delete(ledgersTable).where(eq(ledgersTable.id, walkInBookId)).catch(() => {});
     if (doctorBookId) await db.delete(ledgersTable).where(eq(ledgersTable.id, doctorBookId)).catch(() => {});
     if (preFlagged.length > 0) {
@@ -192,6 +225,112 @@ describe.skipIf(!dbAvailable)("POST /api/orders — walk-in book stamping (reque
     expect(bill, "save-and-print created no bill row").toBeDefined();
     expect(bill.ledgerId).toBe(walkInBookId);
     expect(await ledgerOf(Number(res.body.orderId))).toBe(walkInBookId);
+
+    // And the walk-in patient is adopted into the book that billed them
+    // (bills.ts:1039). That is the forward-looking equivalent of the boot backfill
+    // this PR deletes: the register fills as cases arrive, instead of rewriting the
+    // ones already filed.
+    const [pat] = await db
+      .select({ ledgerId: patientsTable.ledgerId })
+      .from(patientsTable)
+      .where(eq(patientsTable.id, fx.patientId));
+    expect(pat.ledgerId).toBe(walkInBookId);
+    await designate(walkInBookId, false);
+  });
+
+  // A patient of the route's own. The fixture's patient cannot be reused here:
+  // creating a bill adopts an unbooked patient into that bill's book (bills.ts:1039),
+  // so the save-and-print arm above has already given it a ledger by the time these
+  // run, and the doctor → patient → walk-in chain would answer on the patient.
+  async function freshPatient(inBook?: number): Promise<number> {
+    const [p] = await db
+      .insert(patientsTable)
+      .values({
+        patientId: `VTW-${marker}-${extraPatients.length + 1}`,
+        firstName: "Vitest",
+        lastName: `Walkin ${marker}-${extraPatients.length + 1}`,
+        dateOfBirth: "1990-01-01",
+        gender: "male",
+        phone: "9000000001",
+      })
+      .returning();
+    extraPatients.push(p.id);
+    if (inBook) {
+      await db.update(patientsTable).set({ ledgerId: inBook }).where(eq(patientsTable.id, p.id));
+    }
+    return p.id;
+  }
+
+  async function bookAppointment(overrides: Record<string, unknown> = {}) {
+    const res = await request(app)
+      .post("/api/appointments")
+      .set("Authorization", `Bearer ${fx.token}`)
+      .send({
+        appointmentDate: "2099-01-01",
+        timeSlot: "11:11-11:26",
+        ...overrides,
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const [row] = await db
+      .select({
+        id: appointmentsTable.id,
+        ledgerId: appointmentsTable.ledgerId,
+        doctorId: appointmentsTable.doctorId,
+      })
+      .from(appointmentsTable)
+      .where(eq(appointmentsTable.id, Number(res.body.id)));
+    expect(row, `appointment ${res.body?.id} was not persisted`).toBeDefined();
+    return row;
+  }
+
+  test("an appointment booked with the picker's None follows the walk-in book", async () => {
+    await designate(walkInBookId, true);
+    const apt = await bookAppointment({ patientId: await freshPatient() });
+    expect(apt.doctorId).toBeNull();
+    expect(apt.ledgerId).toBe(walkInBookId);
+    await designate(walkInBookId, false);
+  });
+
+  test("with nothing designated, the same booking stays in book 1", async () => {
+    const apt = await bookAppointment({ patientId: await freshPatient(), timeSlot: "10:10-10:25" });
+    expect(apt.ledgerId).toBe(1);
+  });
+
+  test("a book-less doctor's booking stays in book 1 even when the walk-in book is designated", async () => {
+    await designate(walkInBookId, true);
+    const apt = await bookAppointment({
+      patientId: await freshPatient(),
+      doctorId: booklessDoctorId,
+      timeSlot: "12:12-12:27",
+    });
+    expect(apt.doctorId).toBe(booklessDoctorId);
+    // Book 1 is 'Doctors (No Separate Book)': moving his referred case into the
+    // walk-in register would take it out of the book his statements read from.
+    expect(apt.ledgerId).toBe(1);
+    await designate(walkInBookId, false);
+  });
+
+  test("a doctor who does have a book keeps his own", async () => {
+    await designate(walkInBookId, true);
+    const apt = await bookAppointment({
+      patientId: await freshPatient(),
+      doctorId,
+      timeSlot: "13:13-13:28",
+    });
+    expect(apt.ledgerId).toBe(doctorBookId);
+    await designate(walkInBookId, false);
+  });
+
+  // The route's older rule — a booking inherits the patient's book — must still beat
+  // the walk-in designation. This is the arm that separates "check the walk-in book
+  // last" from "check it whenever there is no doctor", and the difference is only
+  // visible for a patient already registered under someone's book.
+  test("a patient already in a book stays in that book even with no doctor on the booking", async () => {
+    await designate(walkInBookId, true);
+    const bookedPatient = await freshPatient(doctorBookId);
+    const apt = await bookAppointment({ patientId: bookedPatient, timeSlot: "14:14-14:29" });
+    expect(apt.doctorId).toBeNull();
+    expect(apt.ledgerId).toBe(doctorBookId);
     await designate(walkInBookId, false);
   });
 });

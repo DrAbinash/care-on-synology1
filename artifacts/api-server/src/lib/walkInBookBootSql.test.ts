@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 // (testSupport/apiTestApp.ts) mounts routes/index.ts and never imports it: no test
 // in this repo boots that function, and a migrated scratch database is silent about
 // a statement that stopped existing. The runtime half — which book an order lands in
-// — IS executable, so it is proven in routes/ordersWalkInBook.request.test.ts and is
+// — IS executable, so it is proven in routes/walkInBook.request.test.ts and is
 // deliberately not re-asserted here.
 //
 // WHAT WENT WRONG BEFORE 2026-12-01. The boot block rewrote history: every bill,
@@ -48,6 +48,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const indexSrc = readFileSync(join(here, "../index.ts"), "utf8");
 const ledgersSrc = readFileSync(join(here, "../routes/ledgers.ts"), "utf8");
 const ordersSrc = readFileSync(join(here, "../routes/orders.ts"), "utf8");
+const appointmentsSrc = readFileSync(join(here, "../routes/appointments.ts"), "utf8");
 
 /** The walk-in section of the boot SQL, between its two named neighbours. */
 function bootWalkInSql(): string {
@@ -118,5 +119,20 @@ describe("POST /api/orders consults the designated book", () => {
     );
     expect(ordersSrc).not.toMatch(/resolvedDoctor\?\.ledgerId \?\? 1/);
     expect(ordersSrc).toContain('import { getWalkInLedgerId } from "./ledgers"');
+  });
+});
+
+// The appointment picker's "None" option (Appointments.tsx:425) makes a doctor-less
+// booking a supported path, and orders/bills for that same case now land in the
+// Walk-in book — so the route must agree, or the book shows walk-in bills with a
+// zero appointment count. Asserted as one line because the chain above it (doctor →
+// patient → default) is older behaviour the gate must not disturb: a book-less
+// doctor's referred booking belongs to book 1, which is what book 1 is named for.
+describe("POST /api/appointments consults the designated book", () => {
+  test("only a booking with no doctor at all is diverted", () => {
+    expect(appointmentsSrc).toMatch(
+      /if \(!doctorId && ledgerId === 1\) ledgerId = await getWalkInLedgerId\(\);/,
+    );
+    expect(appointmentsSrc).toContain('import { getWalkInLedgerId } from "./ledgers"');
   });
 });
