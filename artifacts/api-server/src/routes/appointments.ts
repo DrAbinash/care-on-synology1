@@ -7,6 +7,7 @@ import {
   doctorsTable,
 } from "@workspace/db/schema";
 import { eq, desc, and, inArray, ne } from "drizzle-orm";
+import { getWalkInLedgerId } from "./ledgers";
 import {
   CreateAppointmentBody,
   UpdateAppointmentBody,
@@ -181,7 +182,7 @@ router.post("/", async (req, res) => {
 
   const aptId = await generateAppointmentId();
 
-  // Resolve ledger from doctor → patient → default
+  // Resolve ledger from doctor → patient → designated Walk-in book → 1.
   let ledgerId = 1;
   if (doctorId) {
     const [d] = await db.select().from(doctorsTable).where(eq(doctorsTable.id, doctorId));
@@ -191,6 +192,11 @@ router.post("/", async (req, res) => {
     const [p] = await db.select().from(patientsTable).where(eq(patientsTable.id, patientId));
     if (p?.ledgerId) ledgerId = p.ledgerId;
   }
+  // The screen's doctor picker has an explicit "None" option, so a booking really
+  // can have no referring doctor — that is a walk-in, and the same case's order and
+  // bill already go to the Walk-in book. Gated on doctorId so a book-less doctor's
+  // referred booking stays in book 1, which is what book 1 now holds.
+  if (!doctorId && ledgerId === 1) ledgerId = await getWalkInLedgerId();
 
   const [apt] = await db
     .insert(appointmentsTable)

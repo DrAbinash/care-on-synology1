@@ -86,7 +86,7 @@ and that every cited path exists.
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:116` :: `rawKey.slice(0, 14)` :: derive — persists 14 characters of the live key as `key_prefix`
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:145` :: `keyHash` :: stamp-db — the overwrite that defeats a UI rotation
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:131` :: `keyHash` :: stamp-db — same, on the insert branch
-- `artifacts/api-server/src/index.ts:3063` :: `bootstrapHopeCareIntegration()` :: hook — runs on **every** production API start (skipped under `CARE_DEV_ISOLATED=1`; see the scope note below)
+- `artifacts/api-server/src/index.ts:3036` :: `bootstrapHopeCareIntegration()` :: hook — runs on **every** production API start (skipped under `CARE_DEV_ISOLATED=1`; see the scope note below)
 - `docker/api-entrypoint.sh:19` :: `bootstrap-hope-care-integration.mjs` :: hook — a second, pre-listen copy of the same stamp
 - `scripts/bootstrap-hope-care-integration.mjs:88` :: `HOPE_PARTNER_KEY` :: gate — the CLI form of the same rule
 - `docker-compose.yml:343` :: `HOPE_PARTNER_KEY` :: forward — without this line the container never sees the value

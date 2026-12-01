@@ -1515,45 +1515,18 @@ async function runStartupMigrations(): Promise<void> {
       )
       AND NOT EXISTS (SELECT 1 FROM ledgers WHERE is_walk_in = true);
 
-      -- Backfill historical walk-in records: move bills, orders, patients,
-      -- and appointments with no referring doctor into the Walk-in ledger.
-      -- All idempotent — moved rows are no longer on ledger_id=1.
-      UPDATE bills b
-         SET ledger_id = wl.id
-        FROM orders o, ledgers wl
-       WHERE o.id = b.order_id
-         AND b.ledger_id = 1
-         AND o.doctor_id IS NULL
-         AND wl.is_walk_in = true;
-
-      UPDATE orders o
-         SET ledger_id = wl.id
-        FROM ledgers wl
-       WHERE o.ledger_id = 1
-         AND o.doctor_id IS NULL
-         AND wl.is_walk_in = true;
-
-      UPDATE patients p
-         SET ledger_id = wl.id
-        FROM orders o, ledgers wl
-       WHERE p.id = o.patient_id
-         AND p.ledger_id = 1
-         AND o.doctor_id IS NULL
-         AND wl.is_walk_in = true;
-
-      -- Walk-in appointment ledger backfill: skip if orders.appointment_id does not exist yet
-      DO $$
-      BEGIN
-        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'orders' AND column_name = 'appointment_id') THEN
-          UPDATE appointments a
-             SET ledger_id = wl.id
-            FROM orders o, ledgers wl
-           WHERE a.id = o.appointment_id
-             AND a.ledger_id = 1
-             AND o.doctor_id IS NULL
-             AND wl.is_walk_in = true;
-        END IF;
-      END $$;
+      -- No historical rewrite follows. Until 2026-12-01 this block also moved every
+      -- book-1 bill, order, patient and appointment whose order had no referring
+      -- doctor into the walk-in book, on EVERY boot (runStartupMigrations holds an
+      -- advisory lock and runs on each care-api start, so every restart and every
+      -- deploy re-ran it). Two consequences made it a defect rather than a feature:
+      -- a newly created Walk-in book could never be empty, and a mis-flagged book
+      -- silently relocated accounting rows at restart with no audit row. New work
+      -- separates where it is created instead — POST /api/orders stamps the walk-in
+      -- book on a referral-less order — and rows already booked stay put, which is
+      -- what makes a per-book total auditable against last month's printout.
+      -- Pinned by src/lib/walkInBookBootSql.test.ts; do not re-add an UPDATE over
+      -- bills / orders / patients / appointments here.
 
       -- ── Enterprise Radiology Phase 1 ──
       ALTER TABLE radiology_studies ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'routine';

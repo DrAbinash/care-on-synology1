@@ -50,7 +50,7 @@ export async function ensureDefaultLedger(): Promise<void> {
   if (existing) return;
   await db.execute(sql`
     INSERT INTO ledgers (id, name, is_default, created_at)
-    VALUES (1, 'Default / Walk-in', true, NOW())
+    VALUES (1, 'Doctors (No Separate Book)', true, NOW())
     ON CONFLICT (id) DO NOTHING
   `);
   await db.execute(sql`
