@@ -498,6 +498,56 @@ export default function OvernightAiSettings() {
   );
 }
 
+/** One row of the server's `nightVisionModelOptions` for the selected mode. */
+type NightModelOption = { model: string; displayName: string; isDefault: boolean };
+
+/**
+ * The cloud vision MODEL the night arm will name in its request. Presentational and
+ * exported so the render test can mount every branch of the helper sentence without
+ * a browser (this package renders proof with `renderToStaticMarkup`, which never
+ * runs effects — state hydrated from the wire cannot be reached any other way).
+ */
+export function NightVisionModelSelect(props: {
+  options: NightModelOption[];
+  stored: string;
+  onChange: (model: string) => void;
+}) {
+  // The send normalizes case at the storage boundary, so the listing check must
+  // not be stricter than the send: a padded or mis-cased id the server would
+  // honour must not be shown to the operator as off-list.
+  const stored = props.stored.trim().toLowerCase();
+  const offList = stored !== "" && !props.options.some((o) => o.model === stored);
+  return (
+    <div data-testid="night-vision-model">
+      <Label className="text-[11px]">Cloud vision model</Label>
+      <select
+        className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs"
+        value={props.stored}
+        onChange={(e) => props.onChange(e.target.value)}
+      >
+        <option value="">
+          Default ({props.options.find((o) => o.isDefault)?.model ?? "provider default"})
+        </option>
+        {offList ? (
+          <option value={stored}>{stored} (not vision-listed)</option>
+        ) : null}
+        {props.options.map((o) => (
+          <option key={o.model} value={o.model}>
+            {o.displayName}
+          </option>
+        ))}
+      </select>
+      <p className="text-[10px] text-muted-foreground">
+        {stored === ""
+          ? "On Default, the vendor model CARE picks for itself — for Qwen that is its text model, not the vision one. Choose the vision model explicitly for an image trial."
+          : offList
+            ? "Stored model is no longer listed as vision-capable. The night lane will refuse to send to it, so no patient image leaves until a listed model is chosen."
+            : `Patient images go to ${stored}. A model listed here is the only way this send is allowed.`}
+      </p>
+    </div>
+  );
+}
+
 function OvernightVisionOpsPanel() {
   const { toast } = useToast();
   const qc = useQueryClient();
@@ -537,6 +587,7 @@ function OvernightVisionOpsPanel() {
   const [visionCtx, setVisionCtx] = useState("current");
   const [safeMode, setSafeMode] = useState(false);
   const [nightVisionProvider, setNightVisionProvider] = useState<"local" | "deepseek" | "qwen" | "openai" | "ab">("local");
+  const [nightVisionModel, setNightVisionModel] = useState("");
   const [deepseekCloudVisionAllowed, setDeepseekCloudVisionAllowed] = useState(false);
   const [selectedJobIds, setSelectedJobIds] = useState("");
 
@@ -551,6 +602,7 @@ function OvernightVisionOpsPanel() {
       nvp === "deepseek" || nvp === "qwen" || nvp === "openai" || nvp === "ab" ? nvp : "local",
     );
     setDeepseekCloudVisionAllowed(Boolean((ops as { deepseekCloudVisionAllowed?: boolean }).deepseekCloudVisionAllowed));
+    setNightVisionModel(String((ops as { nightVisionModel?: string | null }).nightVisionModel ?? ""));
   }, [data, ops.paused, ops.imageCap, ops.visionCtx, ops.safeMode]);
 
   const parseJobIds = (): number[] =>
@@ -567,6 +619,7 @@ function OvernightVisionOpsPanel() {
         visionCtx: visionCtx as "current" | "4096" | "8192" | "16384",
         safeMode,
         nightVisionProvider,
+        nightVisionModel: nightVisionModel.trim() || null,
         deepseekCloudVisionAllowed,
         clearResourceStreak: !paused,
       }),
@@ -602,6 +655,14 @@ function OvernightVisionOpsPanel() {
     },
     onError: (e: Error) => toast({ title: "Recycle failed", description: e.message, variant: "destructive" }),
   });
+
+  // The models the server's own capability table credits with sight, for the mode
+  // selected here (the A/B arm resolves to its telemetry vendor, so it gets that
+  // vendor's rows). Nothing is typed: a model CARE would refuse to send patient
+  // images to must not be choosable on the screen that authorizes sending them.
+  const nightModelOptions = (
+    (data?.nightVisionModelOptions ?? {}) as Record<string, NightModelOption[]>
+  )[nightVisionProvider] ?? [];
 
   return (
     <div className="rounded-md border border-amber-200 bg-amber-50/40 dark:bg-amber-950/20 p-3 space-y-3" data-testid="overnight-vision-ops">
@@ -664,6 +725,13 @@ function OvernightVisionOpsPanel() {
           <option value="openai">OPENAI TRIAL</option>
           <option value="ab">A/B LOCAL + CLOUD TELEMETRY</option>
         </select>
+        {nightModelOptions.length > 0 ? (
+          <NightVisionModelSelect
+            options={nightModelOptions}
+            stored={nightVisionModel}
+            onChange={setNightVisionModel}
+          />
+        ) : null}
         <label className="flex items-center gap-2">
           <input
             type="checkbox"

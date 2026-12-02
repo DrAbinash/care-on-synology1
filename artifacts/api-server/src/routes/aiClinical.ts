@@ -164,10 +164,21 @@ aiClinicalRouter.get("/overnight-ops", async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const { getOvernightVisionInferenceOptions } = await import("../lib/ai/overnightVisionConfig");
   const { getOvernightQueueClassification } = await import("../lib/ai/overnightQueueClassification");
+  const { nightCloudModelOptions } = await import("../lib/ai/gatewayInferenceProvider");
   const c = await getOvernightQueueClassification();
   const vision = await getOvernightVisionInferenceOptions(true);
   res.json({
     ops: c.ops,
+    // Which model each night-vision mode may be pointed at, read from the same
+    // capability table the send itself consults. The Settings screen lists these
+    // instead of holding its own copy, so a model CARE would refuse to send to can
+    // never appear as a choice.
+    nightVisionModelOptions: Object.fromEntries(
+      (["local", "deepseek", "qwen", "openai", "ab"] as const).map((mode) => [
+        mode,
+        nightCloudModelOptions(mode),
+      ]),
+    ),
     effectivePolicy: {
       model: vision.policy.model,
       endpointUrl: vision.policy.endpointUrl,
@@ -215,6 +226,14 @@ aiClinicalRouter.put("/overnight-ops", async (req, res) => {
     visionCtx: z.enum(["current", "4096", "8192", "16384"]).optional(),
     safeMode: z.boolean().optional(),
     nightVisionProvider: z.enum(["local", "deepseek", "qwen", "openai", "ab"]).optional(),
+    /**
+     * Operator-chosen cloud vision model. `null` / "" clears it back to the
+     * capability table's default. Shape is enforced where it is stored
+     * (`normalizeNightVisionModel`), and vision-capability where it is used
+     * (`resolveNightCloudModel`), so a bad name costs a recorded refusal rather
+     * than a silently different vendor.
+     */
+    nightVisionModel: z.string().max(120).nullable().optional(),
     deepseekCloudVisionAllowed: z.boolean().optional(),
     /** Clear resource-fail streak when resuming. */
     clearResourceStreak: z.boolean().optional(),

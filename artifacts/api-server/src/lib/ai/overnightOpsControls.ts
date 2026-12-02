@@ -17,6 +17,28 @@ export type OvernightVisionCtx = "current" | "4096" | "8192" | "16384";
 /** Night vision cloud trial — LOCAL ONLY remains default. */
 export type NightVisionProviderMode = "local" | "deepseek" | "qwen" | "openai" | "ab";
 
+/**
+ * Longest model name the ops JSON will store. Vendor model ids in this repo's
+ * own capability table top out at 28 characters; 80 leaves room for a dated
+ * variant without letting the settings row become a place to paste prose.
+ */
+export const NIGHT_VISION_MODEL_MAX_LENGTH = 80;
+
+/**
+ * A model name is a vendor identifier that ends up in a request path, so it is
+ * length-bounded and restricted to model-name characters. Anything else — empty,
+ * padded prose, a string with a space where an endpoint belongs — normalizes to
+ * `null`, which means "the operator named nothing" and keeps the cloud arm
+ * byte-identical to the one running today.
+ */
+const NIGHT_VISION_MODEL_SHAPE = new RegExp(`^[a-z0-9][a-z0-9._:/-]{0,${NIGHT_VISION_MODEL_MAX_LENGTH - 1}}$`);
+
+export function normalizeNightVisionModel(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  return NIGHT_VISION_MODEL_SHAPE.test(v) ? v : null;
+}
+
 export interface OvernightOpsControls {
   /** When true, overnight drain + night-batch enqueue are paused. */
   paused: boolean;
@@ -32,6 +54,19 @@ export interface OvernightOpsControls {
    * local (default) | deepseek/qwen/openai (trial) | ab (local authoritative + cloud telemetry).
    */
   nightVisionProvider: NightVisionProviderMode;
+  /**
+   * Which cloud MODEL the night arm names in its request, chosen by the operator.
+   * `null` = nobody chose, so the capability table's vision default is used.
+   *
+   * It exists because that default is a row-order accident, not a decision:
+   * `defaultModelForProvider("qwen", true)` returns the first qwen row that
+   * claims vision, which is `qwen3.7-plus` — the composer TEXT model. A clinic
+   * that turns on the Qwen night trial today therefore sends patient films to a
+   * text model, and an unattended job has no way to say otherwise short of a
+   * deploy. With this field the vendor's actual vision model
+   * (`qwen3-vl-plus`) is selectable from Settings.
+   */
+  nightVisionModel: string | null;
   /** Explicit opt-in before any overnight/trial image may leave the LAN (all cloud vendors). */
   deepseekCloudVisionAllowed: boolean;
   /** Consecutive NEW overnight jobs that failed with the same resource code. */
@@ -64,6 +99,7 @@ export const DEFAULT_OVERNIGHT_OPS: OvernightOpsControls = {
   visionCtx: "current",
   safeMode: false,
   nightVisionProvider: "local",
+  nightVisionModel: null,
   deepseekCloudVisionAllowed: false,
   resourceFailStreak: 0,
   lastResourceFailCode: null,
@@ -154,6 +190,7 @@ export function parseOvernightOpsJson(raw: unknown): OvernightOpsControls {
     visionCtx: (VISION_CTX.has(visionCtx) ? visionCtx : "current") as OvernightVisionCtx,
     safeMode: obj.safeMode === true,
     nightVisionProvider,
+    nightVisionModel: normalizeNightVisionModel(obj.nightVisionModel),
     deepseekCloudVisionAllowed: obj.deepseekCloudVisionAllowed === true,
     resourceFailStreak: Math.max(0, Math.floor(Number(obj.resourceFailStreak) || 0)),
     lastResourceFailCode:
