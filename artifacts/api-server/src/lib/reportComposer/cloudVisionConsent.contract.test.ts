@@ -50,6 +50,17 @@ const h = vi.hoisted(() => ({
   resolvedError: null as string | null,
   /** What the mocked patient-identity resolver returns. */
   patientIdentifiers: null as Record<string, unknown> | null,
+  /**
+   * When set, the security-policy resolver answers with this instead of reading
+   * the (mocked, empty) settings rows. Null = the resolver's own fail-closed
+   * clinical default, which is what every pre-existing describe below runs under.
+   */
+  forcedPolicy: null as null | {
+    mode: "development" | "clinical";
+    cloudVisionAllowed: boolean;
+    requireAttestation: boolean;
+    strictAudit: boolean;
+  },
 }));
 
 const chatSpy = vi.hoisted(() => vi.fn());
@@ -146,6 +157,23 @@ vi.mock("../voiceReportComposer/runtimeConfig", () => ({
   }),
 }));
 
+// The adapter resolves the security mode itself (never from the request), so the
+// Development-mode describes force it here. Everything else in the module is the
+// real resolver, and null falls back to its fail-closed clinical answer.
+vi.mock("../ai/aiSecurityPolicy", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ai/aiSecurityPolicy")>();
+  return {
+    ...actual,
+    resolveAiSecurityPolicy: async () =>
+      h.forcedPolicy ?? {
+        mode: "clinical" as const,
+        cloudVisionAllowed: false,
+        requireAttestation: true,
+        strictAudit: true,
+      },
+  };
+});
+
 import sharp from "sharp";
 import { runReportComposer } from "./composeEngine";
 import { parseComposerSnapshot, type ComposerInputSnapshot } from "./types";
@@ -235,6 +263,7 @@ beforeEach(() => {
   chatSpy.mockReset();
   resolveImagesSpy.mockReset();
   h.globalSettings = null;
+  h.forcedPolicy = null;
   h.qwenEncryptedKey = "test-key";
   h.qwenEndpointUrl = "https://dashscope.example.com/compatible-mode/v1";
   h.qwenIsEnabled = true;
@@ -378,6 +407,74 @@ describe("R2/R6 — consented 4-image request reaches qwen3-vl-plus as a valid m
     expect(run.ok).toBe(false);
     expect(run.safeError).toBe("cloud_image_not_verifiable");
     expect(run.provenance?.degradedReason).toContain("patient");
+    expect(chatSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("Development mode — the owner's as-is ruling reaches the engine", () => {
+  it("sends the study that has NO resolvable patient, and records the send as not_verified", async () => {
+    // Same fixture as the clinical refusal above: no patient row, so the proof
+    // cannot be built. In Development mode the ruling says the pixels leave
+    // as-is — but the row must say they were never checked.
+    h.resolvedImages = await fourSyntheticImages();
+    h.patientIdentifiers = null;
+    h.forcedPolicy = {
+      mode: "development",
+      cloudVisionAllowed: true,
+      requireAttestation: false,
+      strictAudit: false,
+    };
+    chatSpy.mockResolvedValue({
+      ok: true,
+      text: DRAFT_JSON,
+      provider: "qwen",
+      model: "qwen3-vl-plus",
+      latencyMs: 180,
+      usage: { promptTokens: 2400, completionTokens: 420, totalTokens: 2820 },
+    });
+    const run = await runReportComposer({
+      kind: "FULL_REPORT",
+      snapshot: cloudSnapshot(),
+      ownership: OWNERSHIP,
+      cloudVisionAllowed: true,
+      requireAttestation: false,
+      consentAttestedPerRequest: true,
+    });
+    expect(run.ok).toBe(true);
+    const p = run.provenance;
+    expect(p?.executedLocality).toBe("cloud");
+    expect(p?.pixelPosture).toBe("not_verified");
+    expect(p?.imagesLoaded).toBe(4);
+
+    // As-is means as-is: what reaches the wire is the resolver's own bytes, not a
+    // re-encoded set. (The clinical path's gate re-encodes; proving identity here
+    // is what distinguishes "sent unchecked" from "sent after inspection".)
+    const sent = chatSpy.mock.calls[0][0] as {
+      images?: Array<{ mimeType: string; base64: string }>;
+      userPrompt?: string;
+    };
+    expect(sent.images).toHaveLength(4);
+    expect(sent.images?.[0]?.base64).toBe(h.resolvedImages[0].base64);
+  });
+
+  it("still refuses the send when the clinic has not opted into cloud vision at all", async () => {
+    h.resolvedImages = await fourSyntheticImages();
+    h.forcedPolicy = {
+      mode: "development",
+      cloudVisionAllowed: false,
+      requireAttestation: false,
+      strictAudit: false,
+    };
+    const run = await runReportComposer({
+      kind: "FULL_REPORT",
+      snapshot: cloudSnapshot(),
+      ownership: OWNERSHIP,
+      cloudVisionAllowed: false,
+      requireAttestation: false,
+      consentAttestedPerRequest: true,
+    });
+    expect(run.ok).toBe(false);
+    expect(run.safeError).toBe("cloud_vision_not_allowed");
     expect(chatSpy).not.toHaveBeenCalled();
   });
 });

@@ -37,6 +37,15 @@ describe("POST /vision-trial cloud-vision gate", () => {
     expect(source).toContain("const trialPolicy = await resolveAiSecurityPolicy();");
     expect(source).not.toMatch(/cloudVisionAllowed = true/);
   });
+
+  test("the trial's Development-mode relaxation comes from the policy, not the request", () => {
+    // The gate's as-is ruling must arrive through the same resolver that decides
+    // the opt-in — a `developmentMode: true` written by hand, or one derived from
+    // the request body, would make the strictest mode a decoration.
+    expect(handlerCode).toContain("developmentMode: trialPolicy.mode === \"development\"");
+    expect(handlerCode).not.toMatch(/developmentMode:\s*true/);
+    expect(handlerCode).not.toMatch(/developmentMode:\s*body\./);
+  });
 });
 
 // The picture-set rule is executed, not grepped — see

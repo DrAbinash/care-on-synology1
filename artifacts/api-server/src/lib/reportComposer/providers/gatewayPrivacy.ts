@@ -66,6 +66,18 @@ export type GatewayPrivacyInput = {
    * default is deny, and the local arm never needs it because nothing egresses.
    */
   pixelProof?: PixelEgressProof | null;
+  /**
+   * The clinic is in Development security mode (`aiSecurityMode === "development"`,
+   * resolved by `resolveAiSecurityPolicy()` — never by the request). The owner has
+   * ruled that in that mode PHI may leave as-is so the cloud trial can be judged on
+   * real studies without standing up the on-premises OCR read first: pixels go
+   * without a proof, text goes without scrubbing, and BOTH carry honest postures
+   * (`not_verified`, `identifiers_sent_as_is`) so no row can describe an as-is send
+   * as a checked one. Every other refusal — permission, raw DICOM, MIME, provider
+   * classification, locality — is unchanged in both modes, and this flag is never
+   * derivable from the request body.
+   */
+  developmentMode?: boolean;
 };
 
 /**
@@ -77,8 +89,16 @@ export type GatewayPrivacyInput = {
  *                             so this means "not detected", never "verified absent".
  *  - `identifiers_redacted` — identifiers were found, the clinic opted into
  *                             redaction, and a re-scan of the replacement came back clean.
+ *  - `identifiers_sent_as_is` — identifiers were found and NOT rewritten: the clinic
+ *                             is in Development mode and its owner has ruled the as-is
+ *                             send acceptable. The label exists so no audit row can
+ *                             dress this up as `clean_undetected`.
  */
-export type CloudTextPosture = "not_applicable" | "clean_undetected" | "identifiers_redacted";
+export type CloudTextPosture =
+  | "not_applicable"
+  | "clean_undetected"
+  | "identifiers_redacted"
+  | "identifiers_sent_as_is";
 
 /**
  * Pixel postures this gate can honestly claim.
@@ -219,7 +239,13 @@ export async function assertGatewayPrivacy(
   //  - omitted entirely               → the default is deny, not "unverified ok";
   //  - a clean proof for other bytes  → the sent images are the proof's images;
   //  - a proof covering fewer images  → the count must match exactly.
-  if (hasImages) {
+  //
+  // Development mode is the one owner-ruled exception: the as-is send is the
+  // point of the trial, and its posture stays `not_verified` (below) so the
+  // record says what actually happened. It cannot be switched on by the request —
+  // only `resolveAiSecurityPolicy()` decides it — and the permission, DICOM and
+  // MIME refusals above apply in that mode too.
+  if (hasImages && input.developmentMode !== true) {
     const proof = input.pixelProof ?? null;
     if (!proof || proof.posture !== "clean") {
       return {
@@ -245,7 +271,13 @@ export async function assertGatewayPrivacy(
   let outUser = userPrompt;
   let textPosture: CloudTextPosture = "clean_undetected";
 
-  if (categories.length > 0) {
+  if (categories.length > 0 && input.developmentMode === true) {
+    // Development mode: the identifiers leave exactly as written, labelled for
+    // what they are. No scrub, no opt-in demand, no UNRESOLVABLE refusal — the
+    // owner's ruling covers unresolved names too. The categories are still
+    // detected and returned, so the row and the audit can show what went.
+    textPosture = "identifiers_sent_as_is";
+  } else if (categories.length > 0) {
     if (!(await cloudTextPhiAllowed())) {
       return {
         ok: false,
@@ -284,6 +316,8 @@ export async function assertGatewayPrivacy(
 
   // The image set that actually leaves is the set that was checked. Substituting
   // the caller's original bytes here would verify one thing and send another.
+  // Development mode is the exception on purpose: with no proof demanded, the
+  // caller's bytes go exactly as they came — that IS the as-is ruling.
   const approvedProof = hasImages ? input.pixelProof ?? null : null;
   const egressImages: ComposerProviderImage[] = approvedProof
     ? approvedProof.images.map((i) => ({
@@ -301,8 +335,9 @@ export async function assertGatewayPrivacy(
     userPrompt: outUser,
     phiCategories: categories,
     textPosture,
-    // Honest only now that something looked. Without pixels there is nothing to
-    // claim, and an absent proof could not have reached this line.
+    // Honest in both modes: with a proof, the re-encoded set the gate inspected;
+    // without one (text-only, or Development mode's as-is send), `not_verified` —
+    // which is exactly the posture that names an unverifiable cloud send.
     pixelPosture: approvedProof ? "verified_clean" : "not_verified",
     burnedInPhiFlags,
     rawDicomExcluded: true,

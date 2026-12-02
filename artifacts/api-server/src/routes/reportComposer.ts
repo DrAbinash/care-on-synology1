@@ -868,6 +868,10 @@ reportComposerRouter.post("/vision-trial", async (req, res): Promise<void> => {
   // wider door — it is the same door, read once.
   const trialPolicy = await resolveAiSecurityPolicy();
   const cloudVisionAllowed = trialPolicy.cloudVisionAllowed;
+  // The trial gets the same Development-mode relaxation the composer's send path
+  // resolves for itself: when the clinic's security mode is `development`, the
+  // shared gate lets the trial's pixels and text leave as-is (honest postures
+  // kept). Same resolver, so the request body cannot grant it.
 
   // The picture set is validated as a whole, and a set that breaks a rule is refused rather
   // than trimmed. The old code mapped, filtered and then `.slice(0, 6)`, so eight selected
@@ -894,6 +898,7 @@ reportComposerRouter.post("/vision-trial", async (req, res): Promise<void> => {
     clinicalPrompt: typeof body.clinicalPrompt === "string" ? body.clinicalPrompt : undefined,
     confirmCloudVisionTrial,
     cloudVisionAllowed,
+    developmentMode: trialPolicy.mode === "development",
     runLocal: body.runLocal !== false,
     runDeepSeek: body.runDeepSeek !== false,
   });

@@ -128,9 +128,12 @@ export type ComposerProviderResult =
       usage?: ComposerProviderUsage;
       /**
        * Present on image-bearing cloud sends: the pixel posture the privacy gate
-       * established for the bytes that left. Absent on text-only and local runs.
+       * established for the bytes that left. `verified_clean` when the
+       * de-identification gate proved the set; `not_verified` on a Development-mode
+       * as-is send, so the row cannot dress it up as checked. Absent on text-only
+       * and local runs.
        */
-      pixelPosture?: "verified_clean";
+      pixelPosture?: "verified_clean" | "not_verified";
     }
   | {
       ok: false;

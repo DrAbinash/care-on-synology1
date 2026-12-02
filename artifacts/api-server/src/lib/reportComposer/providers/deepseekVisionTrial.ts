@@ -91,6 +91,8 @@ export async function runDeepSeekVisionAbTrial(opts: {
   clinicalPrompt?: string;
   confirmCloudVisionTrial: boolean;
   cloudVisionAllowed: boolean;
+  /** Resolved by the route from `resolveAiSecurityPolicy()` — never by the request. */
+  developmentMode: boolean;
   runLocal: boolean;
   runDeepSeek: boolean;
 }): Promise<{
@@ -141,7 +143,9 @@ export async function runDeepSeekVisionAbTrial(opts: {
 
   // The same gate the production composer uses. The cloud arm is refused here
   // as well as inside the adapter, so this trial cannot become the back door
-  // that the policy gate was built to close.
+  // that the policy gate was built to close. Development mode is forwarded so
+  // the owner's as-is ruling reaches the trial screen too — the refusals that
+  // remain (confirm, opt-in, DICOM, MIME) are unchanged.
   const gate = await assertGatewayPrivacy({
     provider: "deepseek",
     systemPrompt: VISION_TRIAL_SYSTEM,
@@ -149,6 +153,7 @@ export async function runDeepSeekVisionAbTrial(opts: {
     images,
     filenames: images.map((i) => i.filename),
     cloudVisionAllowed: cloudArmAllowed,
+    developmentMode: opts.developmentMode === true,
   });
 
   const deepSeekCfg = await resolveCloudComposerConfig("deepseek");
