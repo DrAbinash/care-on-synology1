@@ -1537,15 +1537,18 @@ maybe("interactive image egress — real routes, real gate, stored settings (HTT
     expect(cloudCalls()).toHaveLength(0);
   });
 
-  // ── THE COMPOSER'S STRICTER DOOR, MEASURED UNTOUCHED ───────────────────────
+  // ── THE COMPOSER'S STRICTER DOOR, MODE-GOVERNED ────────────────────────────
   //
   // `POST /api/radiology/report-composer/vision-trial` is judged by a different gate —
-  // `assertGatewayPrivacy` — which in addition to everything above demands a
-  // `PixelEgressProof`, the record of an on-premises raster inspection. No caller on
-  // this server produces one (`imageDeidentification.ts` is written, tested, and
-  // connected to nobody), so that path stays refused in both modes and PR-A2B does
-  // not change it. These four cases are the measurement of that claim, including the
-  // one way a "fix" could have been faked: satisfying the door from the request body.
+  // `assertGatewayPrivacy` — which on top of everything above demanded a
+  // `PixelEgressProof`, the record of an on-premises raster inspection, in BOTH
+  // security modes. The owner has since ruled the pilot's exception (2026-11-28:
+  // "accept sending as-is?--yes … relax the phi in trial"): in DEVELOPMENT mode the
+  // proof door yields and the cloud arm runs on the pixels as-is, with the row
+  // honestly reading `not_verified` — while CLINICAL mode keeps the refusal. What no
+  // mode permits is upgrading the posture from outside the process: a proof carries
+  // the bytes it checked, so one pasted into the request body is inert, and these
+  // cases measure that it never turns the row into `verified_clean`.
 
   const trial = (body: Record<string, unknown>) =>
     request(app)
@@ -1560,18 +1563,25 @@ maybe("interactive image egress — real routes, real gate, stored settings (HTT
         ...body,
       });
 
-  it("TEST 13 — Development mode does not open the Composer's proof door", async () => {
+  it("TEST 13 — Development mode sends the pixels as-is, honestly labelled", async () => {
     await setGlobal({ aiSecurityMode: "development" });
     await saveOvernightOpsControls({ deepseekCloudVisionAllowed: true });
 
     const res = await trial({ confirmCloudVisionTrial: true });
     expect(res.status, `body: ${res.text.slice(0, 400)}`).toBe(200);
-    expect(res.body?.deepseek?.ok).toBe(false);
-    expect(res.body?.deepseek?.safeError).toBe("cloud_image_not_verified");
+    // The owner's ruled pilot: in Development security mode the proof door yields
+    // and the cloud arm runs. The send is measured on the wire — the stub received
+    // the request carrying the image.
+    expect(res.body?.deepseek?.ok).toBe(true);
+    expect(cloudCalls().some((c) => c.images === 1)).toBe(true);
+    // …and the posture row admits the pixels were never inspected. Asserting a
+    // refusal here would make the label a lie; this is the arm that keeps it honest.
+    expect(res.body?.privacy?.pixelIdentifiers).toBe("not_verified");
+    expect(res.body?.privacy?.textIdentifiers).toBe("clean_undetected");
     expect(res.body?.writesClinicalReport).toBe(false);
   });
 
-  it("TEST 13b — a proof object in the request body is not a proof", async () => {
+  it("TEST 13b — a proof object in the request body changes nothing, and the row stays unchecked", async () => {
     await setGlobal({ aiSecurityMode: "development" });
     await saveOvernightOpsControls({ deepseekCloudVisionAllowed: true });
 
@@ -1579,11 +1589,15 @@ maybe("interactive image egress — real routes, real gate, stored settings (HTT
       confirmCloudVisionTrial: true,
       // Exactly the shape `PixelEgressProof` has, and exactly what the gate will not
       // accept from outside the process: a proof carries the bytes it checked, so it
-      // can only come from the thing that checked them.
+      // can only come from the thing that checked them. Development mode does not
+      // demand one — which must also mean nobody can SUPPLY one, or the body could
+      // dress an unchecked send up as a verified one.
       pixelProof: { posture: "clean", images: [{ base64: JPEG.toString("base64"), mimeType: "image/jpeg" }] },
     });
-    expect(res.body?.deepseek?.ok).toBe(false);
-    expect(res.body?.deepseek?.safeError).toBe("cloud_image_not_verified");
+    expect(res.body?.deepseek?.ok).toBe(true);
+    // The body never upgrades the posture: the row reads `not_verified`, never
+    // `verified_clean`, no matter what the request carries.
+    expect(res.body?.privacy?.pixelIdentifiers).toBe("not_verified");
   });
 
   it("TEST 13c — the trial's stored opt-in is the authority, not the body's", async () => {

@@ -66,10 +66,11 @@ export function __setComposerCloudVisionDepsForTests(
 /**
  * Produce the pixel egress proof for the EXACT bytes about to be sent.
  *
- * This is the wiring `assertGatewayPrivacy` always demanded and no caller ever
- * provided: the gate refuses pixels unless a `PixelEgressProof` accompanies
- * them, and until now every composer cloud send was refused with
- * `cloud_image_not_verified` whatever the clinic had configured. The proof is
+ * This is the wiring `assertGatewayPrivacy` demanded and every composer cloud send
+ * went through: the gate refuses pixels unless a `PixelEgressProof` accompanies
+ * them — the one exception being the owner-ruled Development security mode, where
+ * the caller skips this builder and sends as-is, and the posture row honestly reads
+ * `not_verified` (Clinical mode keeps the demand). The proof is
  * built here — inside the adapter, from the request's own images — rather than
  * accepted from the caller, so no future call site can forget it, forge it, or
  * verify one set of bytes and send another.
