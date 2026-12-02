@@ -87,6 +87,7 @@ export function startCronScheduler() {
   scheduleSessionIdleSweep();
   scheduleAuditLogPurge();
   schedulePacsPullerWatchdog();
+  scheduleArrivalWatch();
   scheduleWhatsappReminders();
   scheduleWhatsAppOutboxDispatch();
   scheduleRecall();
@@ -2423,6 +2424,32 @@ function schedulePacsPullerWatchdog() {
     }
   });
   console.log("[cron] PACS puller stall watchdog started (checks every 10 minutes)");
+}
+
+// The puller watchdog above covers *our* agent. It cannot see a console that has
+// left the network: Orthanc stays up, the intake cursor keeps advancing, and the
+// only trace is that a modality's bookings stop turning into studies. That is what
+// happened to the GE Voluson on 2026-12-02 between 11:10 and 13:22 IST while CT,
+// MRI and X-ray kept landing normally. Every 5 minutes this asks, per modality,
+// whether an appointment slot has gone past the grace window with no film behind
+// it — and reports one episode, closing it when a study lands. A pile-up has to be
+// involved, because CR and CT idle for hours between films on an ordinary day. See
+// lib/pacs/arrivalWatch.ts for the kill switch and the two settings.
+function scheduleArrivalWatch() {
+  cron.schedule("*/5 * * * *", async () => {
+    try {
+      const { runArrivalWatchIfDue } = await import("./lib/pacs/arrivalWatch");
+      const result = await runArrivalWatchIfDue();
+      if (result.ran && (result.alerts.length || result.recoveries.length)) {
+        console.warn(
+          `[cron] arrival watch: silent=[${result.alerts.join(", ")}] recovered=[${result.recoveries.join(", ")}]`,
+        );
+      }
+    } catch (err) {
+      console.error("[cron] arrival watch failed:", err);
+    }
+  });
+  console.log("[cron] Modality arrival watch started (every 5 min; pacs_settings arrival_watch_grace_minutes, arrival_watch_min_stuck, arrival_watch_enabled)");
 }
 
 async function checkPacsPullerStall() {
