@@ -28,6 +28,7 @@ import type {
 import { modelCapabilities } from "./modelRegistry";
 import { assertGatewayPrivacy, type PixelEgressProof } from "./gatewayPrivacy";
 import { resolveCloudComposerConfig, type CloudComposerProvider } from "./cloudComposerConfig";
+import { resolveAiSecurityPolicy } from "../../ai/aiSecurityPolicy";
 import {
   deidentifyImagesForCloudEgress,
   type PatientIdentifiers,
@@ -65,10 +66,11 @@ export function __setComposerCloudVisionDepsForTests(
 /**
  * Produce the pixel egress proof for the EXACT bytes about to be sent.
  *
- * This is the wiring `assertGatewayPrivacy` always demanded and no caller ever
- * provided: the gate refuses pixels unless a `PixelEgressProof` accompanies
- * them, and until now every composer cloud send was refused with
- * `cloud_image_not_verified` whatever the clinic had configured. The proof is
+ * This is the wiring `assertGatewayPrivacy` demanded and every composer cloud send
+ * went through: the gate refuses pixels unless a `PixelEgressProof` accompanies
+ * them — the one exception being the owner-ruled Development security mode, where
+ * the caller skips this builder and sends as-is, and the posture row honestly reads
+ * `not_verified` (Clinical mode keeps the demand). The proof is
  * built here — inside the adapter, from the request's own images — rather than
  * accepted from the caller, so no future call site can forget it, forge it, or
  * verify one set of bytes and send another.
@@ -203,8 +205,16 @@ async function composeViaSharedTransport(
   // built when the flag says pixels may leave at all — a request without
   // `cloudVisionAllowed` is refused by the gate below without spending an
   // on-premises OCR pass on images that are going nowhere.
+  //
+  // The security mode is read HERE, once per send, from the same resolver every
+  // other cloud path asks — never from the request, which could grant itself the
+  // relaxation. In Development mode the owner's as-is ruling applies: the proof
+  // (and the local OCR pass it needs) is skipped, the gate is told the mode, and
+  // the send it permits is recorded as `not_verified`, never as checked.
+  const securityPolicy = await resolveAiSecurityPolicy();
+  const developmentMode = securityPolicy.mode === "development";
   let pixelProof: PixelEgressProof | null = null;
-  if (imageCount > 0 && request.cloudVisionAllowed === true) {
+  if (imageCount > 0 && request.cloudVisionAllowed === true && !developmentMode) {
     const proofResult = await buildPixelEgressProof(provider, request.images ?? [], request.patientIdentifiers);
     if (!proofResult.ok) {
       return failed(provider, model, proofResult.safeError, proofResult.detail);
@@ -219,6 +229,7 @@ async function composeViaSharedTransport(
     images: request.images,
     cloudVisionAllowed: request.cloudVisionAllowed === true,
     pixelProof,
+    developmentMode,
   });
   if (!privacy.ok) {
     return failed(provider, model, privacy.safeError, privacy.detail);
@@ -291,8 +302,11 @@ async function composeViaSharedTransport(
     usage,
     // The posture the gate established for the pixels that left; the engine
     // records it in the job's provenance so "were these images checked?" is
-    // answerable from the row.
-    ...(imageCount > 0 && pixelProof ? { pixelPosture: "verified_clean" as const } : {}),
+    // answerable from the row. A Development-mode send carries no proof and is
+    // recorded `not_verified` — an as-is send must not read as a checked one.
+    ...(imageCount > 0
+      ? { pixelPosture: pixelProof ? ("verified_clean" as const) : ("not_verified" as const) }
+      : {}),
   };
 }
 

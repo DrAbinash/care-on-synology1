@@ -30,6 +30,7 @@ import { resolveSelectedKeyImagesForCompose } from "./resolveSelectedKeyImages";
 import type { SkippedComposeImage } from "./resolveSelectedKeyImages";
 import { assertVisionCapableModel, suggestVisionCapableLocalModels } from "./visionCapability";
 import { resolvePatientIdentifiersForEgress } from "../ai/resolvePatientIdentifiers";
+import { resolveAiSecurityPolicy } from "../ai/aiSecurityPolicy";
 import type { PatientIdentifiers } from "../ai/imageDeidentification";
 import {
   planComposerVisionContext,
@@ -804,38 +805,46 @@ export async function runReportComposer(opts: {
     // benefit of the doubt.
     let egressIdentifiers: PatientIdentifiers | null = null;
     if (isCloud) {
-      // Fail closed on a settings/patient read that itself fails: a database
-      // outage must refuse the cloud image send, not crash the worker and leave
-      // the job COMPOSING for the reaper to bury.
-      let identityForEgress: Awaited<ReturnType<typeof resolvePatientIdentifiersForEgress>>;
-      try {
-        identityForEgress = await resolvePatientIdentifiersForEgress({
-          patientId: ownership.patientId ?? null,
-          worklistId: ownership.worklistId ?? null,
-        });
-      } catch {
-        identityForEgress = {
-          ok: false,
-          reason: "the patient record could not be read, so image identifiers could not be checked",
-        };
+      // Development mode is the owner's as-is ruling: an unresolvable patient no
+      // longer refuses the send — the pixels leave unchecked and the adapter's
+      // `not_verified` answer lands in the row below. Resolved HERE (not threaded
+      // from the caller) so no queue, route or cron entry point can forget it;
+      // Clinical keeps the refusal and the proof the adapter builds.
+      const developmentMode = (await resolveAiSecurityPolicy()).mode === "development";
+      if (!developmentMode) {
+        // Fail closed on a settings/patient read that itself fails: a database
+        // outage must refuse the cloud image send, not crash the worker and leave
+        // the job COMPOSING for the reaper to bury.
+        let identityForEgress: Awaited<ReturnType<typeof resolvePatientIdentifiersForEgress>>;
+        try {
+          identityForEgress = await resolvePatientIdentifiersForEgress({
+            patientId: ownership.patientId ?? null,
+            worklistId: ownership.worklistId ?? null,
+          });
+        } catch {
+          identityForEgress = {
+            ok: false,
+            reason: "the patient record could not be read, so image identifiers could not be checked",
+          };
+        }
+        if (!identityForEgress.ok) {
+          return {
+            ok: false,
+            safeError: "cloud_image_not_verifiable",
+            latencyMs: Date.now() - started,
+            provenance: {
+              ...baseProvenance,
+              model: visionModel,
+              provider: providerName,
+              imagesLoaded: resolved.images.length,
+              imageSourceTypes,
+              degradedReason:
+                `${identityForEgress.reason} Cloud image transmission was blocked — nothing was sent.`,
+            },
+          };
+        }
+        egressIdentifiers = identityForEgress.identifiers;
       }
-      if (!identityForEgress.ok) {
-        return {
-          ok: false,
-          safeError: "cloud_image_not_verifiable",
-          latencyMs: Date.now() - started,
-          provenance: {
-            ...baseProvenance,
-            model: visionModel,
-            provider: providerName,
-            imagesLoaded: resolved.images.length,
-            imageSourceTypes,
-            degradedReason:
-              `${identityForEgress.reason} Cloud image transmission was blocked — nothing was sent.`,
-          },
-        };
-      }
-      egressIdentifiers = identityForEgress.identifiers;
     }
 
     if (isOllama) {
@@ -1005,12 +1014,15 @@ export async function runReportComposer(opts: {
           : primary.execution === "LOCAL" ? "local"
             : null,
       resolvedEndpoint: (isLocalOpenAi ? localEndpoint : runtime.endpoint) ?? null,
-      // What the privacy gate established about the pixels that left. Only a
-      // verified-clean cloud send reaches here, so the value is either the proof
-      // or the honest local/text answer.
+      // What the privacy gate established about the pixels that left, as the
+      // adapter itself answered it: `verified_clean` on a proven set, and now
+      // also `not_verified` on a Development-mode as-is cloud send — recorded
+      // rather than nulled, so the row says the send was unchecked. Text-only
+      // cloud runs still carry null (no pixel question was asked), and the
+      // local arm stays `not_verified`.
       pixelPosture:
-        primary.ok && primary.pixelPosture === "verified_clean"
-          ? "verified_clean"
+        primary.ok && primary.pixelPosture != null
+          ? primary.pixelPosture
           : isCloud
             ? null
             : "not_verified",
