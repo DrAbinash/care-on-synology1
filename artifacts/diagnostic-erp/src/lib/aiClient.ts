@@ -169,6 +169,8 @@ export const aiClient = {
   getOvernightOps: () => api.get<{
     ops: Record<string, unknown>;
     effectivePolicy: Record<string, unknown>;
+    /** Vision-capable cloud models per night-vision mode, from the server's own capability table. */
+    nightVisionModelOptions?: Record<string, Array<{ model: string; displayName: string; isDefault: boolean }>>;
     backlogNote?: string;
     legacyBacklog?: {
       held: boolean;
@@ -188,6 +190,7 @@ export const aiClient = {
     clearResourceStreak?: boolean;
     legacyBacklogHold?: true;
     nightVisionProvider?: "local" | "deepseek" | "qwen" | "openai" | "ab";
+    nightVisionModel?: string | null;
     deepseekCloudVisionAllowed?: boolean;
   }) => api.put<{ ok: boolean; ops: Record<string, unknown> }>(`/api/ai/overnight-ops`, body),
   legacyBacklogAction: (body:

@@ -1,9 +1,14 @@
 import { describe, it, expect } from "vitest";
+import type { OvernightOpsControls } from "./overnightOpsControls";
 import {
   DEFAULT_OVERNIGHT_OPS,
+  NIGHT_VISION_MODEL_MAX_LENGTH,
+  mergeOvernightOpsPatch,
+  normalizeNightVisionModel,
   parseOvernightOpsJson,
   recordOvernightResourceFailure,
   recordOvernightResourceSuccess,
+  resourceStreakPatchFromOps,
   resolveOvernightImageCap,
   resolveOvernightNumCtx,
 } from "./overnightOpsControls";
@@ -23,6 +28,8 @@ describe("overnightOpsControls", () => {
     expect(DEFAULT_OVERNIGHT_OPS.safeMode).toBe(false);
     expect(DEFAULT_OVERNIGHT_OPS.legacyBacklogHold).toBe(false);
     expect(DEFAULT_OVERNIGHT_OPS.legacyHoldBefore).toBeNull();
+    // null, not a vendor default: an unconfigured clinic keeps the behaviour it has.
+    expect(DEFAULT_OVERNIGHT_OPS.nightVisionModel).toBeNull();
   });
 
   it("visionCtx=current does not force 16384", () => {
@@ -66,6 +73,72 @@ describe("overnightOpsControls", () => {
   it("parses ops json safely", () => {
     expect(parseOvernightOpsJson('{"imageCap":"4","safeMode":true}').imageCap).toBe("4");
     expect(parseOvernightOpsJson("not-json").imageCap).toBe("auto");
+  });
+});
+
+/**
+ * `nightVisionModel` is the operator's chosen cloud vision model. The field is
+ * read at the storage boundary, so a settings row that carries prose, an
+ * over-length paste, or an old JSON without the key must all normalize to the
+ * same thing: "nobody chose". Anything else would decide which vendor model
+ * sees a patient's films.
+ */
+describe("nightVisionModel normalization at the ops boundary", () => {
+  it("keeps a well-formed vendor model id", () => {
+    expect(normalizeNightVisionModel("qwen3-vl-plus")).toBe("qwen3-vl-plus");
+    expect(parseOvernightOpsJson('{"nightVisionModel":"qwen3-vl-plus"}').nightVisionModel).toBe(
+      "qwen3-vl-plus",
+    );
+  });
+
+  it("normalizes case and padding, because a select can round-trip through a label", () => {
+    expect(normalizeNightVisionModel("  Qwen3-VL-Plus ")).toBe("qwen3-vl-plus");
+  });
+
+  it("refuses prose, paths, quotes and an over-length paste rather than storing them", () => {
+    const rejected = [
+      "gpt-4o; also send the findings",
+      "../../etc/passwd",
+      "model'--",
+      "-qwen3-vl-plus",
+      "x".repeat(NIGHT_VISION_MODEL_MAX_LENGTH + 1),
+      "",
+      "   ",
+      null,
+      undefined,
+      42,
+      { model: "qwen3-vl-plus" },
+      ["qwen3-vl-plus"],
+    ];
+    for (const raw of rejected) {
+      expect(normalizeNightVisionModel(raw), String(raw)).toBeNull();
+    }
+    // A malformed JSON string is a fail-safe hold, not a stored model.
+    expect(parseOvernightOpsJson("not-json").nightVisionModel).toBeNull();
+  });
+
+  it("accepts the ids its own capability table ships, so Settings cannot offer an unloadable choice", () => {
+    for (const model of ["qwen3-vl-plus", "qwen3.7-plus", "deepseek-v4-flash-vision-exp", "gpt-4o"]) {
+      expect(normalizeNightVisionModel(model)).toBe(model);
+    }
+  });
+
+  it("survives an unrelated resource-streak save, which is the write that runs every night", () => {
+    let ops: OvernightOpsControls = { ...DEFAULT_OVERNIGHT_OPS, nightVisionModel: "qwen3-vl-plus" };
+    for (let i = 0; i < 3; i++) ops = recordOvernightResourceFailure(ops, "GPU_OUT_OF_MEMORY", 3);
+    const next = mergeOvernightOpsPatch(ops, resourceStreakPatchFromOps(ops), "overnight-worker");
+    expect(next.nightVisionModel).toBe("qwen3-vl-plus");
+    expect(next.paused).toBe(true);
+  });
+
+  it("honours an explicit null, so clearing the choice reaches the row", () => {
+    const stored = { ...DEFAULT_OVERNIGHT_OPS, nightVisionModel: "qwen3-vl-plus" };
+    const cleared = mergeOvernightOpsPatch(stored, { nightVisionModel: null }, "admin");
+    expect(cleared.nightVisionModel).toBeNull();
+    // And a patch that omits the key leaves it alone (undefined = not sent).
+    expect(mergeOvernightOpsPatch(stored, { safeMode: true }, "admin").nightVisionModel).toBe(
+      "qwen3-vl-plus",
+    );
   });
 });
 

@@ -7,9 +7,10 @@
  * Cloud overnight (Qwen/DeepSeek/OpenAI) is EXPERIMENTAL and opt-in only.
  * DEFAULT remains local Ollama / qwen3-vl:8b. No DeepSeek side-door imports.
  */
-import { requestStructuredReport, defaultModelForProvider, PROVISIONAL_REPORT_JSON_SCHEMA } from "@workspace/ai-providers";
+import { requestStructuredReport, defaultModelForProvider, listBuiltinModels, modelSupportsVision, PROVISIONAL_REPORT_JSON_SCHEMA } from "@workspace/ai-providers";
 import type { ShadowInferenceProvider, ShadowInferenceInput, ShadowInferenceOutput } from "./shadowInference";
 import { getOvernightVisionInferenceOptions } from "./overnightVisionConfig";
+import { normalizeNightVisionModel } from "./overnightOpsControls";
 import { classifyOvernightProviderFailure } from "./productionVisionPolicy";
 import { recordImageSendAudit } from "./imageSendAudit";
 import { resolveAiAuditOutcome } from "./aiAuditOutcome";
@@ -88,6 +89,82 @@ function resolveNightCloudProvider(mode: NightMode): "deepseek" | "qwen" | "open
   return null;
 }
 
+export { resolveNightCloudProvider };
+
+/**
+ * The models the Night Vision Provider setting may be paired with, per mode.
+ *
+ * Built from the capability table rather than typed into the Settings screen: the
+ * repo has already been bitten by a second copy of a model list disagreeing with
+ * the first, and here the list decides which vendor an MRI's frames go to. `ab`
+ * resolves to DeepSeek (the telemetry arm's vendor), so it gets that provider's
+ * rows — the panel must not offer a model the arm will never call.
+ */
+export function nightCloudModelOptions(
+  mode: NightMode,
+): Array<{ model: string; displayName: string; isDefault: boolean }> {
+  const provider = resolveNightCloudProvider(mode);
+  if (!provider) return [];
+  const visionDefault = defaultModelForProvider(provider, true);
+  return listBuiltinModels({ provider, vision: true }).map((row) => ({
+    model: row.model,
+    displayName: row.displayName,
+    isDefault: row.model === visionDefault,
+  }));
+}
+
+/**
+ * Which cloud MODEL the night arm is allowed to put a patient's frames in front
+ * of.
+ *
+ * Two different answers, deliberately kept apart:
+ *  - `source: "default"` — the operator named nothing, so the capability table's
+ *    first vision row for the provider is used. That is today's behaviour, and it
+ *    is why this function exists: for qwen the "vision default" is
+ *    `qwen3.7-plus`, the composer text model, chosen by row order rather than by
+ *    anyone who wanted a vision draft.
+ *  - `source: "operator"` — a name from Settings, honoured only if CARE's own
+ *    capability table says that model can see.
+ *
+ * When the named model fails that check the answer is a refusal, not a
+ * substitution. Sending to a different vendor model than the one the operator
+ * chose would move patient images to an endpoint nobody authorized, and the audit
+ * row would then name a model that was never in the settings screen. The refusal
+ * is what gets recorded instead.
+ */
+export function resolveNightCloudModel(opts: {
+  provider: "deepseek" | "qwen" | "openai";
+  requested: unknown;
+}): {
+  model: string | null;
+  source: "default" | "operator";
+  requested: string | null;
+  refusal: string | null;
+} {
+  const requested = normalizeNightVisionModel(opts.requested);
+  if (!requested) {
+    return {
+      model:
+        defaultModelForProvider(opts.provider, true)
+        || (opts.provider === "deepseek" ? "deepseek-v4-flash-vision-exp" : "qwen3.7-plus"),
+      source: "default",
+      requested: null,
+      refusal: null,
+    };
+  }
+  if (!modelSupportsVision(opts.provider, requested)) {
+    return {
+      model: null,
+      source: "operator",
+      requested,
+      refusal:
+        `${requested} is not recorded as vision-capable for ${opts.provider}, so CARE will not`
+        + " send patient images to it. Pick a model the provider can read images with.",
+    };
+  }
+  return { model: requested, source: "operator", requested, refusal: null };
+}
+
 export const gatewayInferenceProvider: ShadowInferenceProvider = {
   name: "ai-gateway-v1",
   async infer(input: ShadowInferenceInput): Promise<ShadowInferenceOutput> {
@@ -110,11 +187,13 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
     const prompt = buildRadiologyDraftPrompt({ ...input, safeMode: vision.policy.safeMode });
 
     let nightVisionProvider: NightMode = "local";
+    let nightVisionModel: unknown = null;
     let cloudVisionAllowed = false;
     try {
       const { getOvernightOpsControls } = await import("./clinicalConfigService");
       const ops = await getOvernightOpsControls();
       nightVisionProvider = (ops.nightVisionProvider ?? "local") as NightMode;
+      nightVisionModel = (ops as { nightVisionModel?: unknown }).nightVisionModel ?? null;
       cloudVisionAllowed =
         ops.deepseekCloudVisionAllowed === true ||
         (ops as { cloudVisionAllowed?: boolean }).cloudVisionAllowed === true;
@@ -161,6 +240,12 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
     }
 
     const cloudProvider = resolveNightCloudProvider(nightVisionProvider);
+    // Which cloud model the named provider may be asked to use — resolved BEFORE
+    // the gate below, because a model CARE cannot confirm can see is a reason not
+    // to send, alongside the flag and the attestation.
+    const cloudChoice = cloudProvider
+      ? resolveNightCloudModel({ provider: cloudProvider, requested: nightVisionModel })
+      : null;
     // STAGE 1 PR-A — the admin flag is necessary. PR-A2 decides whether it is also
     // sufficient.
     //
@@ -185,6 +270,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       (!attestationRequired || attested) &&
       images.length > 0 &&
       cloudProvider != null &&
+      cloudChoice?.model != null &&
       (nightVisionProvider === "ab" ||
         nightVisionProvider === "deepseek" ||
         nightVisionProvider === "qwen" ||
@@ -233,7 +319,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         {
           studyInstanceUID: input.studyInstanceUid,
           provider: cloudProvider,
-          model: defaultModelForProvider(cloudProvider, true) ?? null,
+          model: cloudChoice?.model ?? cloudChoice?.requested ?? null,
           resolvedUrl: null,
           executedLocality: "cloud",
           numImages: images.length,
@@ -246,10 +332,39 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       );
     }
 
-    if (mayCallCloud && cloudProvider) {
-      const cloudModel =
-        defaultModelForProvider(cloudProvider, true) ||
-        (cloudProvider === "deepseek" ? "deepseek-v4-flash-vision-exp" : "qwen3.7-plus");
+    // The operator named a model the capability table does not credit with sight.
+    // Nothing goes out, and the refusal is filed rather than left as a night with
+    // no cloud row: "asked for `qwen3.7-max`, refused because it is not recorded as
+    // vision-capable" is a fact an audit needs and an absence is not. Ordered after
+    // the attestation refusal so the reason that binds first is the one reported.
+    if (
+      cloudProvider
+      && cloudChoice?.refusal
+      && images.length > 0
+      && cloudVisionAllowed
+      && (!attestationRequired || attested)
+    ) {
+      await recordImageSendAudit(
+        {
+          studyInstanceUID: input.studyInstanceUid,
+          provider: cloudProvider,
+          model: cloudChoice.requested,
+          resolvedUrl: null,
+          executedLocality: "cloud",
+          numImages: images.length,
+          imageSourceTypes,
+          jobReference: input.jobReference ?? null,
+          success: false,
+          safeFailureReason: `NIGHT_VISION_MODEL_NOT_VISION_CAPABLE — ${cloudChoice.refusal}`,
+        },
+      );
+    }
+
+    if (mayCallCloud && cloudProvider && cloudChoice?.model) {
+      // Resolved once, above the gate: a `null` there is what refused this send,
+      // and the name that reaches the vendor is the name the audit row below
+      // files, so the two can never disagree.
+      const cloudModel = cloudChoice.model;
       const cloud = await generateAiResponse(cloudProvider, prompt, images, {
         model: cloudModel,
         temperature: vision.temperature,
@@ -327,6 +442,16 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       ? `schema_rejected=${schemaRejected}; format=json (retry)`
       : `format=${lastDiag?.formatSent ?? "unknown"}`;
 
+    // Which cloud model this job pointed at, and whether the name the operator
+    // chose in Settings was the one used. An empty night draft otherwise reads the
+    // same whether the vendor was asked, was refused by the attestation rule, or
+    // was never reached because the configured model cannot see.
+    const cloudNote = !cloudProvider
+      ? "cloud=off"
+      : cloudChoice?.refusal
+        ? `cloud=${cloudProvider}:${cloudChoice.requested} REFUSED_NOT_VISION`
+        : `cloud=${cloudProvider}:${cloudChoice?.model ?? "not_sent"} (${cloudChoice?.source ?? "n/a"})`;
+
     if (!direct.success) {
       const fail = classifyOvernightProviderFailure({
         success: false,
@@ -357,7 +482,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           modelDigest: null,
           provider: authoritativeProvider,
           degraded: true,
-          detail: `${fail.detail}; ${formatNote}`,
+          detail: `${fail.detail}; ${formatNote}; ${cloudNote}`,
           failureCode: fail.code,
           failureDetail: fail.detail,
           resourceFailureCode:
@@ -486,7 +611,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         modelDigest: result.modelDigest,
         provider: result.provider || authoritativeProvider,
         degraded: result.degraded,
-        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}; gateway_attempts=${result.attempts}${
+        detail: `${result.detail}; endpoint=${vision.endpointUrl}; num_ctx=${vision.numCtx}; think=${vision.think}; ${formatNote}; safeMode=${vision.policy.safeMode}; ${cloudNote}; nightVisionProvider=${nightVisionProvider}; authoritative=${authoritativeProvider}; gateway_attempts=${result.attempts}${
           failureCode ? `; cause=${failureCode} (${failureDetail})` : ""
         }`,
         resourceFailureCode:
