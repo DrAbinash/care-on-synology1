@@ -9,6 +9,76 @@ import {
   drawerStatusLabel,
 } from "./dayCloseVocabulary";
 
+/**
+ * Mirrors `BILL_AUDIT_OPERATIONAL_CHANGE_TYPES`' neighbour in
+ * api-server/src/lib/staffActivityAttribution.ts. The two packages cannot share
+ * a module, so `staffDayCloseEmail.test.ts` pins these labels and order against
+ * the server's copy — the printed paper and the emailed one must never disagree.
+ */
+export type StaffBillActivityCounts = {
+  billsEditedModified: number;
+  amountTestEdits: number;
+  referralEdits: number;
+  cancellations: number;
+  refunds: number;
+  bookReroutes: number;
+  deletions: number;
+  otherChanges: number;
+  reprints: number;
+};
+
+type StaffActivityLine = {
+  key: keyof StaffBillActivityCounts | "voucherEditsCount";
+  label: string;
+  sub: boolean;
+  always?: boolean;
+  suffix?: string;
+};
+
+const STAFF_ACTIVITY_LINES: readonly StaffActivityLine[] = [
+  {
+    key: "billsEditedModified",
+    label: "BILLS EDITED/MODIFIED",
+    sub: false,
+    // The one line that prints even on a quiet day: its presence proves the
+    // count ran, so a zero is a claim rather than an omission.
+    always: true,
+    // The category lines below are per action, so a bill cancelled AND refunded
+    // appears in two of them but once here. Say so on the paper.
+    suffix: " (distinct bills)",
+  },
+  { key: "amountTestEdits", label: "AMOUNT / TEST EDITS", sub: true },
+  { key: "referralEdits", label: "REFERRAL NAME EDITS", sub: true },
+  { key: "cancellations", label: "CANCELLATIONS", sub: true },
+  { key: "refunds", label: "REFUNDS", sub: true },
+  { key: "bookReroutes", label: "BOOK RE-ROUTES", sub: true },
+  { key: "deletions", label: "BILLS DELETED", sub: true },
+  { key: "otherChanges", label: "OTHER BILL CHANGES", sub: true },
+  { key: "voucherEditsCount", label: "VOUCHER EDITS", sub: true },
+  { key: "reprints", label: "RECEIPTS RE-PRINTED", sub: false },
+];
+
+export type StaffActivityPrintLine = { label: string; value: number; sub: boolean; suffix?: string };
+
+/**
+ * The footer block, built once so the slip and the email print the same words.
+ * A re-print is deliberately NOT inside the edited/modified number: nothing on
+ * the bill changed. It gets its own line because the clerk still used a sheet.
+ */
+export function buildStaffActivityLines(
+  activity: Pick<StaffPrintActivity, "activityCounts" | "voucherEditsCount">,
+): StaffActivityPrintLine[] {
+  const lines: StaffActivityPrintLine[] = [];
+  for (const line of STAFF_ACTIVITY_LINES) {
+    const value = line.key === "voucherEditsCount"
+      ? activity.voucherEditsCount
+      : activity.activityCounts[line.key];
+    if (!line.always && !(value > 0)) continue;
+    lines.push({ label: line.label, value, sub: line.sub, suffix: line.suffix });
+  }
+  return lines;
+}
+
 export type StaffSlipClinic = {
   name?: string;
   logoDataUrl?: string | null;
@@ -30,26 +100,8 @@ export type StaffPrintActivity = {
     discountReason: string | null;
     discountReasonNote: string | null;
   }>;
-  billEdits: Array<{
-    id: number;
-    billId: number;
-    billNumber: string;
-    changeType: string;
-    reason: string;
-    oldValue: string | null;
-    newValue: string | null;
-    createdAt: string;
-  }>;
-  voucherEdits: Array<{
-    id: number;
-    voucherId: number;
-    voucherNumber: string;
-    changeType: string;
-    reason: string;
-    oldValue: string | null;
-    newValue: string | null;
-    createdAt: string;
-  }>;
+  activityCounts: StaffBillActivityCounts;
+  voucherEditsCount: number;
   expenseDetails: Array<{
     id: number;
     amount: number;
@@ -157,8 +209,18 @@ function emptyActivity(): StaffPrintActivity {
     refundsAmount: 0,
     discountsGiven: 0,
     discountBills: [],
-    billEdits: [],
-    voucherEdits: [],
+    activityCounts: {
+      billsEditedModified: 0,
+      amountTestEdits: 0,
+      referralEdits: 0,
+      cancellations: 0,
+      refunds: 0,
+      bookReroutes: 0,
+      deletions: 0,
+      otherChanges: 0,
+      reprints: 0,
+    },
+    voucherEditsCount: 0,
     expenseDetails: [],
     totalExpenses: 0,
     cashExpenses: 0,
@@ -235,7 +297,15 @@ export function buildStaffDayCloseSlipHtml(
     ? `${denomLines}<div class="denom total">${esc(inr(denomTotal))}</div>`
     : `<div class="denom muted">—</div>`;
 
-  const editCount = activity.billEdits.length + activity.voucherEdits.length;
+  // All headings sit in one two-column block: this paper shares a 210 mm sheet
+  // with the money rows, and nine headings must not cost nine lines. Measured by
+  // scripts/preview-staff-reconciliation.mjs.
+  const activityLinesHtml = `<div class="foot-cats">${buildStaffActivityLines(activity)
+    .map((l) => {
+      const text = `${esc(l.label)} → ${l.value}${l.suffix ? esc(l.suffix) : ""}`;
+      return l.sub ? `<div class="ind">${text}</div>` : `<div>${text}</div>`;
+    })
+    .join("")}</div>`;
   const expenseLines = activity.expenseDetails
     .map((e, i) => {
       const label = [e.category, e.description].filter(Boolean).join(" — ") || "Expense";
@@ -286,7 +356,13 @@ export function buildStaffDayCloseSlipHtml(
     padding-bottom: 6px;
     margin-bottom: 6px;
   }
-  .logo { width: 90px; height: 90px; object-fit: contain; flex-shrink: 0; }
+  /* The letterhead is a wide wordmark (the clinic's file is 1540x430). A forced
+     square shrinks it inside itself: measured on produced paper, 90x90 printed
+     the mark at 23.8 x 6.6 mm — a smudge under the rule. Maxima keep the aspect,
+     and 90px height is what the header row already reserves, so this costs no
+     sheet. Width stops at 180px: at 210 the "Reconciles …" line wraps and the
+     row grows 112.2 -> 127 px. Bills print the same file up to 74 x 21 mm. */
+  .logo { max-width: 180px; max-height: 90px; object-fit: contain; flex-shrink: 0; }
   .brand { flex: 1; text-align: center; }
   .brand h1 { margin: 0; font-size: 22px; font-weight: 900; letter-spacing: 0.04em; }
   .brand .sub { font-size: 13px; font-weight: 700; margin-top: 2px; }
@@ -401,7 +477,20 @@ export function buildStaffDayCloseSlipHtml(
     font-size: 12px;
     font-weight: 800;
     text-align: left;
+    /* The whole hisab block moves to the next sheet together. Without this a
+       tall slip tears the category list in half, and the clerk signs a page
+       that shows only part of what he did. */
+    break-inside: avoid;
   }
+  .foot-cats {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.15;
+    column-count: 2;
+    column-gap: 8px;
+  }
+  .foot-cats > div { break-inside: avoid; }
+  .foot-cats .ind { padding-left: 8px; }
   .footer .meta {
     font-size: 11px;
     font-weight: 700;
@@ -452,7 +541,7 @@ export function buildStaffDayCloseSlipHtml(
   ${c.notes ? `<div class="note">${esc(c.notes)}</div>` : ""}
 
   <div class="footer">
-    <div>BILLS EDITED/MODIFIED → ${editCount}</div>
+    ${activityLinesHtml}
     <div>DISCOUNTS GIVEN → Rs. ${esc(inr(discounts))}</div>
     <div class="meta">
       Closure #${c.id}${c.drawerStatus ? ` · ${esc(drawerStatusLabel(c.drawerStatus))}` : ""}
