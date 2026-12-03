@@ -1,4 +1,5 @@
 import type { StaffPrintActivity } from "./postClosureActivityTypes";
+import { buildStaffActivityLines } from "./staffActivityAttribution";
 import { computeStaffSlipFormula } from "./staffSlipFormula";
 import { DRAWER_STATUS_NOT_VERIFIED, drawerStatusLabel } from "./dayCloseVocabulary";
 
@@ -81,7 +82,18 @@ function methodRow(label: string, amount: number, always = false): string {
 export function buildStaffDayCloseEmailHtml(p: StaffDayCloseEmailPayload): string {
   const activity = p.printActivity;
   const discounts = activity.discountsGiven;
-  const editCount = activity.billEdits.length + activity.voucherEdits.length;
+  const activityLines = buildStaffActivityLines(activity.activityCounts, activity.voucherEditsCount);
+  // Block spans, not divs: these lines live inside a <p>, and an email client
+  // that auto-closes the paragraph on a <div> would drop the whole footer styling.
+  const activityHtml = activityLines
+    .map((l) => {
+      const text = `${esc(l.label)} → ${l.value}${l.suffix ? esc(l.suffix) : ""}`;
+      const style = l.sub
+        ? "display:block;padding-left:10px;font-size:12px;font-weight:700"
+        : "display:block";
+      return `<span style="${style}">${text}</span>`;
+    })
+    .join("");
   const formula = computeStaffSlipFormula({
     billed: p.totalBilled,
     duesCollected: activity.dueReceived ?? 0,
@@ -175,8 +187,8 @@ export function buildStaffDayCloseEmailHtml(p: StaffDayCloseEmailPayload): strin
   ${p.notes ? `<p style="margin:8px 0 0;font-weight:700"><strong>Handover:</strong> ${esc(p.notes)}</p>` : ""}
 
   <p style="margin:16px 0 0;font-size:13px;font-weight:800">
-    BILLS EDITED/MODIFIED → ${editCount}<br>
-    DISCOUNTS GIVEN → Rs. ${esc(inr(discounts))}
+    ${activityHtml}
+    <span style="display:block">DISCOUNTS GIVEN → Rs. ${esc(inr(discounts))}</span>
   </p>
   <p style="margin:16px 0 0;font-size:11px;color:#666;text-align:center">
     Closure #${p.closureId}${p.drawerStatus ? ` · ${esc(drawerStatusLabel(p.drawerStatus))}` : ""} · Care Diagnostics ERP

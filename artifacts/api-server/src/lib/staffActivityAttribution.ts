@@ -90,3 +90,146 @@ export const BILL_AUDIT_OPERATIONAL_CHANGE_TYPES = [
   "refund_processed",
   "tests_cancelled_cascade",
 ] as const;
+
+/**
+ * Staff Reconciliation slip buckets.
+ *
+ * The array above decides what a *screen* hides; it cannot also decide what the
+ * owner holds a clerk to, because it was built for control logs that have no
+ * reprint tab (see my-daily-summary.ts). The slip needs the opposite question:
+ * of the bills this person touched after creating them, what did they change?
+ * So the slip buckets its own vocabulary here rather than editing that array —
+ * adding `reprint` to it would silently blank the Day Close and Dashboard
+ * control logs, which is exactly why it was left out in the first place.
+ *
+ * A change type missing from both sets lands in `otherChanges` on purpose: an
+ * unrecognised audit verb must never vanish from a signed paper unnoticed.
+ */
+export type StaffBillActivityBucket =
+  | "amountTestEdits"
+  | "referralEdits"
+  | "cancellations"
+  | "refunds"
+  | "bookReroutes"
+  | "deletions";
+
+const BILL_AUDIT_BUCKET_BY_CHANGE_TYPE: Record<string, StaffBillActivityBucket> = {
+  discount: "amountTestEdits",
+  totalAmount: "amountTestEdits",
+  subtotal: "amountTestEdits",
+  taxAmount: "amountTestEdits",
+  due_date: "amountTestEdits",
+  balance_waived: "amountTestEdits",
+  test_swapped: "amountTestEdits",
+  // Both hyphenations exist in the code and in released history.
+  "tests-cancelled": "amountTestEdits",
+  "test-cancelled": "amountTestEdits",
+  referral: "referralEdits",
+  bill_cancelled: "cancellations",
+  cancelled: "cancellations",
+  // The cascade row is written in the same transaction, for the same bill, by
+  // the same actor as its cancellation — counting bills keeps it from doubling.
+  tests_cancelled_cascade: "cancellations",
+  refund_processed: "refunds",
+  refund: "refunds",
+  ledger_moved: "bookReroutes",
+  deleted: "deletions",
+};
+
+/**
+ * The footer block, in the order the owner reads it. Mirrored in
+ * `artifacts/diagnostic-erp/src/lib/staffDayCloseSlip.ts` because the two
+ * packages share no module; `staffDayCloseEmail.test.ts` pins labels + order so
+ * the emailed reconciliation can never print different words than the paper.
+ */
+export const STAFF_ACTIVITY_LINES: readonly {
+  key: keyof StaffBillActivityCounts | "voucherEditsCount";
+  label: string;
+  sub: boolean;
+  always?: boolean;
+  suffix?: string;
+}[] = [
+  { key: "billsEditedModified", label: "BILLS EDITED/MODIFIED", sub: false, always: true, suffix: " (distinct bills)" },
+  { key: "amountTestEdits", label: "AMOUNT / TEST EDITS", sub: true },
+  { key: "referralEdits", label: "REFERRAL NAME EDITS", sub: true },
+  { key: "cancellations", label: "CANCELLATIONS", sub: true },
+  { key: "refunds", label: "REFUNDS", sub: true },
+  { key: "bookReroutes", label: "BOOK RE-ROUTES", sub: true },
+  { key: "deletions", label: "BILLS DELETED", sub: true },
+  { key: "otherChanges", label: "OTHER BILL CHANGES", sub: true },
+  { key: "voucherEditsCount", label: "VOUCHER EDITS", sub: true },
+  { key: "reprints", label: "RECEIPTS RE-PRINTED", sub: false },
+];
+
+export type StaffActivityPrintLine = { label: string; value: number; sub: boolean; suffix?: string };
+
+/** Zero-count category lines are hidden; the anchor line always prints. */
+export function buildStaffActivityLines(
+  counts: StaffBillActivityCounts,
+  voucherEditsCount: number,
+): StaffActivityPrintLine[] {
+  const lines: StaffActivityPrintLine[] = [];
+  for (const line of STAFF_ACTIVITY_LINES) {
+    const value = line.key === "voucherEditsCount" ? voucherEditsCount : counts[line.key];
+    if (!line.always && !(value > 0)) continue;
+    lines.push({ label: line.label, value, sub: line.sub, suffix: line.suffix });
+  }
+  return lines;
+}
+
+/** A re-print is not a modification, and advisory rows are not actions at all. */
+const BILL_AUDIT_NON_ACTION_CHANGE_TYPES = new Set([
+  "bill_created",
+  "payment_collected",
+  "reprint",
+  "subtotal_mismatch_warning",
+  "discount_override_warning",
+  "overpayment_flagged",
+]);
+
+export type StaffBillActivityCounts = {
+  /** Distinct bills changed after issue — a bill in two buckets counts once. */
+  billsEditedModified: number;
+  amountTestEdits: number;
+  referralEdits: number;
+  cancellations: number;
+  refunds: number;
+  bookReroutes: number;
+  deletions: number;
+  otherChanges: number;
+  /** Re-print events, not distinct bills: a receipt printed 3 times used 3 sheets. */
+  reprints: number;
+};
+
+/**
+ * Bucket one row per touched bill (all its audit verbs, repeats included) into
+ * slip counts. Pure, so a slip can be proven without a database.
+ */
+export function countStaffBillActivity(
+  billsTouched: Array<{ changeTypes: readonly string[] }>,
+): StaffBillActivityCounts {
+  const counts: StaffBillActivityCounts = {
+    billsEditedModified: 0,
+    amountTestEdits: 0,
+    referralEdits: 0,
+    cancellations: 0,
+    refunds: 0,
+    bookReroutes: 0,
+    deletions: 0,
+    otherChanges: 0,
+    reprints: 0,
+  };
+
+  for (const { changeTypes } of billsTouched) {
+    const buckets = new Set<StaffBillActivityBucket | "otherChanges">();
+    for (const changeType of changeTypes) {
+      if (changeType === "reprint") counts.reprints += 1;
+      else if (BILL_AUDIT_NON_ACTION_CHANGE_TYPES.has(changeType)) continue;
+      else buckets.add(BILL_AUDIT_BUCKET_BY_CHANGE_TYPE[changeType] ?? "otherChanges");
+    }
+    for (const bucket of buckets) counts[bucket] += 1;
+    if (buckets.size > 0) counts.billsEditedModified += 1;
+  }
+
+  return counts;
+}
