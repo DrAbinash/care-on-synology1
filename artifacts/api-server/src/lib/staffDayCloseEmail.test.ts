@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { buildStaffDayCloseEmailHtml, type StaffDayCloseEmailPayload } from "./staffDayCloseEmail";
+import { STAFF_ACTIVITY_LINES } from "./staffActivityAttribution";
 
 const sample: StaffDayCloseEmailPayload = {
   clinicName: "Care Diagnostics",
@@ -35,8 +38,18 @@ const sample: StaffDayCloseEmailPayload = {
     refundsAmount: 0,
     discountsGiven: 850,
     discountBills: [],
-    billEdits: [{ id: 9, billId: 1, billNumber: "B-1", changeType: "amount", reason: "correction", oldValue: "1000", newValue: "900", createdAt: "2026-08-21T10:00:00.000Z" }],
-    voucherEdits: [],
+    activityCounts: {
+      billsEditedModified: 1,
+      amountTestEdits: 1,
+      referralEdits: 0,
+      cancellations: 0,
+      refunds: 0,
+      bookReroutes: 0,
+      deletions: 0,
+      otherChanges: 0,
+      reprints: 0,
+    },
+    voucherEditsCount: 0,
     expenseDetails: [
       { id: 5, amount: 100, category: "Newspaper", description: "", paymentMode: "cash" },
     ],
@@ -57,7 +70,8 @@ describe("buildStaffDayCloseEmailHtml", () => {
     expect(html).toContain("Expected");
     expect(html).toContain("Outstanding");
     expect(html).toContain("500 × 100");
-    expect(html).toContain("BILLS EDITED/MODIFIED");
+    expect(html).toContain("BILLS EDITED/MODIFIED → 1 (distinct bills)");
+    expect(html).toContain("AMOUNT / TEST EDITS → 1");
     expect(html).toContain("DISCOUNTS GIVEN");
     expect(html).toContain("Newspaper");
     expect(html).toContain("Balanced");
@@ -123,5 +137,129 @@ describe("buildStaffDayCloseEmailHtml", () => {
       drawerStatus: "not_physically_verified",
     });
     expect(html).toMatch(/Closure #42 · Not Physically Verified/);
+  });
+});
+
+/**
+ * The per-category activity footer (3 Dec 2026).
+ *
+ * The owner reads the slip to take a clerk's hisab, and the single
+ * "BILLS EDITED/MODIFIED" number was answering a different question than the one
+ * he asks: Sanjeev's slip for closure #427 printed 2 — two receipt re-prints —
+ * while that day he had renamed a referral on 3 bills, cancelled 1 and refunded 2.
+ * The mail is the twin of the paper, so both must print the same words.
+ */
+const withActivity = (
+  activityCounts: StaffDayCloseEmailPayload["printActivity"]["activityCounts"],
+  voucherEditsCount = 0,
+) =>
+  buildStaffDayCloseEmailHtml({
+    ...sample,
+    printActivity: { ...sample.printActivity, activityCounts, voucherEditsCount },
+  });
+
+const SANJEEV_427 = {
+  billsEditedModified: 4,
+  amountTestEdits: 0,
+  referralEdits: 3,
+  cancellations: 1,
+  refunds: 2,
+  bookReroutes: 0,
+  deletions: 0,
+  otherChanges: 0,
+  reprints: 2,
+};
+
+/** The footer lines, in printed order, without the rupee/discount row. */
+function footerLines(html: string): string[] {
+  const start = html.indexOf('font-size:13px;font-weight:800');
+  expect(start, "the activity footer block must exist").toBeGreaterThan(-1);
+  const end = html.indexOf("</p>", start);
+  const block = html.slice(start, end);
+  return [...block.matchAll(/<span style="display:block[^"]*">([^<]+)<\/span>/g)].map((m) => m[1]);
+}
+
+describe("staff day-close email — per-category activity footer", () => {
+  test("replays Sanjeev's closure #427 as the owner reads it", () => {
+    expect(footerLines(withActivity(SANJEEV_427))).toEqual([
+      "BILLS EDITED/MODIFIED → 4 (distinct bills)",
+      "REFERRAL NAME EDITS → 3",
+      "CANCELLATIONS → 1",
+      "REFUNDS → 2",
+      "RECEIPTS RE-PRINTED → 2",
+      `DISCOUNTS GIVEN → Rs. 850.00`,
+    ]);
+  });
+
+  test("a heading with nothing under it is not printed", () => {
+    const lines = footerLines(withActivity(SANJEEV_427));
+    for (const hidden of [
+      "AMOUNT / TEST EDITS",
+      "BOOK RE-ROUTES",
+      "BILLS DELETED",
+      "OTHER BILL CHANGES",
+      "VOUCHER EDITS",
+    ]) {
+      expect(lines.join("\n"), `${hidden} is zero on this slip`).not.toContain(hidden);
+    }
+  });
+
+  test("a quiet day still prints the anchor line at zero", () => {
+    const lines = footerLines(
+      withActivity({
+        billsEditedModified: 0,
+        amountTestEdits: 0,
+        referralEdits: 0,
+        cancellations: 0,
+        refunds: 0,
+        bookReroutes: 0,
+        deletions: 0,
+        otherChanges: 0,
+        reprints: 0,
+      }),
+    );
+    expect(lines[0]).toBe("BILLS EDITED/MODIFIED → 0 (distinct bills)");
+  });
+
+  test("rupees stay off the new lines — only the anchor and DISCOUNTS carry money", () => {
+    for (const line of footerLines(withActivity({ ...SANJEEV_427, amountTestEdits: 1, bookReroutes: 1 }, 2))) {
+      if (line.startsWith("DISCOUNTS GIVEN")) continue;
+      expect(line).not.toMatch(/Rs\./);
+    }
+  });
+
+  test("the paper and the mail print the same words, in the same order", () => {
+    // `staffDayCloseSlip.ts` mirrors this table because the two packages share no
+    // module. A label renamed on one side would otherwise reach the clinic as two
+    // different reports of the same day.
+    const slipSrc = readFileSync(
+      resolve(__dirname, "../../../diagnostic-erp/src/lib/staffDayCloseSlip.ts"),
+      "utf8",
+    );
+    const fromSource = (src: string) => {
+      const start = src.indexOf("STAFF_ACTIVITY_LINES");
+      expect(start, "the slip must still declare its own line table").toBeGreaterThan(-1);
+      const body = src.slice(start, src.indexOf("];", start));
+      return [...body.matchAll(/\{\s*key:\s*"([^"]+)",\s*label:\s*"([^"]+)",\s*sub:\s*(true|false)([^}]*)\}/g)]
+        .map((m) => [
+          m[1],
+          m[2],
+          m[3],
+          /always:\s*true/.test(m[4] ?? "") ? "always" : "",
+          (m[4] ?? "").match(/suffix:\s*"([^"]*)"/)?.[1] ?? "",
+        ].join("|"));
+    };
+    const slip = fromSource(slipSrc);
+    const email = STAFF_ACTIVITY_LINES.map((l) => [
+      l.key,
+      l.label,
+      String(l.sub),
+      l.always ? "always" : "",
+      l.suffix ?? "",
+    ].join("|"));
+    // Non-degenerate proof: the parse found every line, not none of them.
+    expect(slip.length).toBe(STAFF_ACTIVITY_LINES.length);
+    expect(slip.length).toBe(10);
+    expect(slip).toEqual(email);
   });
 });

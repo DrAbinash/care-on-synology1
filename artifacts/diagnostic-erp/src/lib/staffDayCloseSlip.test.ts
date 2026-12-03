@@ -1,5 +1,35 @@
 import { describe, expect, test } from "vitest";
-import { buildStaffDayCloseSlipHtml, type StaffSlipClosure } from "./staffDayCloseSlip";
+import {
+  buildStaffDayCloseSlipHtml,
+  buildStaffActivityLines,
+  type StaffBillActivityCounts,
+  type StaffSlipClosure,
+} from "./staffDayCloseSlip";
+
+const QUIET_ACTIVITY: StaffBillActivityCounts = {
+  billsEditedModified: 0,
+  amountTestEdits: 0,
+  referralEdits: 0,
+  cancellations: 0,
+  refunds: 0,
+  bookReroutes: 0,
+  deletions: 0,
+  otherChanges: 0,
+  reprints: 0,
+};
+
+/** Closure #427, 3 Dec 2026 — the day the footer was wrong. */
+const SANJEEV_427: StaffBillActivityCounts = {
+  billsEditedModified: 4,
+  amountTestEdits: 0,
+  referralEdits: 3,
+  cancellations: 1,
+  refunds: 2,
+  bookReroutes: 0,
+  deletions: 0,
+  otherChanges: 0,
+  reprints: 2,
+};
 
 const sample: StaffSlipClosure = {
   id: 42,
@@ -45,8 +75,18 @@ const sample: StaffSlipClosure = {
       discountReason: "Staff",
       discountReasonNote: null,
     }],
-    billEdits: [{ id: 9, billId: 1, billNumber: "B-1", changeType: "amount", reason: "correction", oldValue: "1000", newValue: "900", createdAt: "2026-08-21T10:00:00.000Z" }],
-    voucherEdits: [],
+    activityCounts: {
+      billsEditedModified: 1,
+      amountTestEdits: 1,
+      referralEdits: 0,
+      cancellations: 0,
+      refunds: 0,
+      bookReroutes: 0,
+      deletions: 0,
+      otherChanges: 0,
+      reprints: 0,
+    },
+    voucherEditsCount: 0,
     expenseDetails: [
       { id: 5, amount: 100, category: "Newspaper", description: "", paymentMode: "cash" },
       { id: 6, amount: 50, category: "Tea", description: "", paymentMode: "cash" },
@@ -65,7 +105,7 @@ describe("buildStaffDayCloseSlipHtml", () => {
       "Alice",
     );
     expect(html).toContain("@page { size: 148mm 210mm");
-    expect(html).toContain("width: 90px");
+    expect(html).toContain("max-width: 180px; max-height: 90px");
     expect(html).toContain("Staff Reconciliation");
     expect(html).toContain("CARE DIAGNOSTICS");
     expect(html).toContain("Total Bill Gen");
@@ -79,7 +119,8 @@ describe("buildStaffDayCloseSlipHtml", () => {
     expect(html).not.toContain("200 ×");
     expect(html).toContain("UPI");
     expect(html).toContain("CASH");
-    expect(html).toContain("BILLS EDITED/MODIFIED → 1");
+    expect(html).toContain("BILLS EDITED/MODIFIED → 1 (distinct bills)");
+    expect(html).toContain("AMOUNT / TEST EDITS → 1");
     expect(html).toContain("DISCOUNTS GIVEN → Rs.");
     expect(html).toContain("Newspaper");
     expect(html).toContain("Tea");
@@ -104,7 +145,7 @@ describe("buildStaffDayCloseSlipHtml", () => {
           discountsGiven: 2375,
           totalExpenses: 0,
           expenseDetails: [],
-          billEdits: [],
+          activityCounts: QUIET_ACTIVITY,
         },
       },
       { name: "Care Diagnostics" },
@@ -152,6 +193,26 @@ describe("buildStaffDayCloseSlipHtml", () => {
     expect(html).toContain("CARE DIAGNOSTICS");
   });
 
+  test("the letterhead keeps the wordmark's aspect", () => {
+    const html = buildStaffDayCloseSlipHtml(
+      sample,
+      { name: "Care Diagnostics", logoDataUrl: "data:image/png;base64,abc" },
+      "Alice",
+    );
+    const at = html.indexOf(".logo {");
+    expect(at, "the letterhead must keep its own rule").toBeGreaterThan(-1);
+    const rule = html.slice(at, html.indexOf("}", at));
+    // A fixed square reprints a wide mark inside itself. The clinic's file is
+    // 1540x430, so width/height 90px printed it at 23.8 x 6.6 mm on the sheet
+    // while a bill from the same file prints up to 74 x 21 mm (measured on the
+    // produced PDFs, scripts/preview-staff-reconciliation.mjs).
+    expect(rule).not.toMatch(/(?:^|[;\s])width:\s*90px/);
+    expect(rule).not.toMatch(/(?:^|[;\s])height:\s*90px/);
+    expect(rule).toContain("max-width");
+    expect(rule).toContain("max-height");
+    expect(rule).toContain("object-fit: contain");
+  });
+
   test("header is held clear of the printer's non-printable top band", () => {
     const html = buildStaffDayCloseSlipHtml(sample, {}, "Alice");
     expect(html).toContain("margin: 12mm 6mm 6mm");
@@ -178,7 +239,7 @@ describe("buildStaffDayCloseSlipHtml", () => {
           discountsGiven: 2450,
           totalExpenses: 0,
           expenseDetails: [],
-          billEdits: [],
+          activityCounts: QUIET_ACTIVITY,
         },
       },
       { name: "Care Diagnostics" },
@@ -283,5 +344,111 @@ describe("staff slip honesty: verification and window", () => {
     expect(windowLine(html)).toContain("→");
     // Never a bare dash where a boundary should be.
     expect(windowLine(html)).not.toMatch(/—\s*→/);
+  });
+});
+
+/**
+ * The per-category activity footer on the paper the clerk signs (3 Dec 2026).
+ *
+ * Closure #427 printed "BILLS EDITED/MODIFIED → 2" for a day that held 3 referral
+ * renames, 1 cancellation and 2 refunds: the two it counted were receipt
+ * re-prints, the only audit verb the old query let through. The owner reads the
+ * slip to take a hisab, so each action now has its own heading, a heading with
+ * nothing under it does not print, and the re-prints are said separately because
+ * they cost paper without modifying a bill.
+ */
+describe("staff slip activity footer", () => {
+  const branding = { name: "Care Diagnostics" };
+
+  /**
+   * Footer rows in printed order. Every heading sits in the two-column
+   * `.foot-cats` block; "· " marks a line the slip indents under the anchor, so
+   * the test reads like the paper.
+   */
+  const footerLines = (html: string) => {
+    const at = html.indexOf('<div class="footer">');
+    expect(at, "the slip must still render a footer block").toBeGreaterThan(-1);
+    const rows: string[] = [];
+    for (const m of html.slice(at).matchAll(/<div( class="ind")?>([^<]*)<\/div>/g)) {
+      rows.push(`${m[1] ? "· " : ""}${m[2]!}`);
+    }
+    expect(rows.length, "the footer must carry at least the anchor and the discount line").toBeGreaterThan(1);
+    return rows;
+  };
+
+  const slipWith = (activityCounts: StaffBillActivityCounts, voucherEditsCount = 0) =>
+    buildStaffDayCloseSlipHtml(
+      {
+        ...sample,
+        userName: "SANJEEV KUMAR",
+        printActivity: { ...sample.printActivity!, activityCounts, voucherEditsCount },
+      },
+      branding,
+      "SANJEEV KUMAR",
+    );
+
+  test("the line table nests categories under the anchor and prints re-prints separately", () => {
+    const lines = buildStaffActivityLines({
+      activityCounts: SANJEEV_427,
+      voucherEditsCount: 0,
+    }).map((l) => `${l.sub ? "· " : ""}${l.label} → ${l.value}${l.suffix ?? ""}`);
+    expect(lines).toEqual([
+      "BILLS EDITED/MODIFIED → 4 (distinct bills)",
+      "· REFERRAL NAME EDITS → 3",
+      "· CANCELLATIONS → 1",
+      "· REFUNDS → 2",
+      "RECEIPTS RE-PRINTED → 2",
+    ]);
+  });
+
+  test("the printed slip carries those lines and no zero heading", () => {
+    const lines = footerLines(slipWith(SANJEEV_427));
+    expect(lines.slice(0, 5)).toEqual([
+      "BILLS EDITED/MODIFIED → 4 (distinct bills)",
+      "· REFERRAL NAME EDITS → 3",
+      "· CANCELLATIONS → 1",
+      "· REFUNDS → 2",
+      "RECEIPTS RE-PRINTED → 2",
+    ]);
+    // The count is proven to come from the fixture, not from an empty match set.
+    expect(lines.some((l) => l.startsWith("DISCOUNTS GIVEN → Rs."))).toBe(true);
+    for (const heading of [
+      "AMOUNT / TEST EDITS",
+      "BOOK RE-ROUTES",
+      "BILLS DELETED",
+      "OTHER BILL CHANGES",
+      "VOUCHER EDITS",
+    ]) {
+      expect(lines.join("\n")).not.toContain(heading);
+    }
+  });
+
+  test("a voucher edit gets its own heading once there is one", () => {
+    const lines = footerLines(slipWith(SANJEEV_427, 2));
+    expect(lines).toContain("· VOUCHER EDITS → 2");
+  });
+
+  test("a quiet day still prints the anchor line, at zero", () => {
+    const lines = footerLines(slipWith(QUIET_ACTIVITY));
+    expect(lines[0]).toBe("BILLS EDITED/MODIFIED → 0 (distinct bills)");
+  });
+
+  test("re-printing a receipt is not counted as modifying the bill", () => {
+    const lines = footerLines(slipWith({ ...QUIET_ACTIVITY, reprints: 3 }));
+    expect(lines[0]).toBe("BILLS EDITED/MODIFIED → 0 (distinct bills)");
+    expect(lines).toContain("RECEIPTS RE-PRINTED → 3");
+  });
+
+  test("the headings share two columns and the block is never torn across sheets", () => {
+    const html = slipWith({ ...SANJEEV_427, amountTestEdits: 2, bookReroutes: 1, otherChanges: 1 }, 3);
+    expect(html).toContain('<div class="foot-cats">');
+    const cats = html.indexOf(".foot-cats {");
+    expect(cats, "the category block must keep its own rule").toBeGreaterThan(-1);
+    expect(html.slice(cats, html.indexOf("}", cats))).toContain("column-count: 2");
+    // A tall slip moves the whole footer to the next sheet. Without this the
+    // category list splits mid-block and the clerk signs half his own hisab.
+    const foot = html.indexOf(".footer {");
+    expect(foot, "the footer must keep its own rule").toBeGreaterThan(-1);
+    expect(html.slice(foot, html.indexOf("}", foot))).toContain("break-inside: avoid");
   });
 });

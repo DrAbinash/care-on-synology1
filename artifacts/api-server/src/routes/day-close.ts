@@ -9,13 +9,13 @@ import {
   voucherAuditsTable,
   expensePaymentsTable,
 } from "@workspace/db/schema";
-import { eq, and, gt, gte, lte, desc, sql, inArray, notInArray, isNull } from "drizzle-orm";
+import { eq, and, gt, gte, lte, desc, sql, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Response, NextFunction } from "express";
 import type { StaffAuthRequest } from "../middleware/requireStaffAuth";
 import { classifyPaymentMethod, isPhysicalCash } from "../lib/paymentMethodClassifier";
 import { lastOverallClosureBoundary } from "../lib/closureBoundary";
-import { BILL_AUDIT_OPERATIONAL_CHANGE_TYPES } from "../lib/staffActivityAttribution";
+import { countStaffBillActivity } from "../lib/staffActivityAttribution";
 import { isCollectiblePayment } from "../lib/financialIntegrity";
 import { loadPostClosureActivity } from "../lib/postClosureActivity";
 import type { StaffPrintActivity } from "../lib/postClosureActivityTypes";
@@ -852,16 +852,10 @@ type UserSummary = {
   };
 };
 
-function toIso(v: unknown): string {
-  if (v instanceof Date) return v.toISOString();
-  if (v == null) return "";
-  return String(v);
-}
-
 function buildStaffPrintActivity(s: Omit<UserSummary, "printActivity"> & {
   expenseDetails: StaffPrintActivity["expenseDetails"];
-  billEdits: StaffPrintActivity["billEdits"];
-  voucherEdits: StaffPrintActivity["voucherEdits"];
+  activityCounts: StaffPrintActivity["activityCounts"];
+  voucherEditsCount: StaffPrintActivity["voucherEditsCount"];
 }): StaffPrintActivity {
   const discountBills = s.bills
     .filter((b) => b.discount > 0 && b.status !== "cancelled")
@@ -881,8 +875,8 @@ function buildStaffPrintActivity(s: Omit<UserSummary, "printActivity"> & {
     refundsAmount: s.refundsAmount,
     discountsGiven: discountBills.reduce((sum, b) => sum + b.discountGiven, 0),
     discountBills,
-    billEdits: s.billEdits,
-    voucherEdits: s.voucherEdits,
+    activityCounts: s.activityCounts,
+    voucherEditsCount: s.voucherEditsCount,
     expenseDetails: s.expenseDetails,
     totalExpenses: s.totalExpenses,
     cashExpenses: s.cashExpenses,
@@ -1109,74 +1103,38 @@ async function summarizeUserWindow(
     expense: totalExpenses,
   });
 
-  // Bill / voucher edits by this staff inside the same close window
-  // (created_at), excluding operational audit types that flood "edits".
+  // Bill / voucher activity by this staff inside the same close window, bucketed
+  // per action. Aggregated per bill in SQL rather than pulled as a capped detail
+  // list: the old query both hid cancellations, refunds and referral renames
+  // behind BILL_AUDIT_OPERATIONAL_CHANGE_TYPES and truncated at 100 rows, so the
+  // printed "BILLS EDITED/MODIFIED" counted receipt re-prints and nothing else.
   const auditTimeWhere = from
     ? and(gt(billAuditsTable.createdAt, from), lte(billAuditsTable.createdAt, to))
     : lte(billAuditsTable.createdAt, to);
-  const billEditsRaw = await db
+  // Deliberately not DISTINCT: buckets dedupe per bill in JS, but a receipt
+  // printed three times used three sheets, so the re-print line needs repeats.
+  const touchedBillRows = await db
     .select({
-      id: billAuditsTable.id,
       billId: billAuditsTable.billId,
-      reason: billAuditsTable.reason,
-      changeType: billAuditsTable.changeType,
-      oldValue: billAuditsTable.oldValue,
-      newValue: billAuditsTable.newValue,
-      createdAt: billAuditsTable.createdAt,
-      billNumber: billsTable.billNumber,
+      changeTypes: sql<string[]>`array_agg(${billAuditsTable.changeType})`,
     })
     .from(billAuditsTable)
-    .leftJoin(billsTable, eq(billAuditsTable.billId, billsTable.id))
-    .where(and(
-      eq(billAuditsTable.editedBy, userName),
-      notInArray(billAuditsTable.changeType, [...BILL_AUDIT_OPERATIONAL_CHANGE_TYPES]),
-      auditTimeWhere,
-    ))
-    .orderBy(desc(billAuditsTable.createdAt))
-    .limit(100);
+    .where(and(eq(billAuditsTable.editedBy, userName), auditTimeWhere))
+    .groupBy(billAuditsTable.billId);
+  const activityCounts = countStaffBillActivity(
+    touchedBillRows.map((r) => ({ changeTypes: r.changeTypes ?? [] })),
+  );
 
   const voucherTimeWhere = from
     ? and(gt(voucherAuditsTable.createdAt, from), lte(voucherAuditsTable.createdAt, to))
     : lte(voucherAuditsTable.createdAt, to);
-  const voucherEditsRaw = await db
+  const [voucherEditRow] = await db
     .select({
-      id: voucherAuditsTable.id,
-      voucherId: voucherAuditsTable.voucherId,
-      voucherNumber: voucherAuditsTable.voucherNumber,
-      reason: voucherAuditsTable.reason,
-      changeType: voucherAuditsTable.changeType,
-      oldValue: voucherAuditsTable.oldValue,
-      newValue: voucherAuditsTable.newValue,
-      createdAt: voucherAuditsTable.createdAt,
+      vouchers: sql<number>`count(DISTINCT ${voucherAuditsTable.voucherId})::int`,
     })
     .from(voucherAuditsTable)
-    .where(and(
-      eq(voucherAuditsTable.editedBy, userName),
-      voucherTimeWhere,
-    ))
-    .orderBy(desc(voucherAuditsTable.createdAt))
-    .limit(100);
-
-  const billEdits = billEditsRaw.map((r) => ({
-    id: r.id,
-    billId: r.billId,
-    billNumber: r.billNumber ?? `#${r.billId}`,
-    changeType: r.changeType,
-    reason: r.reason,
-    oldValue: r.oldValue ?? null,
-    newValue: r.newValue ?? null,
-    createdAt: toIso(r.createdAt),
-  }));
-  const voucherEdits = voucherEditsRaw.map((r) => ({
-    id: r.id,
-    voucherId: r.voucherId,
-    voucherNumber: r.voucherNumber,
-    changeType: r.changeType,
-    reason: r.reason,
-    oldValue: r.oldValue ?? null,
-    newValue: r.newValue ?? null,
-    createdAt: toIso(r.createdAt),
-  }));
+    .where(and(eq(voucherAuditsTable.editedBy, userName), voucherTimeWhere));
+  const voucherEditsCount = n(voucherEditRow?.vouchers);
 
   const base = {
     totals,
@@ -1193,8 +1151,8 @@ async function summarizeUserWindow(
     suspenseItems,
     bills,
     expenseDetails,
-    billEdits,
-    voucherEdits,
+    activityCounts,
+    voucherEditsCount,
     sameDayAfterPriorClose: {
       billCount: sameDayAfterPriorClose.billCount,
       billTotal: sameDayAfterPriorClose.billTotal,
