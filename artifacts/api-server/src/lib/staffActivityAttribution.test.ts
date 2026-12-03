@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildStaffActivityRows,
+  buildStaffActivityLines,
+  countStaffBillActivity,
   netClinicCash,
   BILL_AUDIT_OPERATIONAL_CHANGE_TYPES,
 } from "./staffActivityAttribution";
@@ -253,5 +255,158 @@ describe("date-range independence (action timestamps)", () => {
     expect(tuesday[0]!.billsCancelled).toBe(11500);
     expect(tuesday[0]!.cashRefunded).toBe(11500);
     expect(netClinicCash(0, 11500)).toBe(-11500);
+  });
+});
+
+/**
+ * The Staff Reconciliation footer buckets (3 Dec 2026).
+ *
+ * Sanjeev's slip for closure #427 printed "BILLS EDITED/MODIFIED → 2" while that
+ * day he had cancelled 1 bill, refunded 2 and renamed a referral on 3 — the 2 it
+ * printed were receipt re-prints. The old query excluded every operational change
+ * type, so cancellations/refunds/referrals were invisible and only reprints
+ * survived. These buckets are the owner's stated reading order for a clerk's
+ * hisab: counts per action, one anchor line for distinct bills touched.
+ */
+const touched = (...changeTypes: string[]) => ({ changeTypes });
+
+describe("countStaffBillActivity — slip buckets", () => {
+  it("replays Sanjeev's 3-Dec day: 4 bills touched, 3 referrals, 1 cancel, 2 refunds, 2 re-prints", () => {
+    const counts = countStaffBillActivity([
+      // Cancelled with its auto-refund, in the same second, plus the cascade row.
+      touched("bill_created", "bill_cancelled", "refund_processed", "tests_cancelled_cascade"),
+      // Refunded and then renamed to another referring doctor; receipt re-printed.
+      touched("refund_processed", "referral", "reprint"),
+      touched("referral"),
+      touched("referral"),
+      // Created, paid, re-printed later: a sheet used, nothing modified.
+      touched("bill_created", "payment_collected", "reprint"),
+    ]);
+    expect(counts).toMatchObject({
+      billsEditedModified: 4,
+      referralEdits: 3,
+      cancellations: 1,
+      refunds: 2,
+      reprints: 2,
+      amountTestEdits: 0,
+      bookReroutes: 0,
+      deletions: 0,
+      otherChanges: 0,
+    });
+  });
+
+  it("counts a bill that falls in two buckets once on the anchor line", () => {
+    // The anchor says "distinct bills" precisely because the category lines below
+    // it can add to more than it.
+    const counts = countStaffBillActivity([
+      touched("discount", "referral", "bill_cancelled", "refund_processed"),
+    ]);
+    expect(counts.billsEditedModified).toBe(1);
+    expect(counts.amountTestEdits + counts.referralEdits + counts.cancellations + counts.refunds).toBe(4);
+  });
+
+  it("counts one bucket once per bill however many rows wrote it", () => {
+    // Two discount edits on one bill are one bill with an amount edit.
+    const counts = countStaffBillActivity([touched("discount", "discount", "totalAmount")]);
+    expect(counts.amountTestEdits).toBe(1);
+    expect(counts.billsEditedModified).toBe(1);
+  });
+
+  it("counts re-print events, not re-printed bills", () => {
+    // Three receipts on one bill used three sheets of paper.
+    const counts = countStaffBillActivity([touched("reprint", "reprint", "reprint")]);
+    expect(counts.reprints).toBe(3);
+    expect(counts.billsEditedModified).toBe(0);
+  });
+
+  it("buckets the legacy spellings that released history carries", () => {
+    // Any past closure can be re-printed, and older builds wrote these verbs.
+    const counts = countStaffBillActivity([
+      touched("refund"),
+      touched("cancelled"),
+      touched("tests-cancelled"),
+      touched("test-cancelled"),
+    ]);
+    expect(counts.refunds).toBe(1);
+    expect(counts.cancellations).toBe(1);
+    expect(counts.amountTestEdits).toBe(2);
+    expect(counts.billsEditedModified).toBe(4);
+  });
+
+  it("never lets an advisory flag look like an edit", () => {
+    // These rows warn the desk; the clerk changed nothing on the bill.
+    const counts = countStaffBillActivity([
+      touched("subtotal_mismatch_warning"),
+      touched("discount_override_warning"),
+      touched("overpayment_flagged"),
+      touched("bill_created", "payment_collected"),
+    ]);
+    expect(counts.billsEditedModified).toBe(0);
+    expect(counts.otherChanges).toBe(0);
+    expect(counts.reprints).toBe(0);
+  });
+
+  it("surfaces an unrecognised audit verb instead of dropping it", () => {
+    const counts = countStaffBillActivity([touched("super_edit", "bill_created")]);
+    expect(counts.otherChanges).toBe(1);
+    expect(counts.billsEditedModified).toBe(1);
+  });
+});
+
+describe("buildStaffActivityLines — what the footer prints", () => {
+  const zeros = {
+    billsEditedModified: 0,
+    amountTestEdits: 0,
+    referralEdits: 0,
+    cancellations: 0,
+    refunds: 0,
+    bookReroutes: 0,
+    deletions: 0,
+    otherChanges: 0,
+    reprints: 0,
+  };
+
+  it("prints the anchor line even on a quiet day", () => {
+    const lines = buildStaffActivityLines(zeros, 0);
+    expect(lines.map((l) => l.label)).toEqual(["BILLS EDITED/MODIFIED"]);
+    expect(lines[0]!.value).toBe(0);
+    // A zero here is a claim that nothing was edited, not an omission.
+    expect(lines[0]!.suffix).toBe(" (distinct bills)");
+  });
+
+  it("hides a category line at zero and shows it at one", () => {
+    const quiet = buildStaffActivityLines({ ...zeros, referralEdits: 0 }, 0);
+    expect(quiet.map((l) => l.label)).not.toContain("REFERRAL NAME EDITS");
+    const busy = buildStaffActivityLines({ ...zeros, billsEditedModified: 1, referralEdits: 1 }, 0);
+    expect(busy.map((l) => l.label)).toEqual(["BILLS EDITED/MODIFIED", "REFERRAL NAME EDITS"]);
+  });
+
+  it("keeps the owner's reading order and marks which lines nest under the anchor", () => {
+    const lines = buildStaffActivityLines(
+      {
+        billsEditedModified: 9,
+        amountTestEdits: 1,
+        referralEdits: 2,
+        cancellations: 1,
+        refunds: 1,
+        bookReroutes: 1,
+        deletions: 1,
+        otherChanges: 1,
+        reprints: 3,
+      },
+      4,
+    );
+    expect(lines.map((l) => `${l.label}=${l.value}${l.sub ? " (sub)" : ""}`)).toEqual([
+      "BILLS EDITED/MODIFIED=9",
+      "AMOUNT / TEST EDITS=1 (sub)",
+      "REFERRAL NAME EDITS=2 (sub)",
+      "CANCELLATIONS=1 (sub)",
+      "REFUNDS=1 (sub)",
+      "BOOK RE-ROUTES=1 (sub)",
+      "BILLS DELETED=1 (sub)",
+      "OTHER BILL CHANGES=1 (sub)",
+      "VOUCHER EDITS=4 (sub)",
+      "RECEIPTS RE-PRINTED=3",
+    ]);
   });
 });
