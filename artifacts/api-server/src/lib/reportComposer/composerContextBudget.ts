@@ -74,6 +74,14 @@ export const COMPOSER_MAX_OUTPUT_TOKENS = 4096;
  */
 export const CLOUD_COMPOSER_MAX_CONTEXT_TOKENS = 16_384;
 
+/**
+ * The largest answer CARE will ask a cloud model for on the truncation retry.
+ * The first attempt uses the plan's own reserve; a `finish_reason: length`
+ * answer means that number was too small, and doubling it once is the fix that
+ * does not require the radiologist to retype anything.
+ */
+export const CLOUD_COMPOSER_MAX_OUTPUT_RETRY_TOKENS = 16_384;
+
 /** Rough text-token cost of the prompt itself (same chars/4 convention as contextBudget). */
 export function composerPromptTextTokens(systemPrompt: string, userPrompt: string): number {
   return Math.ceil(((systemPrompt ?? "").length + (userPrompt ?? "").length) / 4);

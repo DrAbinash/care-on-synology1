@@ -164,6 +164,34 @@ export const BUILTIN_MODEL_CAPABILITIES: BuiltinModelCapability[] = [
     experimental: true,
     displayName: "Qwen3-VL-Plus (Alibaba Cloud Vision)",
   },
+  /**
+   * Qwen4-35B-A3B — the id the clinic's own Model Studio workspace serves, and
+   * the reason this row exists. Without it every image send to the model was
+   * refused with `model_not_vision_capable`, because an unlisted cloud id fails
+   * closed here rather than being trusted by name.
+   *
+   * Reachability was proven against the live endpoint on 2026-12-05, not from a
+   * model card: the Settings probe returned `empty_final_content`, a code this
+   * codebase emits only AFTER an HTTP 200 whose body carried no answer text. An
+   * unauthorised or unknown id surfaces the vendor's own error string instead.
+   * The 10-token probe is simply too small for a model that thinks first — which
+   * is the whole subject of `cloudReasoning.ts`.
+   *
+   * Placed after the two existing Qwen rows on purpose: `defaultModelForProvider`
+   * returns the FIRST vision row, so inserting here would move every default in
+   * the product to a model the composer has never drafted against.
+   */
+  {
+    provider: "qwen",
+    model: "qwen4-35b-a3b",
+    supportsVision: true,
+    supportsGroundedJson: true,
+    supportsLongContext: true,
+    phiEligible: false,
+    isLocal: false,
+    experimental: true,
+    displayName: "Qwen4-35B-A3B (Model Studio)",
+  },
   {
     provider: "zai",
     model: "glm-5.3-flash",
