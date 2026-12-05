@@ -61,6 +61,10 @@ interface ProviderInfo {
   supportsVision?: boolean;
   supportsText?: boolean;
   execution?: "LOCAL" | "CLOUD";
+  /** Stored thinking level; null means the clinic never chose one. */
+  cloudReasoning?: string | null;
+  /** Set by the server from its own allowlist — the screen does not keep a copy. */
+  supportsCloudReasoning?: boolean;
 }
 
 interface ProviderDraft {
@@ -71,6 +75,8 @@ interface ProviderDraft {
   defaultModel: string;
   displayName: string;
   supportsVision: boolean;
+  /** auto | off | low | medium | high — one value the clinic sets once. */
+  cloudReasoning?: string;
   showKey: boolean;
   testStatus: "idle" | "testing" | "ok" | "fail";
   testMessage: string;
@@ -349,6 +355,33 @@ function ProviderCard({
           )}
         </div>
       </div>
+
+      {/* Thinking level — cloud providers whose vendor documents a switch. */}
+      {meta.supportsCloudReasoning && (
+        <div className="space-y-1.5">
+          <label className="text-xs font-semibold text-muted-foreground">
+            Thinking (reasoning) level
+          </label>
+          <select
+            value={draft.cloudReasoning ?? "off"}
+            onChange={(e) => onChange({ cloudReasoning: e.target.value })}
+            className="w-full h-9 px-3 text-xs rounded-lg border bg-background"
+            data-testid="cloud-reasoning-select"
+          >
+            <option value="off">Off — answer directly (fastest)</option>
+            <option value="low">Low — short thinking pass</option>
+            <option value="medium">Medium — longer thinking pass</option>
+            <option value="high">High — up to 12,288 thinking tokens</option>
+            <option value="auto">Vendor default — let the model decide</option>
+          </select>
+          <p className="text-[10px] text-muted-foreground">
+            Applies to drafts and chat for this provider. A thinking pass is paid for
+            out of the answer limit, so CARE raises the limit to match; if the answer
+            still runs out of room the draft is refused, never saved half-written.
+            Sent as a stream, which is the only way some vendors accept thinking.
+          </p>
+        </div>
+      )}
 
       {isLocalCompat && (
         <label className="flex items-center gap-2 text-xs cursor-pointer">
@@ -821,6 +854,10 @@ export function AiReportingPanel() {
         defaultModel,
         displayName: pd.displayName ?? (p === "local_openai_compatible" ? "Bonsai 2 27B" : ""),
         supportsVision: pd.supportsVision !== false,
+        // An unset knob displays as "off", which is what the server sends for it.
+        // Showing "auto" here would promise a vendor default the request does not
+        // ask for, and the select would move on its first save.
+        cloudReasoning: pd.cloudReasoning ?? "off",
         showKey: false,
         testStatus: "idle",
         testMessage: "",
@@ -953,6 +990,12 @@ export function AiReportingPanel() {
         defaultModel: d.defaultModel,
         displayName: d.displayName,
         supportsVision: d.supportsVision,
+        // Sent only for a provider the server said it takes a level for. Every
+        // draft carries a value (the select always shows one), so an unconditional
+        // key would make Save fail with a 400 on Gemini and Anthropic.
+        ...(data?.providers?.[p]?.supportsCloudReasoning
+          ? { cloudReasoning: d.cloudReasoning ?? "off" }
+          : {}),
       };
     }
     saveMutation.mutate({ global: globalDraft, providers });

@@ -69,6 +69,8 @@ import {
   cloudTextPhiAllowed,
   detectPhiCategories,
   scrubPhiText,
+  isCloudReasoningEffort,
+  CLOUD_REASONING_PROVIDERS,
   type PhiCategory,
 } from "@workspace/ai-providers";
 import { radiologyWorklistTable } from "@workspace/db/schema";
@@ -687,6 +689,15 @@ router.get("/settings", async (req, res): Promise<void> => {
       hasApiKey: p.hasApiKey,
       hasEndpointUrl: p.hasEndpointUrl,
       defaultModel: p.defaultModel ?? null,
+      // The stored thinking knob, so the Settings screen shows what the lane will
+      // actually send instead of a select that always snaps back to the default.
+      // null = never configured, which the server resolves to "off"; the UI
+      // mirrors that one rule rather than inventing its own.
+      cloudReasoning: p.cloudReasoning ?? null,
+      // Which providers the server will accept a level for, from the same list it
+      // validates against. The screen does not keep its own copy, so a provider
+      // cannot grow a select that its own save then rejects with a 400.
+      supportsCloudReasoning: CLOUD_REASONING_PROVIDERS.includes(p.provider),
       // E3 — the raw endpoint is where study data goes: an internal LAN address
       // (Ollama, an OpenAI-compatible gateway). This route cannot be gated on
       // `canConfigure`, because three reporting surfaces read it (the workspace
@@ -777,6 +788,8 @@ router.post("/settings", async (req, res): Promise<void> => {
       supportsVision?: boolean;
       supportsText?: boolean;
       jsonMode?: boolean;
+      /** Per-provider cloud thinking knob: auto | off | low | medium | high. */
+      cloudReasoning?: string;
     }>;
   };
 
@@ -857,6 +870,31 @@ router.post("/settings", async (req, res): Promise<void> => {
     }
   }
 
+  // Validated for EVERY provider before the first write, not inside the loop:
+  // a save that applied three providers and then rejected the fourth reads to the
+  // operator as "saved", which is the failure mode this screen's whole allowlist
+  // exists to avoid. `cloudReasoning` is refused rather than ignored for a
+  // provider with no documented switch — a knob that silently does nothing is
+  // worse than one the screen does not show.
+  if (providersIn) {
+    for (const [provName, pd] of Object.entries(providersIn)) {
+      if (pd?.cloudReasoning === undefined) continue;
+      const value = pd.cloudReasoning;
+      if (!CLOUD_REASONING_PROVIDERS.includes(provName)) {
+        res.status(400).json({
+          error: `${provName} has no configurable thinking level.`,
+        });
+        return;
+      }
+      if (!isCloudReasoningEffort(value)) {
+        res.status(400).json({
+          error: `Unknown thinking level "${String(value)}" for ${provName}.`,
+        });
+        return;
+      }
+    }
+  }
+
   for (const provName of BUILTIN_PROVIDER_NAMES) {
     const pd = providersIn?.[provName];
     if (!pd) continue;
@@ -896,6 +934,27 @@ router.post("/settings", async (req, res): Promise<void> => {
         supportsVision: pd.supportsVision !== false,
         supportsText: pd.supportsText !== false,
         jsonMode: pd.jsonMode === true ? true : (prevJson.jsonMode === true),
+      });
+    }
+
+    // The thinking level lives in `settings_json`, not a column: it is one
+    // provider's preference among several that already share that object, and a
+    // migration for a four-value enum would be the third place a provider's
+    // configuration is decided. Merged, never replaced — and a credential was
+    // never stored here, so nothing in this object is secret.
+    if (pd.cloudReasoning !== undefined) {
+      const prevJson = existing[0]?.settingsJson
+        ? (() => {
+            try {
+              return JSON.parse(existing[0].settingsJson!) as Record<string, unknown>;
+            } catch {
+              return {};
+            }
+          })()
+        : {};
+      update.settingsJson = JSON.stringify({
+        ...prevJson,
+        cloudReasoning: pd.cloudReasoning,
       });
     }
 

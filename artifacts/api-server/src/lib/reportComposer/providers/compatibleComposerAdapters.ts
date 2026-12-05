@@ -16,6 +16,9 @@ import {
   assertVisionCapable,
   estimateUsageCostUsd,
   COMPATIBLE_PROVIDER_DEFAULTS,
+  cloudReasoningBody,
+  maxTokensWithThinking,
+  type CompatibleChatResult,
   type CompatibleImagePart,
 } from "@workspace/ai-providers";
 import type {
@@ -28,6 +31,7 @@ import type {
 import { modelCapabilities } from "./modelRegistry";
 import { assertGatewayPrivacy, type PixelEgressProof } from "./gatewayPrivacy";
 import { resolveCloudComposerConfig, type CloudComposerProvider } from "./cloudComposerConfig";
+import { CLOUD_COMPOSER_MAX_OUTPUT_RETRY_TOKENS } from "../composerContextBudget";
 import { resolveAiSecurityPolicy } from "../../ai/aiSecurityPolicy";
 import {
   deidentifyImagesForCloudEgress,
@@ -136,8 +140,13 @@ async function composeViaSharedTransport(
   provider: CloudId,
   request: ComposerProviderRequest,
 ): Promise<ComposerProviderResult> {
+  // The Composer's own model setting wins; then the model named in AI Provider
+  // Settings; then the vendor default. The middle term is new: without it a
+  // clinic that configured its model in one screen and left the other alone got
+  // a draft from a model neither of them named.
+  const cfg = await resolveCloudComposerConfig(provider);
   const model =
-    (request.model || "").trim() || COMPATIBLE_PROVIDER_DEFAULTS[provider]?.defaultModel || "";
+    (request.model || "").trim() || cfg.defaultModel || COMPATIBLE_PROVIDER_DEFAULTS[provider]?.defaultModel || "";
   const imageCount = request.images?.length ?? 0;
   const execution = "CLOUD" as const;
 
@@ -160,7 +169,6 @@ async function composeViaSharedTransport(
   // verification are the expensive steps, and neither should run for a provider
   // the admin has switched off. Nothing here dials out — this is one settings
   // read — so no clinical text is exposed by ordering it first.
-  const cfg = await resolveCloudComposerConfig(provider);
   if (!cfg.apiKey) {
     return failed(
       provider,
@@ -245,31 +253,72 @@ async function composeViaSharedTransport(
     base64: i.base64,
   }));
 
-  const r = await openAiCompatibleChat({
-    provider,
-    baseURL: cfg.baseURL,
-    apiKey: cfg.apiKey,
-    model,
-    systemPrompt: privacy.systemPrompt,
-    userPrompt: privacy.userPrompt,
-    images,
-    temperature: request.temperature,
-    timeoutMs: request.timeoutMs,
-    // "Output limits are configured": without this the vendor's own default
-    // caps a long report mid-sentence and the JSON arrives unparseable.
-    ...(request.maxTokens != null ? { maxTokens: request.maxTokens } : {}),
-    jsonMode: request.jsonMode !== false,
-    // Qwen3 and GLM both default to a reasoning pass that slows the draft and
-    // can break JSON parsing; the composer wants the direct answer.
-    extraBody:
-      provider === "qwen"
-        ? { enable_thinking: false }
-        : provider === "zai"
-          ? { thinking: { type: "disabled" } }
-          : undefined,
-  });
+  // ─── Thinking: the clinic's knob, not a constant ────────────────────────────
+  // This used to be `provider === "qwen" ? { enable_thinking: false }`, applied to
+  // every Qwen model on every job, which is how a reasoning model ended up
+  // reporting a radiology draft it had been forbidden from reasoning about. The
+  // level now comes from AI Provider Settings, and the output allowance grows to
+  // cover it: thinking tokens are billed out of `max_tokens`, so enabling a think
+  // without widening the ceiling is how a report gets cut in half.
+  const reasoning = cloudReasoningBody(provider, cfg.cloudReasoning);
+  const answerTokens = request.maxTokens ?? null;
+  const baseURL = cfg.baseURL;
+  const apiKey = cfg.apiKey;
+
+  const sendOnce = (answerAllowance: number | null): Promise<CompatibleChatResult> =>
+    openAiCompatibleChat({
+      provider,
+      baseURL,
+      apiKey,
+      model,
+      systemPrompt: privacy.systemPrompt,
+      userPrompt: privacy.userPrompt,
+      images,
+      temperature: request.temperature,
+      timeoutMs: request.timeoutMs,
+      // "Output limits are configured": without this the vendor's own default
+      // caps a long report mid-sentence and the JSON arrives unparseable.
+      ...(answerAllowance != null
+        ? { maxTokens: maxTokensWithThinking(answerAllowance, reasoning) }
+        : {}),
+      jsonMode: request.jsonMode !== false,
+      ...(reasoning.needsStream ? { stream: true } : {}),
+      extraBody: reasoning.body,
+    });
+
+  let r = await sendOnce(answerTokens);
+
+  // One bounded retry, and only for the failure this file can actually fix.
+  // `cloud_output_truncated` means the vendor ran out of room, not that the model
+  // had nothing to say, and the room is a number CARE chose. Asking for double,
+  // capped at the composer's own ceiling, converts the most common truncation
+  // (a think that ate the answer) into a draft; a second `length` is reported as
+  // the failure it is instead of silently shipping half a report.
+  if (!r.ok && r.safeError === "cloud_output_truncated" && answerTokens != null) {
+    const wider = Math.min(CLOUD_COMPOSER_MAX_OUTPUT_RETRY_TOKENS, answerTokens * 2);
+    if (wider > answerTokens) r = await sendOnce(wider);
+  }
 
   if (!r.ok) {
+    // The cloud's own truncation code becomes the one the radiologist already has
+    // words for. `jobStatusNotice.ts` explains `composer_output_truncated` as
+    // "nothing was written to your report", which is exactly true here; passing
+    // the transport code straight through would have shown a bare code instead.
+    if (r.safeError === "cloud_output_truncated") {
+      return {
+        ok: false,
+        provider,
+        model: r.model,
+        safeError: "composer_output_truncated",
+        detail:
+          `The cloud model reached its output limit part-way through and the answer was not `
+          + `saved. CARE asked for ${maxTokensWithThinking(answerTokens ?? 0, reasoning)} output tokens `
+          + `(the last ${reasoning.thinkingReserveTokens} of them reserved for the model's own `
+          + `reasoning). ${reasoning.effort !== "off" ? "Lower the thinking level, or compose one section at a time." : "Compose one section at a time."}`,
+        latencyMs: r.latencyMs,
+        execution,
+      };
+    }
     return {
       ok: false,
       provider,

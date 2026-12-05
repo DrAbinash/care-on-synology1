@@ -12,11 +12,19 @@ import {
 } from "./openAiCompatible";
 import { estimateUsageCostUsd } from "./pricing";
 import { assertVisionCapable } from "./builtinModelCapabilities";
+import { cloudReasoningBody, maxTokensWithThinking, readCloudReasoningSetting, type CloudReasoningEffort } from "./cloudReasoning";
 
 export type OpenAiCompatibleProviderOptions = {
   allowEmptyApiKey?: boolean;
   /** Default false for local servers that may lack response_format support. */
   defaultJsonMode?: boolean;
+  /**
+   * Overrides the stored `ai_provider_settings` knob for this instance. Omitted
+   * means "read the row", which is what makes the setting apply to every lane —
+   * the composer builds its transport directly, while the interactive and
+   * overnight lanes arrive here through a factory that never saw the setting.
+   */
+  cloudReasoning?: CloudReasoningEffort | null;
 };
 
 export class OpenAiCompatibleProvider implements AiProvider {
@@ -39,8 +47,14 @@ export class OpenAiCompatibleProvider implements AiProvider {
     }));
     const defaults = COMPATIBLE_PROVIDER_DEFAULTS[this.providerName];
     const model = opts.model || defaults?.defaultModel || "unknown";
-    const extraBody =
-      this.providerName === "qwen" ? { enable_thinking: false } : undefined;
+    // The clinic's thinking knob, read off the provider row that constructed this
+    // instance. An unset row resolves to `off`, which is exactly the
+    // `{ enable_thinking: false }` this line used to hardcode for Qwen, so the
+    // lane changes only when an administrator changes it.
+    const reasoning = cloudReasoningBody(
+      this.providerName,
+      this.opts.cloudReasoning ?? (await readCloudReasoningSetting(this.providerName)),
+    );
 
     if (images.length > 0) {
       const vis = assertVisionCapable(this.providerName, model);
@@ -84,11 +98,14 @@ export class OpenAiCompatibleProvider implements AiProvider {
       userPrompt: opts.prompt,
       images: images.length > 0 ? images : undefined,
       temperature: opts.temperature,
-      maxTokens: opts.maxTokens,
+      // The reasoning pass is paid for out of `max_tokens`, so the allowance the
+      // caller asked for is the ANSWER allowance and the think sits on top of it.
+      maxTokens: opts.maxTokens != null ? maxTokensWithThinking(opts.maxTokens, reasoning) : undefined,
       timeoutMs: opts.timeoutMs,
       jsonMode: this.opts.defaultJsonMode ?? false,
       allowEmptyApiKey: allowEmpty,
-      extraBody,
+      ...(reasoning.needsStream ? { stream: true } : {}),
+      extraBody: reasoning.body,
       // SECURITY: Enforce DNS binding and disable redirects for local providers.
       enforceLocalBinding: isLocalOpenAiCompatibleProvider(this.providerName),
     });
@@ -122,7 +139,10 @@ export class OpenAiCompatibleProvider implements AiProvider {
           ...baseDiag,
           httpStatus: null,
           responseLength: 0,
-          finishReason: null,
+          // Was the ANSWER truncated, or did the model never produce one? The
+          // difference decides whether the fix is a bigger budget or a different
+          // model, and "stop" written into this field by hand hid it.
+          finishReason: r.finishReason ?? null,
           errorClass: "CompatibleProviderError",
           errorCode: r.safeError.split(":")[0] ?? "COMPATIBLE_PROVIDER_ERROR",
           errorMessage: r.safeError,
@@ -138,7 +158,7 @@ export class OpenAiCompatibleProvider implements AiProvider {
         ...baseDiag,
         httpStatus: 200,
         responseLength: r.text.length,
-        finishReason: "stop",
+        finishReason: r.finishReason ?? "stop",
         errorClass: null,
         errorCode: null,
         errorMessage: null,
@@ -192,6 +212,15 @@ export class OpenAiCompatibleProvider implements AiProvider {
       }
     }
 
+    // The probe asks the question the lane will actually ask. Without this the
+    // Settings screen's green tick described a request the composer no longer
+    // makes: a clinic that switched thinking ON would see "CONNECTED" from a
+    // parameter-free probe and empty answers from every draft, and a clinic that
+    // left it OFF would see a probe that relied on the vendor's default holding.
+    const probeReasoning = cloudReasoningBody(
+      this.providerName,
+      this.opts.cloudReasoning ?? (await readCloudReasoningSetting(this.providerName)),
+    );
     const r = await openAiCompatibleChat({
       provider: this.providerName,
       baseURL: this.baseURL,
@@ -199,13 +228,33 @@ export class OpenAiCompatibleProvider implements AiProvider {
       model: probe,
       userPrompt: "Reply with exactly the word: CONNECTED",
       temperature: 0,
-      maxTokens: 10,
+      // Ten tokens is the ANSWER allowance; a thinking pass gets room on top, so
+      // an enabled knob cannot make a working endpoint read as broken.
+      maxTokens: maxTokensWithThinking(10, probeReasoning),
       timeoutMs: 30_000,
       jsonMode: false,
       allowEmptyApiKey: allowEmpty,
+      ...(probeReasoning.needsStream ? { stream: true } : {}),
+      extraBody: probeReasoning.body,
       enforceLocalBinding: isLocalOpenAiCompatibleProvider(this.providerName),
     });
-    if (!r.ok) return { ok: false, message: `${r.safeError}${note}` };
+    if (!r.ok) {
+      // `empty_final_content` on a ten-token probe almost always means the model
+      // is reachable and thinking: the vendor answered 200, spent the whole
+      // budget on reasoning and left `content` empty. Saying only the code is
+      // what made a working endpoint look broken (measured 2026-12-05 with
+      // qwen4-35b-a3b), so the two cases are named apart here.
+      if (r.safeError === "empty_final_content") {
+        const thought = r.finishReason === "length";
+        return {
+          ok: false,
+          message: thought
+            ? `${r.safeError} — the endpoint answered, but the model used the whole 10-token probe on reasoning and wrote no answer. It is reachable; the probe is too small for a thinking model.`
+            : `${r.safeError}${note}`,
+        };
+      }
+      return { ok: false, message: `${r.safeError}${note}` };
+    }
     return { ok: true, message: `${r.text.slice(0, 200)}${note}`, availableModels };
   }
 
@@ -227,6 +276,14 @@ export class OpenAiCompatibleProvider implements AiProvider {
       this.opts.allowEmptyApiKey === true ||
       defaults?.allowEmptyApiKey === true ||
       isLocalOpenAiCompatibleProvider(this.providerName);
+    // Same reasoning as the connection probe: a vision model that thinks must be
+    // tested the way the composer will use it, or the tick describes a request
+    // nothing ever sends. The clinic's `qwen4-35b-a3b` answers 200-empty at 16
+    // tokens, which previously read as "vision not available" on a working model.
+    const visionReasoning = cloudReasoningBody(
+      this.providerName,
+      this.opts.cloudReasoning ?? (await readCloudReasoningSetting(this.providerName)),
+    );
     const r = await openAiCompatibleChat({
       provider: this.providerName,
       baseURL: this.baseURL,
@@ -235,10 +292,12 @@ export class OpenAiCompatibleProvider implements AiProvider {
       userPrompt: "Reply with exactly the word: VISION_OK",
       images: [{ mimeType: "image/jpeg", base64: tinyJpegBase64 }],
       temperature: 0,
-      maxTokens: 16,
+      maxTokens: maxTokensWithThinking(16, visionReasoning),
       timeoutMs: 60_000,
       jsonMode: false,
       allowEmptyApiKey: allowEmpty,
+      ...(visionReasoning.needsStream ? { stream: true } : {}),
+      extraBody: visionReasoning.body,
       enforceLocalBinding: isLocalOpenAiCompatibleProvider(this.providerName),
     });
     if (!r.ok) return { ok: false, message: r.safeError };

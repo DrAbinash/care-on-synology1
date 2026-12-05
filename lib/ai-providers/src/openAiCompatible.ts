@@ -37,6 +37,17 @@ export type CompatibleChatRequest = {
   /** Provider-specific body extras (e.g. Qwen enable_thinking:false). */
   extraBody?: Record<string, unknown>;
   /**
+   * Send the request as an SSE stream and reassemble the answer here.
+   *
+   * Not a performance option. DashScope rejects `enable_thinking: true` on a
+   * non-streaming call for the open-source Qwen editions — the vendor's own
+   * error is `parameter.enable_thinking only support stream call` — and Z.ai's
+   * GLM behaves the same way, so a thinking request that CARE wants answered has
+   * to be streamed or it never reaches the model. The caller sets this from
+   * `cloudReasoningBody().needsStream`; the result is the same shape either way.
+   */
+  stream?: boolean;
+  /**
    * SECURITY: When true, the transport uses a hardened fetch that:
    * 1. Pre-resolves DNS and validates ALL IPs are private/LAN
    * 2. Binds the connection to the validated IP (eliminates DNS rebinding)
@@ -54,6 +65,19 @@ export type CompatibleUsage = {
   totalTokens: number | null;
 };
 
+/**
+ * Why the vendor stopped writing, verbatim from `choices[0].finish_reason`
+ * (`stop` | `length` | `tool_calls` | …), or null when the server did not say.
+ *
+ * This field is the whole reason a cloud draft can now be believed. Without it
+ * a 200 whose answer was cut at `max_tokens` — the normal outcome when a thinking
+ * model spends the budget on reasoning — was returned as `ok: true`, parsed as
+ * broken JSON, and filed as a successful send. `length` is a FAILURE with its own
+ * code (`composer_output_truncated`), the same rule the Ollama lane has applied to
+ * `done_reason: "length"` since #904.
+ */
+export type CompatibleFinishReason = string | null;
+
 export type CompatibleChatResult =
   | {
       ok: true;
@@ -62,6 +86,7 @@ export type CompatibleChatResult =
       model: string;
       latencyMs: number;
       usage: CompatibleUsage;
+      finishReason: CompatibleFinishReason;
     }
   | {
       ok: false;
@@ -70,10 +95,108 @@ export type CompatibleChatResult =
       safeError: string;
       latencyMs: number;
       usage: CompatibleUsage;
+      finishReason?: CompatibleFinishReason;
     };
 
 function emptyUsage(): CompatibleUsage {
   return { promptTokens: null, completionTokens: null, totalTokens: null };
+}
+
+type SettledCompletion = {
+  text: string;
+  usage: CompatibleUsage;
+  finishReason: CompatibleFinishReason;
+};
+
+function usageFrom(raw: unknown): CompatibleUsage {
+  const u = raw as
+    | { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown }
+    | null
+    | undefined;
+  if (!u) return emptyUsage();
+  return {
+    promptTokens: typeof u.prompt_tokens === "number" ? u.prompt_tokens : null,
+    completionTokens: typeof u.completion_tokens === "number" ? u.completion_tokens : null,
+    totalTokens: typeof u.total_tokens === "number" ? u.total_tokens : null,
+  };
+}
+
+type LooseChoice = {
+  message?: { content?: unknown };
+  // Only `content` is ever read. A vendor's chain-of-thought arrives beside it on
+  // a streamed thinking response, and this file names no field for it, so there is
+  // no path that could put reasoning text in front of a patient — the invariant
+  // `emptyFinalContent.test.ts` enforces by scanning this source.
+  delta?: { content?: unknown };
+  finish_reason?: unknown;
+};
+
+async function readSingleCompletion(
+  client: OpenAI,
+  body: Record<string, unknown>,
+): Promise<SettledCompletion> {
+  // The SDK's `create()` returns a `Stream | ChatCompletion` union when the body
+  // is built dynamically, and `choices` is not on that union. The call below is
+  // non-streaming by construction, so the fields are read through one loose view
+  // instead of an `as` chain that would lie about the shape.
+  const resp = (await client.chat.completions.create(
+    body as unknown as Parameters<typeof client.chat.completions.create>[0],
+  )) as { choices?: unknown; usage?: unknown };
+  const choices = Array.isArray(resp.choices) ? (resp.choices as LooseChoice[]) : [];
+  const first = choices[0];
+  const raw = first?.message?.content;
+  return {
+    text: typeof raw === "string" ? raw : "",
+    usage: usageFrom(resp.usage),
+    finishReason: typeof first?.finish_reason === "string" ? first.finish_reason : null,
+  };
+}
+
+/**
+ * Consume an SSE chat completion and return it as one answer.
+ *
+ * `delta.reasoning_content` is skipped, not appended: the chain of thought is the
+ * model's working, and pasting it into Findings would put reasoning text in front
+ * of a patient. `stream_options.include_usage` is sent because a stream that is
+ * not asked reports no token counts at all, and CARE's cost/telemetry rows read
+ * them — but a server that rejects the parameter loses usage, not the answer, so
+ * that one rejection is retried without it.
+ */
+async function readStreamedCompletion(
+  client: OpenAI,
+  body: Record<string, unknown>,
+): Promise<SettledCompletion> {
+  const create = (extra: Record<string, unknown>) =>
+    client.chat.completions.create({
+      ...body,
+      ...extra,
+    } as unknown as Parameters<typeof client.chat.completions.create>[0]);
+
+  let stream: AsyncIterable<unknown>;
+  try {
+    stream = (await create({ stream: true, stream_options: { include_usage: true } })) as unknown as AsyncIterable<unknown>;
+  } catch (err: unknown) {
+    const status = (err as { status?: unknown } | null | undefined)?.status;
+    const message = err instanceof Error ? err.message : "";
+    if (status !== 400 || !/stream_options/i.test(message)) throw err;
+    stream = (await create({ stream: true })) as unknown as AsyncIterable<unknown>;
+  }
+
+  let text = "";
+  let usage: CompatibleUsage = emptyUsage();
+  let finishReason: CompatibleFinishReason = null;
+  for await (const chunk of stream as AsyncIterable<{
+    choices?: LooseChoice[];
+    usage?: unknown;
+  }>) {
+    const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : undefined;
+    const delta = choice?.delta;
+    if (typeof delta?.content === "string") text += delta.content;
+    if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
+    // DashScope reports usage on the terminal chunk only, with empty choices.
+    if (chunk?.usage) usage = usageFrom(chunk.usage);
+  }
+  return { text, usage, finishReason };
 }
 
 /**
@@ -165,17 +288,13 @@ export async function openAiCompatibleChat(
       ...(req.extraBody ?? {}),
     };
 
-    const resp = await client.chat.completions.create(
-      body as unknown as Parameters<typeof client.chat.completions.create>[0],
-    );
+    const answered = req.stream
+      ? await readStreamedCompletion(client, body)
+      : await readSingleCompletion(client, body);
 
-    const usageRaw = "usage" in resp ? resp.usage : undefined;
     const latencyMs = Date.now() - started;
-    const usage: CompatibleUsage = {
-      promptTokens: usageRaw?.prompt_tokens ?? null,
-      completionTokens: usageRaw?.completion_tokens ?? null,
-      totalTokens: usageRaw?.total_tokens ?? null,
-    };
+    const usage: CompatibleUsage = answered.usage;
+    const finishReason: CompatibleFinishReason = answered.finishReason;
 
     // Fail closed on the FINAL answer only. A server can answer 200 with the
     // visible `message.content` null, empty or whitespace while it spent the
@@ -187,10 +306,7 @@ export async function openAiCompatibleChat(
     // Only a non-empty string counts as an answer: an absent choice, a null
     // message, and a non-string `content` (an object/array would stringify to
     // something useless yet "non-blank") all fail the same way.
-    const choices = "choices" in resp && Array.isArray(resp.choices) ? resp.choices : [];
-    const rawContent = (choices[0] as { message?: { content?: unknown } } | undefined)?.message
-      ?.content;
-    const text = typeof rawContent === "string" ? rawContent : "";
+    const text = answered.text;
 
     if (!text.trim()) {
       return {
@@ -200,10 +316,26 @@ export async function openAiCompatibleChat(
         safeError: "empty_final_content",
         latencyMs,
         usage,
+        finishReason,
       };
     }
 
-    return { ok: true, text, provider, model, latencyMs, usage };
+    // The vendor said it ran out of room. Returning this as a draft is what made
+    // a truncated report look like a completed one; `ok: false` with the reason
+    // code lets the caller size the answer properly or say so out loud.
+    if (finishReason === "length") {
+      return {
+        ok: false,
+        provider,
+        model,
+        safeError: "cloud_output_truncated",
+        latencyMs,
+        usage,
+        finishReason,
+      };
+    }
+
+    return { ok: true, text, provider, model, latencyMs, usage, finishReason };
   } catch (err: unknown) {
     const latencyMs = Date.now() - started;
     // PHI-safe failure classification — the same contract the Ollama lane

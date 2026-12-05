@@ -18,6 +18,7 @@ import { classifyEffectiveLocality } from "./providerLocality";
 import { rewriteUrlToValidatedIp, assertNoRedirect, hardenedLocalRequest } from "./hardenedTransport";
 import { CANONICAL_OLLAMA_ENDPOINT, CANONICAL_LOCAL_CHAT_VISION_MODEL } from "./canonicalLocalAi";
 import { classifyOllamaModelVisionByName } from "./builtinModelCapabilities";
+import { isCloudReasoningEffort, type CloudReasoningEffort } from "./cloudReasoning";
 
 // Canonical on-prem Local AI (chat/vision) values live in ./canonicalLocalAi.ts —
 // the single definition the pipeline layer re-exports. Re-exported here so
@@ -1078,6 +1079,28 @@ export interface ProviderDbRow {
   hasEndpointUrl: boolean;
   defaultModel: string | null;
   endpointUrl: string | null;
+  /**
+   * The stored thinking knob for this provider (`settings_json.cloudReasoning`),
+   * or null when the clinic never set one. Read from the same row as
+   * `defaultModel` so "which model, thinking how hard" is one settings lookup.
+   */
+  cloudReasoning: CloudReasoningEffort | null;
+}
+
+/**
+ * `settings_json` is free-form JSON an older build, a hand-edited row or a
+ * truncated write can make unreadable. An unreadable knob is no knob: the
+ * vendor's own default applies, which is what happened before the setting
+ * existed.
+ */
+function cloudReasoningFromSettingsJson(raw: string | null | undefined): CloudReasoningEffort | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { cloudReasoning?: unknown };
+    return isCloudReasoningEffort(parsed?.cloudReasoning) ? parsed.cloudReasoning : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1106,6 +1129,7 @@ export async function loadProviderConfigs(): Promise<ProviderDbRow[]> {
         hasEndpointUrl: !!(row?.endpointUrl),
         defaultModel: row?.defaultModel ?? null,
         endpointUrl: row?.endpointUrl ?? null,
+        cloudReasoning: cloudReasoningFromSettingsJson(row?.settingsJson),
       };
     })
   );
@@ -1130,6 +1154,7 @@ export async function loadProviderConfig(name: string): Promise<ProviderDbRow | 
     hasEndpointUrl: !!(row.endpointUrl),
     defaultModel: row.defaultModel ?? null,
     endpointUrl: row.endpointUrl ?? null,
+    cloudReasoning: cloudReasoningFromSettingsJson(row.settingsJson),
   };
 }
 
@@ -2146,6 +2171,7 @@ export * from "./openAiCompatible";
 export * from "./pricing";
 export * from "./builtinModelCapabilities";
 export * from "./cloudImagePolicy";
+export * from "./cloudReasoning";
 export * from "./phiText";
 export { OpenAiCompatibleProvider } from "./openAiCompatibleProvider";
 // Hardened transport — DNS binding, redirect control, IP validation for local providers.

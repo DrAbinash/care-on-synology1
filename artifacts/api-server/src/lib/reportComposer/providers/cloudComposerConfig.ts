@@ -21,9 +21,11 @@ import {
   COMPATIBLE_PROVIDER_DEFAULTS,
   getProviderApiKey,
   getProviderEndpointUrl,
+  isCloudReasoningEffort,
   loadProviderConfig,
   readEnvApiKey,
   readEnvBaseUrl,
+  type CloudReasoningEffort,
 } from "@workspace/ai-providers";
 import type { ComposerProviderName } from "./types";
 import { logger } from "../../logger";
@@ -36,6 +38,26 @@ export type CloudComposerConfig = {
   baseURL: string | null;
   /** True when a key exists in DB or env — the policy gate's question. */
   keyConfigured: boolean;
+  /**
+   * The model named in AI Provider Settings, verbatim.
+   *
+   * Read here because the composer used to resolve its cloud model from
+   * CARE's built-in capability table (`defaultModelForProvider`) instead: the
+   * admin typed `qwen4-35b-a3b` into the Default Model box, saw "Connected", and
+   * every overnight draft still went to whatever row the table listed first. A
+   * settings screen whose saved value changes nothing is worse than no screen.
+   *
+   * Null means the row has no saved model, which is the only case a built-in
+   * default may stand in for it.
+   */
+  defaultModel: string | null;
+  /**
+   * The per-provider thinking knob, or null when the clinic never set one.
+   * Null resolves to `off` in `cloudReasoningBody`, which is the request this
+   * lane sent before the setting existed — deliberately not `auto`, because
+   * "unset" must never silently start a paid reasoning pass on every clinic.
+   */
+  cloudReasoning: CloudReasoningEffort | null;
   /**
    * Did the admin switch this provider ON?
    *
@@ -85,15 +107,17 @@ export async function resolveCloudComposerConfig(
   let dbKey: string | null = null;
   let dbUrl: string | null = null;
   let enabled: boolean | null = null;
+  let defaultModel: string | null = null;
+  let cloudReasoning: CloudReasoningEffort | null = null;
   let configLookupFailed = false;
   try {
     dbKey = await getProviderApiKey(provider);
     dbUrl = await getProviderEndpointUrl(provider);
-    // One row read, same table, same transaction-level failure mode: a settings
-    // row that exists is an admin statement, so its `isEnabled` is honoured. A
-    // missing row is not a statement at all and leaves `enabled` null.
+    // `enabled === false` is an admin statement; a missing row is not.
     const row = await loadProviderConfig(provider);
     enabled = row ? row.isEnabled : null;
+    defaultModel = (row?.defaultModel ?? "").trim() || null;
+    cloudReasoning = row?.cloudReasoning ?? null;
   } catch (err) {
     configLookupFailed = true;
     logger.error(
@@ -117,6 +141,8 @@ export async function resolveCloudComposerConfig(
     baseURL,
     keyConfigured: Boolean(apiKey),
     enabled,
+    defaultModel,
+    cloudReasoning,
     configLookupFailed,
   };
 }

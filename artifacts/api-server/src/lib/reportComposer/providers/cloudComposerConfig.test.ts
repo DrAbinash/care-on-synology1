@@ -19,7 +19,11 @@ const h = vi.hoisted(() => ({
   envUrl: null as string | null,
   throwOnLookup: false,
   /** The `ai_provider_settings` row for this provider, or null when there is none. */
-  row: null as { isEnabled: boolean } | null,
+  row: null as {
+    isEnabled: boolean;
+    defaultModel?: string | null;
+    cloudReasoning?: string | null;
+  } | null,
 }));
 
 vi.mock("@workspace/ai-providers", () => ({
@@ -120,14 +124,54 @@ describe("resolveCloudComposerConfig", () => {
     // `enabled` and `configLookupFailed` are booleans about the admin's own
     // settings screen — they disclose nothing the UI does not already show, and
     // `apiKey` is the only credential-bearing field.
+    //
+    // `defaultModel` and `cloudReasoning` are the two fields this shape grew, and
+    // both are values the admin typed into the same screen: a model id and one of
+    // five levels. Pinned to null here under a secret-bearing key so that a future
+    // change which derives either from the key fails this test rather than leaking.
     expect(keys).toEqual([
       "apiKey",
       "baseURL",
+      "cloudReasoning",
       "configLookupFailed",
+      "defaultModel",
       "enabled",
       "keyConfigured",
       "provider",
     ]);
+    expect(cfg.defaultModel).toBeNull();
+    expect(cfg.cloudReasoning).toBeNull();
+  });
+
+  describe("the model and thinking level the admin saved", () => {
+    it("carries the saved model so Default Model decides what is sent", async () => {
+      // The defect this closes: the composer resolved its cloud model from CARE's
+      // built-in capability table, so an admin who typed qwen4-35b-a3b into the
+      // box and saw "Connected" still got drafts from another model entirely.
+      h.dbKey = "sk-from-settings";
+      h.row = { isEnabled: true, defaultModel: "qwen4-35b-a3b", cloudReasoning: "medium" };
+      const cfg = await resolveCloudComposerConfig("qwen");
+      expect(cfg.defaultModel).toBe("qwen4-35b-a3b");
+      expect(cfg.cloudReasoning).toBe("medium");
+    });
+
+    it("leaves the model null for a row that never set one, so a default may stand in", async () => {
+      h.dbKey = "sk-from-settings";
+      h.row = { isEnabled: true, defaultModel: "   " };
+      const cfg = await resolveCloudComposerConfig("qwen");
+      expect(cfg.defaultModel).toBeNull();
+      expect(cfg.cloudReasoning).toBeNull();
+    });
+
+    it("degrades both to null when the settings table is unreachable", async () => {
+      h.throwOnLookup = true;
+      h.envKey = "sk-from-env";
+      const cfg = await resolveCloudComposerConfig("qwen");
+      // No statement survives an outage, so the caller keeps yesterday's behaviour.
+      expect(cfg.defaultModel).toBeNull();
+      expect(cfg.cloudReasoning).toBeNull();
+      expect(cfg.configLookupFailed).toBe(true);
+    });
   });
 
   describe("the admin's ON/OFF switch", () => {
