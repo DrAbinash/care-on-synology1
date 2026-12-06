@@ -1,6 +1,6 @@
 /**
- * STAGE 1 PR-A — the overnight/shadow gateway cannot put a patient's frames in
- * front of a cloud provider with nobody in the room.
+ * STAGE 1 PR-A, kept and widened by Stage 2 — the overnight/shadow gateway cannot put
+ * a patient's frames in front of a cloud provider with nobody in the room.
  *
  * What this seam used to do: when the admin turned on `deepseekCloudVisionAllowed`
  * (or ran the A/B arm), every scheduled shadow tick re-sent the SAME DICOM frames
@@ -8,9 +8,13 @@
  * Two callers reach it — a cron tick and an admin self-test — and neither is a
  * clinician authorising a patient's pixels.
  *
- * The rule under test: the flag is necessary, the attestation is sufficient, and
- * an unattended job can produce neither. A refusal is filed rather than swallowed,
- * because "we did not send it, and here is why" is evidence and silence is not.
+ * The rule under test: the flag is necessary and the attestation is necessary, and an
+ * unattended job can produce neither. PR-A2 had made Development mode sufficient on its
+ * own; after the owner read a night of drafts on 2026-12-05 the images stopped going
+ * automatically, so the mode no longer opens this door in either direction — the
+ * attestation term is the same one Clinical mode already enforced. What still holds
+ * from PR-A2 is that a refusal is filed rather than swallowed, because "we did not send
+ * it, and here is why" is evidence and silence is not.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -296,7 +300,7 @@ describe("gatewayInferenceProvider — PR-A2 Development and Clinical modes", ()
     h.requestStructuredReport.mockResolvedValue(structured("Cloud answer."));
   }
 
-  it("Development: the admin's enablement alone reaches the cloud provider", async () => {
+  it("Development: the admin's enablement alone no longer reaches the cloud provider", async () => {
     cloudThenLocal();
     h.ops = { nightVisionProvider: "deepseek", deepseekCloudVisionAllowed: true };
     h.policy = {
@@ -306,28 +310,34 @@ describe("gatewayInferenceProvider — PR-A2 Development and Clinical modes", ()
       strictAudit: false,
     };
     const out = await gatewayInferenceProvider.infer(input());
-    expect(providersCalled()).toEqual(["ollama", "deepseek"]);
-    // The policy in `assertCloudImageEgress` only clears a send that carries both
-    // the provenance and the attestation, so the seam has to pass them down.
-    expect(h.generateAiResponse.mock.calls[1][3]).toMatchObject({
-      cloudVisionAllowed: true,
-      consentAttestedPerRequest: false,
-      requireAttestation: false,
-    });
-    // Which answer became the draft is what the structured-report seam is handed, so
-    // read it there rather than from a field of the stubbed validator.
+    // Stage 2: the unattended lane sends nothing cloud. A checkbox a cron tick reads is
+    // not somebody agreeing to move this patient's images.
+    expect(providersCalled()).toEqual(["ollama"]);
+    expect(h.audit).toHaveLength(2);
+    expect(h.audit[1]).toMatchObject({ provider: "deepseek", success: false, numImages: 2 });
+    // Named as the withholding reason for THIS mode, so the row cannot be misread as
+    // the Clinical rule firing: Development mode demands no attestation, and the lane
+    // still refuses to egress without one.
+    expect(String(h.audit[1].safeFailureReason)).toContain("NIGHT_LANE_CLOUD_FRAMES_WITHHELD");
+    expect(out.provenance.detail).toContain("FRAMES_WITHHELD_UNATTESTED");
+    // The draft stays the local answer, attributed to the model that produced it.
     const chain = await (
       h.requestStructuredReport.mock.calls[0] as unknown as [
         unknown,
         { selectChain: () => Promise<Array<{ provider: string; model: string; isLocal: boolean }>> },
       ]
     )[1].selectChain();
-    expect(chain[0].provider).toBe("deepseek");
-    expect(chain[0].isLocal).toBe(false);
+    expect(chain[0].provider).toBe("ollama");
+    expect(chain[0].isLocal).toBe(true);
     expect(out.draft.impression.length).toBeGreaterThan(0);
   });
 
-  it("Development: no refusal row, because nothing was refused", async () => {
+  it("Development: the same run WITH a clinician attestation still reaches the cloud provider", async () => {
+    // The positive control the case above needs. Without it, "Development mode closed
+    // the automatic send" and "this seam can never reach a cloud model" pass
+    // identically, and a later change that welded the seam shut would read as
+    // compliance instead of a regression. The seam stays for an attested, per-request
+    // call: images chosen for one study by a named person.
     cloudThenLocal();
     h.ops = { nightVisionProvider: "deepseek", deepseekCloudVisionAllowed: true };
     h.policy = {
@@ -336,11 +346,21 @@ describe("gatewayInferenceProvider — PR-A2 Development and Clinical modes", ()
       requireAttestation: false,
       strictAudit: false,
     };
-    await gatewayInferenceProvider.infer(input());
-    // local send + cloud send, and no third refusal row. A refusal row here would
-    // mean the Clinical attestation rule was still being applied.
+    await gatewayInferenceProvider.infer(
+      input({ imageConsent: { attestedBy: "staff-user:12", attestedAt: "2026-10-19T03:00:00.000Z" } }),
+    );
+    expect(providersCalled()).toEqual(["ollama", "deepseek"]);
+    // Two rows, both sends, no refusal: a refusal beside an attestation that named it
+    // would mean the attestation was ignored.
     expect(h.audit).toHaveLength(2);
     expect(h.audit.every((r) => r.success === true)).toBe(true);
+    const chain = await (
+      h.requestStructuredReport.mock.calls[0] as unknown as [
+        unknown,
+        { selectChain: () => Promise<Array<{ provider: string }>> },
+      ]
+    )[1].selectChain();
+    expect(chain[0].provider).toBe("deepseek");
   });
 
   it("Development without the opt-in still sends nothing cloud — the mode is not the permission", async () => {
@@ -391,7 +411,11 @@ describe("gatewayInferenceProvider — PR-A2 Development and Clinical modes", ()
       strictAudit: false,
     };
     h.auditFiled = false;
-    await gatewayInferenceProvider.infer(input());
+    // Attested, so this reaches the arm the assertion is about. An unfiled row only
+    // matters for an answer that was actually sent.
+    await gatewayInferenceProvider.infer(
+      input({ imageConsent: { attestedBy: "staff-user:12", attestedAt: "2026-10-19T03:00:00.000Z" } }),
+    );
     // Best-effort auditing is the ruling for this mode; making it block would turn a
     // database outage into a clinical outage.
     const chain = await (
@@ -482,5 +506,62 @@ describe("the image-send row claims only what the model produced", () => {
     expect(cloudRow, "the cloud arm filed no row").toBeDefined();
     expect(cloudRow!.success).toBe(false);
     expect(String(cloudRow!.safeFailureReason)).toMatch(/no usable clinical content/i);
+  });
+
+  /**
+   * The shape the owner actually read on 2026-12-05. Non-empty text, a valid
+   * contract envelope, and nothing in it — which "is the answer non-empty" cannot see
+   * and which every row of that night filed as a successful generation.
+   */
+  it("files a 200 whose draft envelope was empty as a failed generation", async () => {
+    h.generateAiResponse.mockResolvedValue({
+      ...localAnswer(),
+      text: '{"studyContext":{"studyInstanceUid":"x","imageCount":2},"findings":[],"measurements":[],"impression":[]}',
+    });
+    await gatewayInferenceProvider.infer(input());
+    expect(localRow().success).toBe(false);
+    expect(String(localRow().safeFailureReason)).toMatch(/no usable clinical content/i);
+  });
+
+  it("files prose that is not a contract draft as a failed generation", async () => {
+    // This is the 2026-11-26 case: HTTP 200, text, and PARSE_FAILED downstream. The
+    // gateway rejects the answer, so the egress row may not claim it produced one.
+    h.generateAiResponse.mockResolvedValue({
+      ...localAnswer(),
+      text: "I am unable to review these images without a clinical question.",
+    });
+    await gatewayInferenceProvider.infer(input());
+    expect(localRow().success).toBe(false);
+    expect(String(localRow().safeFailureReason)).toMatch(/no usable clinical content/i);
+  });
+
+  it("counts a finding that carries no words as no finding", async () => {
+    h.generateAiResponse.mockResolvedValue({
+      ...localAnswer(),
+      text: '{"findings":[{"key":"f1","text":"   "}],"impression":[]}',
+    });
+    await gatewayInferenceProvider.infer(input());
+    expect(localRow().success).toBe(false);
+  });
+
+  it("accepts findings alone, and an honest nil impression alone", async () => {
+    // Positive control for the three cases above: the rule is "something a clinician
+    // could read", not "the JSON parsed". A draft with only findings is usable, and so
+    // is the shipped prompt's own nil-review sentence with no findings at all —
+    // refusing that would file the honest answer as a failure.
+    h.generateAiResponse.mockResolvedValue({
+      ...localAnswer(),
+      text: '{"findings":[{"key":"f1","text":"Lateral ventricles are normal in size."}],"impression":[]}',
+    });
+    await gatewayInferenceProvider.infer(input());
+    expect(localRow().success).toBe(true);
+
+    h.audit.length = 0;
+    h.generateAiResponse.mockResolvedValue({
+      ...localAnswer(),
+      text: '{"findings":[],"impression":["No significant abnormality identified on the supplied images."]}',
+    });
+    await gatewayInferenceProvider.infer(input());
+    expect(localRow().success).toBe(true);
   });
 });

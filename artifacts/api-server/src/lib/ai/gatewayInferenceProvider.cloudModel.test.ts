@@ -103,6 +103,12 @@ function input(overrides: Record<string, unknown> = {}) {
     imageAnchors: [{ seriesUid: "1.2.s", sopUid: "1.2.i", frameNumber: 1 }],
     images: [{ ...JPEG, sopUid: "1.2.i1" }, JPEG],
     jobReference: "ai_shadow_job:4200",
+    // After Stage 2 this is what lets the cloud arm run at all: no attestation, no
+    // send, in either security mode. This file is about WHICH model the arm names, so
+    // its fixture carries the attestation and the two cases that study the refusal
+    // take it back out. `gatewayInferenceProvider.localOnly.test.ts` is where the
+    // gate itself is proven.
+    imageConsent: { attestedBy: "staff-user:12", attestedAt: "2026-10-19T03:00:00.000Z" },
     ...overrides,
   } as never;
 }
@@ -297,9 +303,12 @@ describe("the overnight send uses the model the operator named", () => {
     h.ops = {
       nightVisionProvider: "qwen",
       deepseekCloudVisionAllowed: true,
-      nightVisionModel: "qwen-max-latest",
+      // A model the table CAN see, so the thing that stops this send is the missing
+      // attestation and not the Settings entry. With a blind name in this fixture the
+      // row above would name the model instead, which is the other case below.
+      nightVisionModel: "qwen3-vl-plus",
     };
-    await gatewayInferenceProvider.infer(input());
+    await gatewayInferenceProvider.infer(input({ imageConsent: null }));
     expect(h.audit).toHaveLength(2);
     expect(String(h.audit[1].safeFailureReason)).toContain("PHI_IMAGE_CLOUD_UNATTESTED");
   });
@@ -325,5 +334,19 @@ describe("the overnight send uses the model the operator named", () => {
   it("says cloud=off for a local-only night, so the field is never mistaken for a send", async () => {
     const out = await gatewayInferenceProvider.infer(input());
     expect(out.provenance.detail).toContain("cloud=off");
+  });
+
+  it("names the withholding in the provenance when nobody attested", async () => {
+    // A cloud-configured night whose draft still came from the local model is the
+    // normal case now. Readable only if the provenance says so: otherwise the row
+    // looks like the vendor was asked and answered nothing.
+    h.ops = {
+      nightVisionProvider: "qwen",
+      deepseekCloudVisionAllowed: true,
+      nightVisionModel: "qwen3-vl-plus",
+    };
+    const out = await gatewayInferenceProvider.infer(input({ imageConsent: null }));
+    expect(out.provenance.detail).toContain("FRAMES_WITHHELD_UNATTESTED");
+    expect(await chainProviderAndModel()).toEqual({ provider: "ollama", model: "gemma3:12b" });
   });
 });

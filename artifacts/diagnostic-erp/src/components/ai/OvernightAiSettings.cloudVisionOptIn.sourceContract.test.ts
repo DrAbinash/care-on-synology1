@@ -39,6 +39,30 @@ describe("cloud vision opt-in wording (source contract)", () => {
     expect(component).not.toMatch(/DeepSeek uses official API only when cloud vision is explicitly allowed/);
   });
 
+  it("says the overnight lane sends no frames unattested, and the gateway really gates that way", () => {
+    // This panel is the only place the operator reads what the setting does, so the
+    // sentence and the server gate are one contract. Stage 2 closed the Development-mode
+    // bypass: left unbound, the switch would read as "nights may send" while the code
+    // refused, which is the same class of lie as the single-vendor label above.
+    const note = component.match(/data-testid="night-vision-lane-local-only">([\s\S]*?)<\/p>/)?.[1] ?? "";
+    expect(note, "the panel renders no night-lane wording at all").not.toBe("");
+    expect(note).toMatch(/LOCAL ONLY/i);
+    expect(note).toMatch(/no patient frames to any cloud model/i);
+    expect(note, "the panel must point at the path that does work").toMatch(/attested/i);
+
+    // Positive control on the server side, read out of the gate expression rather than
+    // grepped from the file: re-adding the mode escape `(!attestationRequired || attested)`
+    // fails here even though every other assertion in the repo still passes.
+    const start = gateway.indexOf("const mayCallCloud");
+    expect(start, "the night lane has no cloud gate to read").toBeGreaterThan(-1);
+    const gate = gateway.slice(start, gateway.indexOf(";", start));
+    expect(gate).toContain("attested &&");
+    expect(gate).toContain("images.length > 0 &&");
+    expect(gate, "the security mode must not reopen the cloud arm on its own").not.toMatch(
+      /attestationRequired/,
+    );
+  });
+
   it("states that pixels are sent as stored and never inspected", () => {
     const warning = component.match(/data-testid="cloud-vision-optin-warning">([\s\S]*?)<\/p>/)?.[1] ?? "";
     expect(warning).toMatch(/burned\s*\n?\s*into the image/i);
