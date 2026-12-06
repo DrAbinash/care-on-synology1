@@ -14,6 +14,7 @@ import {
   ensureImportCutover,
 } from "../services/electronicFilm/settings";
 import { pollElectronicFilmJobs, manualMatchFilm } from "../services/electronicFilm/poller";
+import { pollOrthancFilmJobs } from "../services/electronicFilm/orthancImporter";
 import { getMatchCandidatesForArtifact } from "../services/electronicFilm/matcher";
 import { enqueueElectronicFilmToHope } from "../services/electronicFilm/hopeEmitter";
 import {
@@ -46,6 +47,9 @@ const SettingsPatch = z.object({
   pollIntervalSeconds: z.number().int().min(30).max(3600).optional(),
   bridgeUrl: z.string().optional(),
   bridgeSecret: z.string().optional(),
+  orthancImportEnabled: z.boolean().optional(),
+  orthancLookbackDays: z.number().int().min(0).max(14).optional(),
+  orthancPageMaxSidePx: z.number().int().min(512).max(4096).optional(),
   activateCutoverNow: z.boolean().optional(),
 });
 
@@ -64,6 +68,11 @@ electronicFilmRouter.put("/settings", requireStaffAuth, async (req: StaffAuthReq
 
 electronicFilmRouter.post("/poll", requireStaffAuth, async (_req, res: Response) => {
   const result = await pollElectronicFilmJobs();
+  res.json({ ok: true, result });
+});
+
+electronicFilmRouter.post("/poll-orthanc", requireStaffAuth, async (_req, res: Response) => {
+  const result = await pollOrthancFilmJobs();
   res.json({ ok: true, result });
 });
 

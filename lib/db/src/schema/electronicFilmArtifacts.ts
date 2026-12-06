@@ -2,7 +2,7 @@ import { pgTable, serial, text, integer, boolean, timestamp, index, uniqueIndex 
 import { radiologyStudiesTable } from "./radiology";
 import { integrationOutboxTable } from "./integrationOutbox";
 
-/** Ingest checkpoints for DicomToWindows → CARE electronic film pipeline. */
+/** Ingest checkpoints for the electronic film pipeline (DicomToWindows bridge, Orthanc sweep). */
 export const ELECTRONIC_FILM_INGEST_STATUSES = [
   "DISCOVERED",
   "FETCHING",

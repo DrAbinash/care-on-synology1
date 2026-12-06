@@ -1,5 +1,6 @@
 // ============================================================================
-// Persist electronic film PDFs from DicomToWindows into CARE uploads tree.
+// Persist electronic film artifacts into the CARE uploads tree.
+// Two producers: the DicomToWindows print bridge and the Orthanc film sweep.
 // ============================================================================
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
@@ -14,12 +15,25 @@ export function electronicFilmUploadDir(): string {
   return dir;
 }
 
+/**
+ * The name has to agree with the bytes: the bridge route takes its mimeType from
+ * the response `content-type`, so a film served as JPEG used to be filed as
+ * `.pdf` — a download that will not open.
+ */
+export function filmExtensionFor(mimeType: string | null | undefined): string {
+  const m = (mimeType || "").toLowerCase();
+  if (m.includes("png")) return "png";
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("dicom")) return "dcm";
+  return "pdf";
+}
+
 export function storeElectronicFilmBytes(
   bytes: Buffer,
   opts: { jobKey: string; mimeType: string; version: number },
 ): { filePath: string; fileName: string; artifactHash: string } {
   const hash = createHash("sha256").update(bytes).digest("hex");
-  const ext = opts.mimeType.includes("png") ? "png" : "pdf";
+  const ext = filmExtensionFor(opts.mimeType);
   const safeKey = opts.jobKey.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 80);
   const fileName = `film_${safeKey}_v${opts.version}.${ext}`;
   const relPath = `${MODULE}/${fileName}`;

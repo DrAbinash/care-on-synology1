@@ -227,25 +227,32 @@ async function importBridgeJob(
   }
 }
 
-async function resolveVersion(job: BridgeJob, bytes: Buffer): Promise<number> {
-  const hash = createHash("sha256").update(bytes).digest("hex");
-  if (!job.studyInstanceUID && !job.accessionNumber) return 1;
-
-  const conditions = [];
-  if (job.studyInstanceUID) {
-    const rows = await db
-      .select({ id: electronicFilmArtifactsTable.id, artifactHash: electronicFilmArtifactsTable.artifactHash, version: electronicFilmArtifactsTable.version })
-      .from(electronicFilmArtifactsTable)
-      .where(eq(electronicFilmArtifactsTable.studyInstanceUid, job.studyInstanceUID));
-    const dup = rows.find((r) => r.artifactHash === hash);
-    if (dup) return dup.version;
-    const maxV = rows.reduce((m, r) => Math.max(m, r.version ?? 1), 0);
-    return maxV + 1;
-  }
-  return 1;
+/**
+ * Versions are per StudyInstanceUID: a re-reconstruction that produces identical
+ * bytes keeps its version, a different film on the same study takes the next one.
+ * Shared by both film sources so an Orthanc re-shoot and a bridge re-send bump the
+ * same counter.
+ */
+export async function resolveFilmVersionForStudy(
+  studyInstanceUid: string | null | undefined,
+  hash: string,
+): Promise<number> {
+  if (!studyInstanceUid) return 1;
+  const rows = await db
+    .select({ artifactHash: electronicFilmArtifactsTable.artifactHash, version: electronicFilmArtifactsTable.version })
+    .from(electronicFilmArtifactsTable)
+    .where(eq(electronicFilmArtifactsTable.studyInstanceUid, studyInstanceUid));
+  const dup = rows.find((r) => r.artifactHash === hash);
+  if (dup) return dup.version;
+  return rows.reduce((m, r) => Math.max(m, r.version ?? 1), 0) + 1;
 }
 
-async function supersedePreviousVersions(studyId: number, newId: number): Promise<void> {
+async function resolveVersion(job: BridgeJob, bytes: Buffer): Promise<number> {
+  if (!job.studyInstanceUID && !job.accessionNumber) return 1;
+  return resolveFilmVersionForStudy(job.studyInstanceUID, createHash("sha256").update(bytes).digest("hex"));
+}
+
+export async function supersedePreviousVersions(studyId: number, newId: number): Promise<void> {
   const prev = await db
     .select({ id: electronicFilmArtifactsTable.id })
     .from(electronicFilmArtifactsTable)
