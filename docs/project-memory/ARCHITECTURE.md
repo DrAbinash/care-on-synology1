@@ -109,7 +109,7 @@ Status labels are the ones defined in `CURRENT_STATE.md` §0.
 * **Key source (CARE side).** `lib/db/src/schema/integrationOutbox.ts` (`max_attempts` default 8 —
   `:34`), `.../externalResultLinks.ts:15`, `.../electronicFilmArtifacts.ts:13` (`HOPE_PENDING`);
   `artifacts/api-server/src/services/integration/outbox.ts` (`FOR UPDATE SKIP LOCKED` — `:218`,
-  `:253`, `:282`); `services/integration/scheduler.ts:82-84` (outbox 1 min, reconcile 5 min, film
+  `:253`, `:282`); `services/integration/scheduler.ts:98-103` (outbox 1 min, reconcile 5 min, film
   poll 2 min); inbound `/api/integration/v1` mounted at `routes/index.ts:375`; outbound
   `POST /api/internal/radiology/send-report-to-hope` (`routes/internal-radiology.ts:1978`);
   callback default hard-coded `lib/bootstrapHopeCareIntegration.ts:29`.

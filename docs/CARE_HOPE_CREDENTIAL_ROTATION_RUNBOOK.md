@@ -105,7 +105,7 @@ and that every cited path exists.
 - `artifacts/api-server/src/services/integration/outbox.ts:407` :: `x-care-signature` :: sign-outgoing — wire format `sha256=<hex>`
 - `artifacts/api-server/src/services/integration/outbox.ts:406` :: `x-care-timestamp` :: sign-outgoing — unix seconds; the receiver's staleness rule makes host clock skew part of this edge
 - `artifacts/api-server/src/services/integration/outbox.ts:363` :: `cfg.secret` :: gate — no secret ⇒ row stays `pending` with `delivery_not_configured`; nothing sent, nothing dead-lettered
-- `artifacts/api-server/src/services/electronicFilm/diagnostics.ts:120` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: display — reports set/unset only, never a value
+- `artifacts/api-server/src/services/electronicFilm/diagnostics.ts:146` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: display — reports set/unset only, never a value
 - `artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:81` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: gate — arming decision
 - `docker/api-entrypoint.sh:14` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: gate — arming decision
 - `docker-compose.yml:341` :: `INTEGRATION_HOPE_SIGNING_SECRET` :: forward
@@ -127,7 +127,7 @@ and that every cited path exists.
 - `lib/db/src/schema/integrationOutbox.ts:34` :: `maxAttempts` :: retry — default **8**
 - `artifacts/api-server/src/services/integration/outbox.ts:118` :: `backoffMs` :: retry — `30s · 2ⁿ`, capped at 1 h
 - `artifacts/api-server/src/services/integration/outbox.ts:249` :: `timeoutMs` :: retry — 15 s per HTTP attempt
-- `artifacts/api-server/src/services/integration/scheduler.ts:82` :: `tickOutbox` :: retry — dispatch every minute, only with `ENABLE_SCHEDULERS`
+- `artifacts/api-server/src/services/integration/scheduler.ts:98` :: `tickOutbox` :: retry — dispatch every minute, only with `ENABLE_SCHEDULERS`
 - `artifacts/api-server/src/routes/index.ts:375` :: `integration/v1` :: mount — partner-facing routes
 - `artifacts/api-server/src/routes/index.ts:423` :: `integration/admin` :: mount — `requireStaffAuth` + `requireAdminRole`
 - `artifacts/api-server/src/routes/integration/inbound.ts:313` :: `diagnostic_referral:read` :: route — the read-only proof route
@@ -224,7 +224,7 @@ directions in either order, so the tie-breaker is which restart the clinic feels
 - **Pre-check:** read-only admin access to `GET /api/integration/admin/outbox` (`artifacts/api-server/src/routes/integration/admin.ts:304` :: `outbox`).
 - **Action:** record counts by status. Non-zero `pending`/`sending` means real events are in flight and the window must be scheduled around them.
 - **Post-check:** the counts are written into the approval record.
-- **Abort criterion:** any `sending` row older than one dispatch tick (`artifacts/api-server/src/services/integration/scheduler.ts:82`) — that delivery is mid-POST and would be cut in flight.
+- **Abort criterion:** any `sending` row older than one dispatch tick (`artifacts/api-server/src/services/integration/scheduler.ts:98`) — that delivery is mid-POST and would be cut in flight.
 - **Rollback:** none required; read-only.
 
 ### Step 3 — Generate two replacement values locally, into mode-600 files
@@ -263,7 +263,7 @@ directions in either order, so the tie-breaker is which restart the clinic feels
 - **Rollback:** restore HOPE's `.env` from the Step 6 copy and restart HOPE again. CARE never moved, so the channel returns to its exact prior state.
 
 ### Step 8 — Restart `care-api`  *(OWNER-APPROVAL REQUIRED — interrupts the live Bill Desk)*
-- **Pre-check:** clinic staff warned; no `sending` rows (Step 2); `ENABLE_SCHEDULERS` set on exactly one process so a second dispatcher does not start (`artifacts/api-server/src/services/integration/scheduler.ts:82`); the schema containers are healthy.
+- **Pre-check:** clinic staff warned; no `sending` rows (Step 2); `ENABLE_SCHEDULERS` set on exactly one process so a second dispatcher does not start (`artifacts/api-server/src/services/integration/scheduler.ts:98`); the schema containers are healthy.
 - **Action:** restart the `care-api` container. This is the only clinic-visible action in this runbook. `docker/api-entrypoint.sh:19` and `artifacts/api-server/src/index.ts:3032` then re-stamp `integration_partners.key_hash` and `callback_url` from the new environment before the server takes traffic.
 - **Post-check:** the startup log contains `Hope↔Care integration bootstrapped` and not `bootstrap failed`; the row's `key_prefix` shows the new 14 characters via `GET /api/integration/admin/partners` (`artifacts/api-server/src/routes/integration/admin.ts:60` :: `keyPrefix`) — never by selecting the table.
 - **Abort criterion:** the API logs `HOPE_PARTNER_KEY is not set` (`artifacts/api-server/src/lib/bootstrapHopeCareIntegration.ts:62`), or `partnerAction` is absent, or the process crash-loops. Then the DB still holds the OLD hash while HOPE sends the NEW key: inbound is broken and must be rolled back immediately.
@@ -470,7 +470,7 @@ this repository contains nothing wired for that purpose.
    *Decision: should the fallback exist at all?*
 9. **`ENABLE_SCHEDULERS` widens the blast radius of a restart.** Dispatch runs every minute
    only where exactly one process is scheduled
-   (`artifacts/api-server/src/services/integration/scheduler.ts:82`); a restart that changes
+   (`artifacts/api-server/src/services/integration/scheduler.ts:98`); a restart that changes
    which process holds the flag can start two dispatchers or none. *Decision: confirm the
    flag before Step 8.*
 
