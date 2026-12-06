@@ -14,6 +14,7 @@
 
 import { Link } from "wouter";
 import { Clock } from "lucide-react";
+import { returnOriginLabel } from "@/lib/backdatedReturnLabels";
 
 /** What kind of refund it was, read out of the payment note server-side. */
 export type RefundKind = "cancellation" | "test-cancel" | "test-swap" | "refund" | "other";
@@ -43,6 +44,17 @@ export type RefundActivityRow = {
   createdAt: string;
   /** Omit on a screen that never looked it up; the "of 5 Oct" badge stays quiet. */
   billCreatedAt?: string | null;
+  /**
+   * Whose money this is giving back, from the server's attribution of the bill's
+   * earlier collections. Absent on a screen that never asked, and null on a
+   * same-day return, where there is no earlier drawer to point at.
+   */
+  backdatedReturn?: boolean;
+  collectedBy?: string | null;
+  collectedDay?: string;
+  collectedAmount?: number;
+  collectedExtraDays?: number;
+  otherCollectors?: number;
 };
 
 function inr(n: number) {
@@ -104,6 +116,7 @@ export function RefundActivityTable({
             const oldBillDay = r.billCreatedAt
               ? billRaisedOnAnotherDay(r.billCreatedAt, r.createdAt)
               : null;
+            const origin = returnOriginLabel(r);
             return (
               <tr key={r.id} className="hover:bg-amber-50/50 dark:hover:bg-muted/20">
                 <td className="px-3 py-2 font-semibold whitespace-nowrap">
@@ -145,6 +158,19 @@ export function RefundActivityTable({
                 <td className="px-3 py-2 text-gray-500 whitespace-nowrap">
                   <span className="flex items-center gap-1"><Clock size={10} />{time(r.createdAt)}</span>
                   <span className="block text-[10px] text-gray-500">{r.recordedBy || "Unknown"}</span>
+                  {origin && (
+                    <span
+                      className="block text-[9px] font-semibold text-amber-700 dark:text-amber-400 max-w-[170px] whitespace-normal"
+                      data-testid={`${testId}-backdated`}
+                      title={
+                        r.collectedAmount
+                          ? `Giving back ${inr(Math.abs(Number(r.collectedAmount)))} that was collected earlier — this money left the drawer of whoever collected it, not today's`
+                          : "Giving back money collected on an earlier day"
+                      }
+                    >
+                      back-dated · {origin}
+                    </span>
+                  )}
                 </td>
               </tr>
             );

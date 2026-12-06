@@ -17,6 +17,12 @@ import {
   TEST_CANCEL_REFUND_NOTES_PREFIX,
 } from "../lib/dailySummaryCollectible";
 import { buildStaffActivityRows, BILL_AUDIT_OPERATIONAL_CHANGE_TYPES } from "../lib/staffActivityAttribution";
+import {
+  attributeReturnToCollection,
+  buildLaterReturnRows,
+  sumReturnsBySettlement,
+  type CollectionSource,
+} from "../lib/backdatedReturnAttribution";
 import { buildBillingVsPacsSummary, verifyBillingVsPacsLinks } from "../lib/pacs/billingVsPacsSummary";
 import {
   buildModalityBillingSummary,
@@ -234,6 +240,47 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
       lt(billsTable.createdAt, end),
       ...(staffName !== null ? [eq(billsTable.createdByName, staffName)] : []),
     ));
+
+  // ── Returns made AFTER this period on bills raised INSIDE it ───────────
+  // The amber difference on a closed day has exactly one mechanical cause, and
+  // no existing query on this route can see it:
+  //
+  //   a test cancelled on a later day rewrites `bills.total_amount` (the billing
+  //   axis, which this day reads live) while the refund is stamped with its own
+  //   `payments.created_at`, so it lands in the LATER day's drawer. A full
+  //   cancellation cannot do this — it deliberately never mutates the header —
+  //   and a same-day return by another staff member is already netted by
+  //   `testCancelRefundsOnCreatedBills` above. That leaves cross-day returns,
+  //   which the same-day-only guard was never fed.
+  //
+  // Owner ruling 2026-12-06: the difference stays visible on purpose (it is how
+  // he learns a back-date return happened). These rows only NAME it — and say
+  // which settlement line it belongs to, because a UPI return never touched a
+  // cash drawer yet currently prints under "Expected Physical Cash in Counter".
+  const laterReturnsRaw = await db
+    .select({
+      paymentId: paymentsTable.id,
+      billId: paymentsTable.billId,
+      billNumber: billsTable.billNumber,
+      amount: paymentsTable.amount,
+      method: paymentsTable.method,
+      notes: paymentsTable.notes,
+      recordedByName: paymentsTable.recordedByName,
+      createdByName: billsTable.createdByName,
+      createdAt: paymentsTable.createdAt,
+      billCreatedAt: billsTable.createdAt,
+    })
+    .from(paymentsTable)
+    .innerJoin(billsTable, eq(paymentsTable.billId, billsTable.id))
+    .where(and(
+      gte(billsTable.createdAt, start),
+      lt(billsTable.createdAt, end),
+      gte(paymentsTable.createdAt, end),       // recorded after the period end
+      sql`${paymentsTable.amount}::numeric < 0`,
+      ...(staffName !== null ? [eq(billsTable.createdByName, staffName)] : []),
+    ))
+    .orderBy(sql`${paymentsTable.createdAt} DESC`)
+    .limit(200);
 
   // ── Dues collected: payments in this range on bills created BEFORE start ─
   // "Dues collection" = a follow-up payment on an old outstanding/partial bill.
@@ -483,6 +530,43 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
   const paymentItems = allPaymentRows.filter((p) => Number(p.amount) > 0);
   const refundItems = allPaymentRows.filter((p) => Number(p.amount) < 0);
 
+  // ── Whose money a refund on THIS day is giving back ──────────────────────
+  // A refund row already says who handed the cash over; it does not say whose
+  // collection it unwinds, because the original payment can be any age and was
+  // never fetched here. This reads every positive payment on the refunded bills
+  // — all dates, all recorders — purely so the row can be labelled. It feeds no
+  // arithmetic: not one total above or below uses it.
+  const refundedBillIds = Array.from(
+    new Set(refundItems.map((p) => p.billId).filter((id): id is number => !!id)),
+  ).slice(0, 200);
+  const collectionsByBill = new Map<number, CollectionSource[]>();
+  if (refundedBillIds.length > 0) {
+    const collectionRows = await db
+      .select({
+        billId: paymentsTable.billId,
+        amount: paymentsTable.amount,
+        recordedByName: paymentsTable.recordedByName,
+        createdAt: paymentsTable.createdAt,
+      })
+      .from(paymentsTable)
+      .where(and(
+        inArray(paymentsTable.billId, refundedBillIds),
+        sql`${paymentsTable.amount}::numeric > 0`,
+      ));
+    for (const c of collectionRows) {
+      const billId = Number(c.billId);
+      if (!billId) continue;
+      const list = collectionsByBill.get(billId) ?? [];
+      list.push({
+        billId,
+        amount: c.amount,
+        recordedByName: c.recordedByName,
+        createdAt: c.createdAt,
+      });
+      collectionsByBill.set(billId, list);
+    }
+  }
+
   // balance_amount is now defined as: total − paid − refund
   // It already represents the true net money still owed by the patient.
   // No further adjustment needed — balance = trueOutstanding directly.
@@ -615,6 +699,13 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
     const m = formatMethod(p.method).toLowerCase();
     byMethod[m] = (byMethod[m] ?? 0) + Number(p.amount);
   }
+
+  // Labels for the amber difference, never a repair of it (see the owner ruling on
+  // the `laterReturnsRaw` query). The settlement split is what stops a UPI return
+  // being read as a till shortfall: only `laterReturnCash` left a drawer, and it
+  // left the drawer of whoever paid it out, not of the day now showing the figure.
+  const laterReturns = buildLaterReturnRows(laterReturnsRaw, formatMethod);
+  const laterReturnTotals = sumReturnsBySettlement(laterReturns);
 
   // ── All staff names who appear in the data (for the filter dropdown) ──
   const staffSet = new Set<string>();
@@ -831,8 +922,19 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
       suspensePaymentAmount,
       suspenseRefundCount: unknownRefundItems.length,
       suspenseRefundAmount,
+      // ── Returns made after this period on bills raised inside it ─────────
+      // Explains the amber "Expected Cash ≠ Actual Cash" figure without
+      // touching it. `physicalCashInHand` above is unchanged by these rows.
+      laterReturnCount: laterReturnTotals.count,
+      laterReturnTotal: laterReturnTotals.total,
+      laterReturnCash: laterReturnTotals.cash,
+      laterReturnDigital: laterReturnTotals.digital,
+      laterReturnUnknown: laterReturnTotals.unknown,
     },
     byMethod,
+    // The returns that explain this day's amber difference. Empty for a day that
+    // has no back-date activity against it, which is the common case.
+    laterReturns,
     bills: allBillRows.map((r) => ({
       id: r.id,
       billNumber: r.billNumber,
@@ -986,6 +1088,10 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
       // the bill number, patient and referral doctor so the activity log needs no
       // second lookup to answer "which bill, for whom, and why was money back".
       const note = describeRefundNote(p.notes);
+      // Whose collection this money is going back to. Null when the bill has no
+      // earlier positive payment to attribute to — the row then says nothing
+      // rather than naming a guess.
+      const from = attributeReturnToCollection(p, collectionsByBill);
       return {
         id: p.id,
         billId: p.billId,
@@ -1000,6 +1106,12 @@ myDailySummaryRouter.get("/", async (req: StaffAuthRequest, res) => {
         billStatus: p.billStatus ?? null,
         refundKind: note.kind,
         reason: note.reason,
+        collectedBy: from?.collectedBy ?? null,
+        collectedAmount: from?.collectedAmount ?? 0,
+        collectedDay: from?.collectedDay ?? "",
+        collectedExtraDays: from?.extraDays ?? 0,
+        otherCollectors: from?.otherCollectors ?? 0,
+        backdatedReturn: from?.backdated ?? false,
         createdAt:
           p.createdAt instanceof Date ? p.createdAt.toISOString() : String(p.createdAt),
         billCreatedAt:
