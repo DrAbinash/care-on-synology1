@@ -1,19 +1,20 @@
 // ============================================================================
 // Import the UIH console's electronic films from Orthanc, not from a print PC.
 //
-// Measured on the live PACS 2026-12-06:
+// Measured on the live PACS 2026-12-06, from inside care-api:
 //   - `Electronic film_<yyyymmddhhmmss>` series are Modality MR, Manufacturer
 //     UIH, SeriesNumber 8002, 1-9 instances, and each instance is a 4199x5099
-//     composite film sheet whose raw DICOM is ~20 MB. 8-25 such series/day, all
-//     MR. `tools/find` with an exact description answers 0 — the stamp is part
-//     of the value, so only the `Electronic film*` wildcard matches.
-//   - The same query bounded by StudyDate costs 16-64 ms. Unbounded it scans all
-//     1,224 film series and took 112 s, so the sweep is always date-bounded.
-//   - Orthanc's /rendered ignores `?size=` (5099x4199 came back at every value),
-//     so downsampling belongs to CARE: sharp gives ~310 kB per sheet at 1600 px.
-//   - `/series/{id}/instances?expand=1` answers in 6 ms but in store order
-//     (InstanceNumber 1,4,3,2), so pages are sorted by InstanceNumber before they
-//     become PDF pages.
+//     composite film sheet. 8 series existed on the day this was written; 8-25/day
+//     across the sampled months. `tools/find` with an exact description answers 0 —
+//     the stamp is part of the value, so only the `Electronic film*` wildcard matches.
+//   - The date-bounded find costs 16-64 ms. The same wildcard with no StudyDate
+//     took 112 s against the whole film family, so the sweep is always date-bounded.
+//   - `/rendered?type=image/jpeg` answers a 1-component b-w JPEG of 2.99 MB in
+//     188-650 ms, and ignores `?size=` (4199x5099 came back at every value tried), so
+//     downsampling belongs to CARE: the same sheet resized to 1600 px is 450 kB.
+//   - `/series/{id}/instances?expand=1` answers in 3-6 ms but in store order
+//     (InstanceNumber 4,5,1,2,3 for a 5-sheet film), so pages are sorted by
+//     InstanceNumber before they become PDF pages.
 //   - 17 of the 18 film studies from one day are already in radiology_studies
 //     with an accession, so STUDY_UID matching attaches them without operator
 //     work. `electronic_film_artifacts` had 0 rows the day this was written: the
