@@ -189,6 +189,7 @@ the reachability of an unrelated, optional self-hosted Evolution instance.
 | `BACKUP_TEMP_DIR` | ⬜ | — | scratch dir for backup jobs |
 | `PRIVATE_OBJECT_DIR` / `PUBLIC_OBJECT_SEARCH_PATHS` | ⬜ | — | object storage layout |
 | `FINGERPRINT_BRIDGE_SECRET` | ⬜ | 🔑 | fingerprint scanner bridge |
+| `PRINT_BRIDGE_URL` / `PRINT_BRIDGE_SECRET` | ⬜ | 🔑 | DicomToWindows print bridge — electronic-film import poller. Needs whitelisting in the compose `api.environment:` block; a `pacs_settings` row (category `electronic_film`) overrides it |
 | `DISPLAY_ACCESS_TOKEN` | ⬜ | 🔑 | queue/payment display auth |
 | `BOUNDARY_API_KEY` | ⬜ | 🔑 | optional — federated Radiology Service only (not Orthanc/PACS/OHIF) |
 
