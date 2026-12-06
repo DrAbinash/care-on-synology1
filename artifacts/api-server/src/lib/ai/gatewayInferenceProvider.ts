@@ -165,6 +165,51 @@ export function resolveNightCloudModel(opts: {
   return { model: requested, source: "operator", requested, refusal: null };
 }
 
+/**
+ * Did this answer carry a draft, or only the shape of one?
+ *
+ * `resolveAiAuditOutcome` falls back to "the text is not empty", which is the right
+ * rule for a prose route and the wrong rule here. This route's product is
+ * `{studyContext, findings[], measurements[], impression[]}`, and two answers that
+ * are not empty and are not a report both used to be filed as `Success: Yes` — the
+ * free text that the JSON contract rejected (measured 2026-11-26: 7 studies, each
+ * provider-OK, each PARSE_FAILED, each row spent as if it had been reported), and the
+ * empty envelope a model returns when the grounding rules leave it nothing to say.
+ * That is why a week of nightly drafts could read as a healthy lane: the column that
+ * answers "did the radiologist get anything" was answering "did the HTTP call work".
+ *
+ * Judged on what the provider returned, not on the post-validation draft — this row
+ * records the egress. A draft with no findings but a real impression line still
+ * counts: the shipped prompt asks for exactly that when the images show nothing, and
+ * refusing it would punish the honest answer.
+ */
+export function answerCarriesDraft(text: string | null | undefined): boolean {
+  const raw = (text ?? "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  if (!raw) return false;
+  let value: unknown;
+  try {
+    // Same tolerance the contract parser has: ```json fences and a sentence either
+    // side of the object.
+    const braces = raw.match(/\{[\s\S]*\}/);
+    value = JSON.parse(braces ? braces[0] : raw);
+  } catch {
+    return false;
+  }
+  const obj = (value ?? {}) as Record<string, unknown>;
+  const sayableLines = (v: unknown): string[] =>
+    Array.isArray(v)
+      ? v
+        .map((row) =>
+          typeof row === "string"
+            ? row
+            : String((row as Record<string, unknown> | null)?.text ?? ""),
+        )
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+      : [];
+  return sayableLines(obj.findings).length > 0 || sayableLines(obj.impression).length > 0;
+}
+
 export const gatewayInferenceProvider: ShadowInferenceProvider = {
   name: "ai-gateway-v1",
   async infer(input: ShadowInferenceInput): Promise<ShadowInferenceOutput> {
@@ -246,28 +291,34 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
     const cloudChoice = cloudProvider
       ? resolveNightCloudModel({ provider: cloudProvider, requested: nightVisionModel })
       : null;
-    // STAGE 1 PR-A — the admin flag is necessary. PR-A2 decides whether it is also
-    // sufficient.
+    // STAGE 1 PR-A made the admin flag necessary; PR-A2 decided it was also
+    // sufficient in Development mode. After the owner read a whole night of drafts on
+    // 2026-12-05, neither: the unattended lane does not put patient frames in front of
+    // a cloud model at all, in any mode.
     //
-    // This arm used to open on `ops.deepseekCloudVisionAllowed` alone and send the
-    // SAME patient pixels a second time to a named cloud provider — including in
-    // "ab" mode, where the cloud answer was only telemetry and the local answer
-    // stayed authoritative. Nothing recorded it and nobody had to be in the room
-    // when it happened: the two callers are a cron tick and an admin self-test.
+    // What this arm used to do: on `ops.deepseekCloudVisionAllowed` alone it re-sent
+    // the SAME patient pixels a second time to a named cloud provider — including in
+    // "ab" mode, where the cloud answer was only telemetry and the local answer stayed
+    // authoritative. Two callers reach this seam: a cron tick (`shadowPipeline.ts:266`)
+    // and an admin self-test (`aiPipelineSelfTest.ts:2058`), and both say in a comment
+    // that they deliberately carry no `imageConsent`, because nobody in either room is
+    // a clinician authorising this patient's pixels. Development mode did not satisfy
+    // that rule — it bypassed it, from a settings checkbox an unattended job read as
+    // someone else's decision.
     //
-    // In Clinical mode patient-derived frames additionally need a per-request
-    // attestation (`input.imageConsent`) that an unattended job cannot produce, so
-    // the path is local-only there. In Development mode — the owner's own model
-    // comparison, chosen deliberately in Settings — the admin's enablement is the
-    // decision and the send goes. Either way a refusal is still filed, because "we
-    // did not send it, and here is why" is the answer an auditor needs; silence
-    // looks like an absent feature.
+    // So the term that opens this door is the one an unattended job cannot produce.
+    // The seam stays for a caller that carries a real attestation, which is the path
+    // the owner asked for instead: images attached by hand, to one request, for a
+    // study he selected, from the reporting workspace.
+    //
+    // Either way a refusal is still filed, because "we did not send it, and here is
+    // why" is the answer an auditor needs; silence looks like an absent feature.
     const attested = input.imageConsent != null
       && String(input.imageConsent.attestedBy ?? "").trim() !== ""
       && String(input.imageConsent.attestedAt ?? "").trim() !== "";
     const mayCallCloud =
       cloudVisionAllowed &&
-      (!attestationRequired || attested) &&
+      attested &&
       images.length > 0 &&
       cloudProvider != null &&
       cloudChoice?.model != null &&
@@ -295,6 +346,9 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       providerReportedSuccess: direct.success,
       identityVerified: true,
       answerText: direct.text,
+      // Not-empty text is the right test for prose and the wrong test for this
+      // route, whose product is a JSON draft — see `answerCarriesDraft`.
+      usableContent: answerCarriesDraft(direct.text),
       providerError: direct.error,
     });
     if (images.length > 0) {
@@ -314,7 +368,22 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       );
     }
 
-    if (attestationRequired && cloudVisionAllowed && images.length > 0 && cloudProvider && !attested) {
+    // One refusal row per cloud arm that pointed at a study and did not send. Which
+    // reason gets named is decided by what the operator can still act on: a blind
+    // model name is a Settings error that is true for every study that night, while
+    // the missing attestation is now true for every study by design. Report the first,
+    // or the night rows would read "unattested" a hundred times and never say that
+    // `qwen-max-latest` cannot see.
+    //
+    // Inside this guard `mayCallCloud` is false for exactly two reasons — the model
+    // lookup refused, or nobody attested — so no send is ever left unexplained and no
+    // send is explained twice.
+    if (cloudVisionAllowed && images.length > 0 && cloudProvider && !mayCallCloud) {
+      const reason = cloudChoice?.refusal
+        ? `NIGHT_VISION_MODEL_NOT_VISION_CAPABLE — ${cloudChoice.refusal}`
+        : attestationRequired
+          ? "PHI_IMAGE_CLOUD_UNATTESTED — cloud vision is permitted for the clinic, but no clinician attested these patient-derived frames for this request."
+          : "NIGHT_LANE_CLOUD_FRAMES_WITHHELD — the unattended overnight lane sends no patient frames to any cloud model, in either security mode: a cron tick has no clinician attestation, and Development mode is not one. To draft from images, select them in the reporting workspace and ask once from there.";
       await recordImageSendAudit(
         {
           studyInstanceUID: input.studyInstanceUid,
@@ -326,36 +395,7 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
           imageSourceTypes,
           jobReference: input.jobReference ?? null,
           success: false,
-          safeFailureReason:
-            "PHI_IMAGE_CLOUD_UNATTESTED — cloud vision is permitted for the clinic, but no clinician attested these patient-derived frames for this request.",
-        },
-      );
-    }
-
-    // The operator named a model the capability table does not credit with sight.
-    // Nothing goes out, and the refusal is filed rather than left as a night with
-    // no cloud row: "asked for `qwen3.7-max`, refused because it is not recorded as
-    // vision-capable" is a fact an audit needs and an absence is not. Ordered after
-    // the attestation refusal so the reason that binds first is the one reported.
-    if (
-      cloudProvider
-      && cloudChoice?.refusal
-      && images.length > 0
-      && cloudVisionAllowed
-      && (!attestationRequired || attested)
-    ) {
-      await recordImageSendAudit(
-        {
-          studyInstanceUID: input.studyInstanceUid,
-          provider: cloudProvider,
-          model: cloudChoice.requested,
-          resolvedUrl: null,
-          executedLocality: "cloud",
-          numImages: images.length,
-          imageSourceTypes,
-          jobReference: input.jobReference ?? null,
-          success: false,
-          safeFailureReason: `NIGHT_VISION_MODEL_NOT_VISION_CAPABLE — ${cloudChoice.refusal}`,
+          safeFailureReason: reason,
         },
       );
     }
@@ -379,6 +419,9 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
         providerReportedSuccess: cloud.success,
         identityVerified: true,
         answerText: cloud.text,
+        // The same test the local row is held to, so a vendor that answered with an
+        // empty envelope is not the one arm whose failure gets filed as a success.
+        usableContent: answerCarriesDraft(cloud.text),
         providerError: cloud.error,
       });
       const cloudAudit = await recordImageSendAudit(
@@ -450,7 +493,11 @@ export const gatewayInferenceProvider: ShadowInferenceProvider = {
       ? "cloud=off"
       : cloudChoice?.refusal
         ? `cloud=${cloudProvider}:${cloudChoice.requested} REFUSED_NOT_VISION`
-        : `cloud=${cloudProvider}:${cloudChoice?.model ?? "not_sent"} (${cloudChoice?.source ?? "n/a"})`;
+        : !attested
+          // The reason a cloud-configured night still produced a local-only draft.
+          // Without it the row reads as if the vendor had been asked.
+          ? `cloud=${cloudProvider}:${cloudChoice?.model ?? "not_sent"} FRAMES_WITHHELD_UNATTESTED (${cloudChoice?.source ?? "n/a"})`
+          : `cloud=${cloudProvider}:${cloudChoice?.model ?? "not_sent"} (${cloudChoice?.source ?? "n/a"})`;
 
     if (!direct.success) {
       const fail = classifyOvernightProviderFailure({

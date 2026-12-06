@@ -123,11 +123,14 @@ describe("review actions are not silent and not frozen (U21/U22)", () => {
     expect(assistant.match(/disabled=\{props\.reviewBusy \|\| props\.isFinalized\}/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
   });
 
-  it("keeps the typed refine instruction until the job is real, in both boxes", () => {
-    expect(countOf(rail, "reportComposer.refineReport(instr).then")).toBe(1);
+  it("keeps the typed refine instruction until the job is real", () => {
+    // One box now — the sticky bottom-right dock. The rail's duplicate mount was
+    // retired with it, so this counts the surviving owner rather than a pair.
     expect(countOf(overlays, "reportComposer.refineReport(instr).then")).toBe(1);
-    expect(rail).toContain('if (jobId != null) setMicroInstruction("")');
     expect(overlays).toContain('if (jobId != null) setMicroInstruction("")');
+    // Positive control for the count above: with the rail mount gone, a file that
+    // stopped rendering the refine path would pass `toBe(1)` on the wrong half.
+    expect(countOf(rail, "reportComposer.refineReport(instr).then")).toBe(0);
   });
 });
 

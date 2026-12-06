@@ -212,7 +212,13 @@ describe("the overnight answer carries the model binary that produced it", () =>
       },
     }));
 
-    const out = await gatewayInferenceProvider.infer(input);
+    // Stage 2: an unattended night no longer reaches the cloud arm at all, so this
+    // fixture carries the one thing that opens it. The case is about which binary gets
+    // stamped once a cloud answer IS authoritative, which needs the arm to have run.
+    const out = await gatewayInferenceProvider.infer({
+      ...input,
+      imageConsent: { attestedBy: "staff-user:12", attestedAt: "2026-10-19T03:00:00.000Z" },
+    } as never);
     const [choice] = await capturedDeps().selectChain();
 
     // The cloud answer is the authoritative one here, so `authoritativeModel` is a

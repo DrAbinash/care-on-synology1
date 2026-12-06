@@ -349,6 +349,17 @@ services:
       ICICI_SECRET_KEY: ${ICICI_SECRET_KEY:?ICICI_SECRET_KEY must be set in .env}
 
       FINGERPRINT_BRIDGE_SECRET: ${FINGERPRINT_BRIDGE_SECRET:-}
+      # ── Electronic-film import (DicomToWindows print bridge) ────────────────
+      # This compose file has NO `env_file:` for care-api, so a key that is not
+      # whitelisted here never reaches the container no matter what the NAS .env
+      # says. PRINT_BRIDGE_URL/SECRET were set in .env and read by
+      # `src/services/electronicFilm/settings.ts` (and pacsConfig), so the
+      # */2-minute poller logged "bridge not configured" and
+      # `electronic_film_artifacts` stayed at 0 rows — the films the radiologist
+      # asked the AI to read never arrived. A `pacs_settings` row (category
+      # electronic_film, keys bridge_url / bridge_secret) still overrides these.
+      PRINT_BRIDGE_URL: ${PRINT_BRIDGE_URL:-}
+      PRINT_BRIDGE_SECRET: ${PRINT_BRIDGE_SECRET:-}
       # Bootstrap admin safety (see .env.example for full explanation).
       # MUST be false/unset in production after the first successful admin
       # login — leaving it true resets the admin PIN back to default on

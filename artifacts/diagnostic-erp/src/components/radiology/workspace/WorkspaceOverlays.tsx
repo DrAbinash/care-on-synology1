@@ -15,6 +15,8 @@ import { restoreProvenanceForContext } from "@/lib/aiAttributionRestore";
 import FinalizeSignDialog from "@/components/radiology/FinalizeSignDialog";
 import { PcpndtFormFFinalizeStep } from "@/components/radiology/PcpndtFormFFinalizeStep";
 import { ReportComposerAssistant } from "@/components/radiology/ReportComposerAssistant";
+import { ModuleErrorBoundary } from "@/components/ModuleErrorBoundary";
+import { composerIdentityConflict } from "@/lib/pacsMatchIdentity";
 import { WhatsAppReportShareDialog } from "@/components/radiology/WhatsAppReportShareDialog";
 import ReportingShortcutHelp from "@/components/radiology/ReportingShortcutHelp";
 import StructuredFindingDialog from "@/components/radiology/StructuredFindingDialog";
@@ -156,6 +158,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
     dictateAddAsFinding,
     dictateAddAsNote,
     dictationTranscript,
+    discardStagedAiProposals,
     doctorsCatalogQ,
     draftBackup,
     draftHydratedStudyId,
@@ -417,7 +420,6 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
     setSessionTick,
     setShortcutHelpOpen,
     setShowLetterpadHeader,
-    setStagedAiProposals,
     setStartingCanvasExpanded,
     setStructuredValues,
     setStudies,
@@ -516,15 +518,39 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
         }}
       />
       {/* AI Draft lives in Orient (CopilotRail) — not a floating overlay */}
-      {/* Background text Report Composer — assistant artifact until Apply */}
-      {false && (
+      {/*
+       * ── AI Report Assistant: the sticky corner dock ──────────────────────────
+       * Background text Report Composer — assistant artifact until Apply.
+       *
+       * This mount used to be `{false && (…)}` dead JSX: the assistant was live
+       * only inside Reporting Tools → AI, i.e. two clicks and a rail-tab away
+       * from the report it edits. The owner asked for the box pinned bottom-right
+       * and always present — he dictates the findings, picks a few images and
+       * wants CARE to type. So the rail copy is gone and this is the one
+       * instance — a second assistant card in the DOM is a duplicate control
+       * surface, not a feature (two Refine boxes over one instruction is exactly
+       * how the rail and this overlay used to diverge).
+       *
+       * "Always visible" is honoured by the minimize affordance, not by refusing
+       * to collapse: expanded is the first-visit default now
+       * (`lib/aiAssistantPrefs`), and either state survives reload and study
+       * switch. Max-height is capped so a long change-review list scrolls inside
+       * the card instead of pushing the Apply button off-screen.
+       */}
+      {studyId != null && (
       <div
-        className={`fixed bottom-4 left-4 z-40 shadow-lg pointer-events-auto ${
+        className={`fixed bottom-4 right-4 z-40 shadow-lg pointer-events-auto ${
           aiAssistantMinimized
             ? "w-auto max-w-[calc(100vw-2rem)]"
-            : "w-[min(520px,calc(100vw-2rem))]"
+            : "max-h-[calc(100vh-2rem)] w-[min(520px,calc(100vw-2rem))] overflow-y-auto"
         }`}
+        data-testid="ai-assistant-dock"
       >
+        {/* Isolated for the same reason the tools-rail AI pane is: an assistant
+            that throws must blank its own card, not the reporting workspace. */}
+        <ModuleErrorBoundary
+          resetKey={`ai-dock-${workflow.currentRow?.studyInstanceUID ?? studyId ?? "none"}`}
+        >
         {stagedAiProposals.length > 0 && (
           <div
             className="mb-2 flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] text-indigo-950"
@@ -547,7 +573,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
               size="sm"
               variant="ghost"
               className="h-6 text-[10px]"
-              onClick={() => setStagedAiProposals([])}
+              onClick={discardStagedAiProposals}
               data-testid="staged-ai-discard"
             >
               Discard
@@ -556,6 +582,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
         )}
         <ReportComposerAssistant
           job={reportComposer.job}
+          studyWorklistId={studyId ?? null}
           busy={reportComposer.busy}
           reviewOpen={reportComposer.reviewOpen}
           showAiChanges={reportComposer.showAiChanges}
@@ -567,6 +594,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
           onAiModeChange={setComposerAiMode}
           primaryRegionLabel={composerPrimaryRegionLabel}
           selectedKeyImageCount={composerSelectedKeyImages.length}
+          availableKeyImageCount={composerKeyImagesQ.data?.items?.length ?? null}
           imageConsentConfirmed={composerImageConsent}
           onImageConsentChange={setComposerImageConsent}
           cloudVisionPossible={composerCloudVisionPossible}
@@ -591,16 +619,15 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
           onRegenerate={() => void reportComposer.regenerate()}
           microInstruction={microInstruction}
           onMicroInstructionChange={setMicroInstruction}
+          identityConflict={composerIdentityConflict(workflow.currentRow)}
           onMicroSubmit={() => {
             const instr = microInstruction.trim();
             if (!instr) return;
-            // The instruction goes to the model as written, through the same handler
-            // as the tools rail. This floating copy used to classify the sentence
-            // itself and default to REPHRASE, and to refine only the first 800
-            // characters of Findings — so the two boxes labelled "Refine Report" did
-            // different things and this one silently dropped the rest of the report.
-            // refineReport() reads the selection itself and decides the target field
-            // by containment.
+            // The instruction goes to the model as written, through the same
+            // `refineReport()` the command palette and the rail use: it reads the
+            // selection itself and picks the target field by containment, rather
+            // than classifying the sentence here and refining the first 800
+            // characters of Findings.
             // The typed sentence survives a failed run: enqueue resolves null
             // exactly when the failure toast fired, and only a real jobId
             // clears the box.
@@ -609,35 +636,7 @@ export function WorkspaceOverlays({ vm }: { vm: RadiologyWorkspaceVm }) {
             });
           }}
         />
-        {aiFinalizeGate === "pending" && (
-          <div className="mt-2 rounded-md border border-amber-300 bg-amber-50 p-2 text-[11px] space-y-1.5" data-testid="ai-finalize-gate">
-            <p className="font-semibold text-amber-950">AI suggestions remain unreviewed.</p>
-            <div className="flex flex-wrap gap-1.5">
-              <Button type="button" size="sm" className="h-7 text-[10px]" onClick={() => { reportComposer.setReviewOpen(true); }}>
-                Review
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-[10px]"
-                onClick={() => {
-                  void (async () => {
-                    await reportComposer.rejectAllPending();
-                    aiFinalizeBypassRef.current = true;
-                    setAiFinalizeGate("idle");
-                    void finalizeReport();
-                  })();
-                }}
-              >
-                Reject remaining and continue
-              </Button>
-              <Button type="button" size="sm" variant="ghost" className="h-7 text-[10px]" onClick={() => setAiFinalizeGate("idle")}>
-                Cancel finalize
-              </Button>
-            </div>
-          </div>
-        )}
+        </ModuleErrorBoundary>
       </div>
       )}
       {aiFinalizeGate === "pending" ? (

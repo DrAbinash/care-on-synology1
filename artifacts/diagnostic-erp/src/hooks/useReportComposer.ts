@@ -517,8 +517,9 @@ export function useReportComposer(opts: {
     // wire. The radiologist pressed a control, so the control answers first.
     if (choice === "SELECTED_IMAGES" && (extra?.selectedKeyImages ?? opts.selectedKeyImages ?? []).length === 0) {
       toast({
-        title: "No AI-selected images",
-        description: "Select frozen key images for AI, or use Draft from Observations.",
+        title: "No images selected for this draft",
+        description:
+          "Tick the frames in the Key Images rail under the viewer, or use Draft from Observations.",
         variant: "destructive",
       });
       return null;

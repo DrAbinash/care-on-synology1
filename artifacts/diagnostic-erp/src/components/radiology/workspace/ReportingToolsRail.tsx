@@ -74,8 +74,6 @@ import {
   useFindingComposerDraft,
 } from "@/components/radiology/reporting-canvas";
 import LegacyBox, { type LegacyBoxTab } from "@/components/radiology/LegacyBox";
-import { ReportComposerAssistant } from "@/components/radiology/ReportComposerAssistant";
-import { composerIdentityConflict } from "@/lib/pacsMatchIdentity";
 import {
   ReportingToolsPanel,
   type QuickInsertSource,
@@ -1287,70 +1285,20 @@ export function ReportingToolsRail({ vm, stacked = false, onResize }: {
                             onStageAiProposal={stageAiProposal}
                             hideReportFormats
                           />
-                          {stagedAiProposals.length > 0 ? (
-                            <div className="flex items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50 p-2 text-[11px]">
-                              <span className="flex-1">{stagedAiProposals.length} proposal(s) staged</span>
-                              <Button size="sm" className="h-6 text-[10px]" onClick={() => void applyStagedAiProposals()}>Apply</Button>
-                              <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={discardStagedAiProposals}>Discard</Button>
-                            </div>
-                          ) : null}
-                          <ReportComposerAssistant
-                            job={reportComposer.job}
-                            studyWorklistId={studyId ?? null}
-                            busy={reportComposer.busy}
-                            reviewOpen={reportComposer.reviewOpen}
-                            showAiChanges={reportComposer.showAiChanges}
-                            isFinalized={isFinalized}
-                            minimized={false}
-                            onMinimizedChange={() => undefined}
-                            aiMode={composerAiMode}
-                            composeIntent={reportComposer.composeIntent}
-                            onAiModeChange={setComposerAiMode}
-                            primaryRegionLabel={composerPrimaryRegionLabel}
-                            selectedKeyImageCount={composerSelectedKeyImages.length}
-                            imageConsentConfirmed={composerImageConsent}
-                            onImageConsentChange={setComposerImageConsent}
-                            cloudVisionPossible={composerCloudVisionPossible}
-                            inputPreview={reportComposer.inputPreview}
-                            onPreview={() => void reportComposer.previewInput()}
-                            sessionModelOptions={composerSessionModelOptions}
-                            sessionModelValue={composerSessionModelKey}
-                            onSessionModelChange={setComposerSessionModelKey}
-                            onCompose={() => void reportComposer.composeFull()}
-                            onImpression={() => void reportComposer.composeImpression()}
-                            onComposeCancel={() => void reportComposer.cancelCompose()}
-                            reviewBusy={reportComposer.reviewBusy}
-                            onToggleReview={reportComposer.setReviewOpen}
-                            onToggleShowChanges={reportComposer.setShowAiChanges}
-                            onAcceptChange={(id) => void reportComposer.acceptChange(id)}
-                            onRejectChange={(id) => void reportComposer.rejectChange(id)}
-                            onEditTextChange={reportComposer.editChange}
-                            onAcceptAll={() => void reportComposer.acceptAllPending()}
-                            onRejectAll={() => void reportComposer.rejectAllPending()}
-                            onApply={() => void reportComposer.applyAccepted()}
-                            onDiscard={() => void reportComposer.discard()}
-                            onRegenerate={() => void reportComposer.regenerate()}
-                            microInstruction={microInstruction}
-                            onMicroInstructionChange={setMicroInstruction}
-                            identityConflict={composerIdentityConflict(workflow.currentRow)}
-                            onMicroSubmit={() => {
-                              const instr = microInstruction.trim();
-                              if (!instr) return;
-                              // The instruction goes to the model as written. It used to be
-                              // matched against /translat|shorten|expand/ and defaulted to
-                              // REPHRASE, which turned "add a canal measurement table" into a
-                              // request to rephrase, and refined only the first 800 characters
-                              // of Findings.
-                              //
-                              // The typed sentence survives a failed run: enqueue resolves
-                              // null exactly when the failure toast fired, and only a real
-                              // jobId clears the box — a radiologist whose refine failed
-                              // used to find the instruction gone and no job behind it.
-                              void reportComposer.refineReport(instr).then((jobId) => {
-                                if (jobId != null) setMicroInstruction("");
-                              });
-                            }}
-                          />
+                          {/*
+                            * The report assistant used to be mounted HERE, inside
+                            * Reporting Tools → AI, which put the draft box behind a
+                            * rail and a tab while the report it edits sits in the
+                            * middle column. It now lives in the sticky bottom-right
+                            * dock (`workspace/WorkspaceOverlays.tsx`) as the single
+                            * instance — a second copy here would mean two assistant
+                            * cards bound to the same state, and two Apply buttons to
+                            * argue with. The staged-proposals bar moved with it.
+                            */}
+                          <div className="rounded-lg border border-dashed border-border p-2 text-[11px] text-muted-foreground">
+                            AI Report Assistant (draft, refine, apply) is docked bottom-right of
+                            the workspace and stays there while you switch studies.
+                          </div>
                           </div>
                           </ModuleErrorBoundary>
                         ),

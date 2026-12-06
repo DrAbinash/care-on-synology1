@@ -16,10 +16,13 @@ import { join } from "node:path";
  * re-added here without anything noticing. Each assertion is bounded on a syntactic
  * marker rather than a line number or a character budget.
  *
- * The box is rendered TWICE — in the tools rail and in the floating overlay — and
- * both are checked by counting markers, not by naming files, so a third copy has to
- * satisfy the same contract. The overlay kept its own local classification and its
- * own truncation after the rail was fixed, which is why it is counted here too.
+ * The box used to be rendered TWICE — in the tools rail and in the floating overlay
+ * — and the duplicated pair is exactly what went wrong before: the rail was fixed and
+ * the overlay kept its own local classification and its own truncation, so two controls
+ * labelled "Refine Report" did different things. The assistant now mounts once, in the
+ * sticky bottom-right dock, so `BOX` is counted across both mount files and must equal
+ * one. A second copy re-added anywhere has to pass the same contract, and the count
+ * fails it before the wiring does.
  */
 const rail = readFileSync(join(__dirname, "ReportingToolsRail.tsx"), "utf8");
 const overlays = readFileSync(join(__dirname, "WorkspaceOverlays.tsx"), "utf8");
@@ -58,12 +61,15 @@ describe("the refinement path has one owner", () => {
     expect(refineBody).toContain("enqueue(target.jobKind");
     // The instruction must reach the job; a paraphrase of it is a different request.
     expect(refineBody).toContain("instruction: target.instruction");
-    expect(rail).toContain("reportComposer.refineReport(instr)");
+    expect(overlays).toContain("reportComposer.refineReport(instr)");
   });
 
-  it("routes the floating overlay box through the same owner as the rail", () => {
-    expectBoxesRouteThroughTheOwner("ReportingToolsRail", rail);
+  it("mounts exactly one box, in the dock, and routes it through the owner", () => {
     expectBoxesRouteThroughTheOwner("WorkspaceOverlays", overlays);
+    // The single-mount invariant. Two boxes bound to the same `microInstruction`
+    // state render two Refine buttons and two Submit handlers over one sentence,
+    // which is how the rail/overlay pair diverged in the first place.
+    expect(countOf(rail, BOX) + countOf(overlays, BOX)).toBe(1);
   });
 
   it("keeps classification out of the component that renders the box", () => {
@@ -83,11 +89,11 @@ describe("the refinement path has one owner", () => {
 
   it("refuses an empty instruction before it becomes a job", () => {
     expect(refineBody).toContain("if (!target) return");
-    // Both boxes guard before they call. An empty instruction would otherwise become
-    // a real job, spend a model run, and return the report unchanged.
+    // The box guards before it calls. An empty instruction would otherwise become
+    // a real job, spend a model run, and return the report unchanged. Only the
+    // dock renders a box now — the one-exact count is pinned above.
     const boxes: Array<[string, string]> = [
-      ["rail", rail],
-      ["overlay", overlays],
+      ["dock", overlays],
     ];
     for (const [label, src] of boxes) {
       const start = src.indexOf(BOX);
@@ -147,5 +153,28 @@ describe("what the radiologist is shown", () => {
     // publicJobView passes outputPlanJson through verbatim; the view type has to say
     // the same thing or this block is reading a field that cannot exist.
     expect(viewTypes).toMatch(/unresolvedQuestions\?:\s*string\[\]/);
+  });
+
+  it("explains an empty image selection instead of greying out", () => {
+    // The dock can be open on a report with no pixels in it. Until now that read as
+    // "AI-selected images: 0" over a dead radio — which looks like a broken feature,
+    // not like a step the radiologist has not taken, and nothing here may pick a
+    // frame for them. The panel therefore states the count against the cap and
+    // renders the sentence that names the rail where a frame is ticked.
+    const block = blockBetween("Images on this draft", "props.onCompose");
+    expect(block).toContain("COMPOSER_MAX_SELECTED_KEY_IMAGES");
+    expect(block).toContain("imageHint");
+    // The cap is imported, never retyped, so the dock cannot drift from what the
+    // server truncates against.
+    expect(panel).toMatch(
+      /import \{[^}]*COMPOSER_MAX_SELECTED_KEY_IMAGES[^}]*\} from "@\/lib\/reportComposer\/types"/,
+    );
+    // And the blocked press says the same thing the blocked radio says.
+    expect(countOf(panel, "Key Images rail under the viewer")).toBeGreaterThan(1);
+    // Fed from the rail's own query, or every study would be told it has no images
+    // while the same frames are listed two inches away.
+    expect(overlays).toContain(
+      "availableKeyImageCount={composerKeyImagesQ.data?.items?.length ?? null}",
+    );
   });
 });

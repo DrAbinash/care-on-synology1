@@ -77,8 +77,12 @@ function readWorkspaceTree(): string {
 }
 
 describe("AI Assistant minimized preference", () => {
-  it("missing preference defaults to minimized", () => {
-    expect(readAiAssistantMinimizedPreference(memoryStorage())).toBe(true);
+  it("missing preference defaults to expanded — the dock is the entry point", () => {
+    // Flipped when the assistant became the sticky bottom-right dock: an assistant
+    // that opens minimized is a feature the radiologist has to discover twice.
+    expect(readAiAssistantMinimizedPreference(memoryStorage())).toBe(false);
+    // A storage failure (private mode) must not collapse it either.
+    expect(readAiAssistantMinimizedPreference(null)).toBe(false);
   });
 
   it("stored expanded (\"0\") is respected", () => {

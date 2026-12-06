@@ -4,18 +4,21 @@ export const AI_ASSISTANT_MINIMIZED_KEY = "care_ai_assistant_minimized";
 /**
  * - stored "0" → expanded
  * - stored "1" → minimized
- * - missing / other → minimized (first visit default)
+ * - missing / other → expanded
+ *
+ * The first-visit default is expanded because the assistant is the corner dock
+ * for the dictation-and-type workflow, and a box that opens minimized is a box
+ * that has to be found before it can be used. Minimize is still remembered, so
+ * anyone who collapses it once is not re-opened on the next study.
  */
 export function readAiAssistantMinimizedPreference(
   storage: Pick<Storage, "getItem"> | null | undefined,
 ): boolean {
   try {
     const v = storage?.getItem(AI_ASSISTANT_MINIMIZED_KEY);
-    if (v === "0") return false;
-    if (v === "1") return true;
-    return true;
+    return v === "1";
   } catch {
-    return true;
+    return false;
   }
 }
 

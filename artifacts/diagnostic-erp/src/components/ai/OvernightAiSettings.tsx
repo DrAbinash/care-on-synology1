@@ -709,10 +709,13 @@ function OvernightVisionOpsPanel() {
       </div>
       <div className="rounded-md border border-violet-200 bg-violet-50/50 p-3 space-y-2 text-[11px]" data-testid="night-vision-provider">
         <p className="font-semibold">Night Vision Provider (experimental)</p>
-        <p className="text-[10px] text-muted-foreground">
-          Default remains LOCAL ONLY. Clinical images leave the clinic only when cloud vision is
-          explicitly allowed below — and that one switch covers every cloud provider, not just
-          DeepSeek. A/B keeps local authoritative and records the cloud run as trial telemetry.
+        <p className="text-[10px] text-muted-foreground" data-testid="night-vision-lane-local-only">
+          Default remains LOCAL ONLY — and for the overnight lane that is now absolute, in
+          either security mode: a scheduled night has no clinician attestation to give, so it
+          sends no patient frames to any cloud model. What is chosen here names the vendor an
+          ATTESTED cloud draft is asked — one request, for a study picked by hand from the
+          reporting workspace — and that one switch below covers every cloud provider, not
+          just DeepSeek.
         </p>
         <select
           className="h-8 w-full rounded-md border bg-background px-2 text-xs"

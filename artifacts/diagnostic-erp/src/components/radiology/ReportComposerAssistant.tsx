@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import type { ComposeJobView, TrackedChange } from "@/lib/reportComposer/types";
 import {
   AI_COMPOSE_STATUS_STYLE,
+  COMPOSER_MAX_SELECTED_KEY_IMAGES,
   composeDegradedReason,
   composeStatusDisplay,
   DETERMINISTIC_FALLBACK_WARNING,
@@ -59,6 +60,13 @@ type Props = {
   composeIntent?: ComposeIntent;
   primaryRegionLabel: string;
   selectedKeyImageCount: number;
+  /**
+   * How many images this report currently has attached at all — the size of the
+   * pool the radiologist can pick from, read from the same Key Images query the rail
+   * uses. Null while that read is pending or has failed, which the hint below must
+   * not report as "no images".
+   */
+  availableKeyImageCount?: number | null;
   /**
    * PER-REQUEST CLOUD-IMAGE CONSENT — the clinician's confirmation that the
    * selected images may leave the clinic for this draft. Shown whenever the draft
@@ -354,6 +362,39 @@ export function keyImageUseLine(p: {
 }
 
 /**
+ * The sentence behind an empty image selection.
+ *
+ * "AI-selected images: 0" plus a greyed-out radio is the whole story the panel used
+ * to tell, and it is not actionable: a zero means either that nothing has been
+ * attached to this report or that frames are sitting in the rail unchosen, and those
+ * send the radiologist to different buttons. So the two are told apart, using the
+ * rail's own count, and the rail is named as the place a frame is chosen.
+ *
+ * Naming the place matters more than it sounds. Images reach a model only through a
+ * click on that rail — nothing here selects on the radiologist's behalf — so when a
+ * case needs pixels in the draft, this panel has to point at the one control that
+ * puts them there.
+ */
+export function imageSelectionHint(p: {
+  selectedCount: number;
+  availableCount: number | null;
+}): string | null {
+  if (p.selectedCount > 0) return null;
+  if (p.availableCount === null) {
+    return "No images chosen for this draft. The Key Images rail under the viewer is still reading this study — tick the frames once it lists them.";
+  }
+  if (p.availableCount === 0) {
+    return "No images are attached to this report yet. Capture a frame or pick from PACS in the Key Images rail under the viewer; nothing reaches the AI until you tick it here.";
+  }
+  const plural = p.availableCount === 1 ? "" : "s";
+  return (
+    `${p.availableCount} image${plural} attached to this report, none chosen. ` +
+    `Tick up to ${COMPOSER_MAX_SELECTED_KEY_IMAGES} in the Key Images rail under the viewer — ` +
+    `only ticked images are sent.`
+  );
+}
+
+/**
  * One line telling the reviewing radiologist which of the clinic's own documents the model had in
  * front of it. Reference material, never findings — the wording says so, and each section carries its
  * document SHA so a reviewer can check the text against the version that was actually used.
@@ -441,6 +482,14 @@ export function ReportComposerAssistant(props: Props) {
     imagesLoaded: provenance.imagesLoaded,
     skippedImages: provenance.skippedImages,
   });
+  // Shown only when the pressed button would be blocked for want of an image.
+  const imageHint =
+    effectiveMode === "SELECTED_IMAGES"
+      ? imageSelectionHint({
+          selectedCount: props.selectedKeyImageCount,
+          availableCount: props.availableKeyImageCount ?? null,
+        })
+      : null;
   const isFallbackDraft = isDeterministicComposeFallback(props.job);
   // The server's own sentence for why this draft is mechanical, printed verbatim.
   // The banner used to carry one hardcoded cause — "configure a model" — for every
@@ -557,7 +606,14 @@ export function ReportComposerAssistant(props: Props) {
             />
             Draft from Observations
           </label>
-          <label className={`inline-flex items-center gap-1 ${selectedImagesDisabled ? "opacity-50" : "cursor-pointer"}`}>
+          <label
+            className={`inline-flex items-center gap-1 ${selectedImagesDisabled ? "opacity-50" : "cursor-pointer"}`}
+            title={
+              selectedImagesDisabled
+                ? "No images are ticked for this draft — tick them in the Key Images rail under the viewer"
+                : undefined
+            }
+          >
             <input
               type="radio"
               name="ai-compose-mode"
@@ -621,8 +677,19 @@ export function ReportComposerAssistant(props: Props) {
         <p className="text-[10px] text-muted-foreground">
           Region: <span className="font-medium text-foreground">{props.primaryRegionLabel}</span>
           {" · "}
-          AI-selected images: <span className="font-medium text-foreground">{props.selectedKeyImageCount}</span>
+          Images on this draft:{" "}
+          <span className="font-medium text-foreground" data-testid="ai-selected-image-count">
+            {props.selectedKeyImageCount} / {COMPOSER_MAX_SELECTED_KEY_IMAGES}
+          </span>
         </p>
+        {imageHint && (
+          <p
+            className="rounded border border-sky-200 bg-sky-50/80 px-1.5 py-1 text-[10px] leading-4 text-sky-900 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200"
+            data-testid="ai-image-select-hint"
+          >
+            {imageHint}
+          </p>
+        )}
         {partialImageUse && (
           <p
             className="rounded border border-orange-300 bg-orange-50 px-1.5 py-1 text-[10px] leading-4 text-orange-900"
@@ -717,9 +784,11 @@ export function ReportComposerAssistant(props: Props) {
           title={
             refusing
               ? composeIntentLine(refusing)
-              : imageConsentRequired && !props.imageConsentConfirmed
-                ? "Confirm the cloud image transmission above before drafting"
-                : undefined
+              : effectiveMode === "SELECTED_IMAGES" && selectedImagesDisabled
+                ? "No images are ticked for this draft — tick them in the Key Images rail under the viewer"
+                : imageConsentRequired && !props.imageConsentConfirmed
+                  ? "Confirm the cloud image transmission above before drafting"
+                  : undefined
           }
           onClick={props.onCompose}
           data-testid="compose-in-background"

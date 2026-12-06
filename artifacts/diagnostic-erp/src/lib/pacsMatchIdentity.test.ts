@@ -116,7 +116,7 @@ describe("the identity verdict", () => {
 
 describe("the verdict reaches the panel, and one rule serves both screens", () => {
   const QUEUE = read("./reportingWorkflow.ts");
-  const RAIL = read("../components/radiology/workspace/ReportingToolsRail.tsx");
+  const DOCK = read("../components/radiology/workspace/WorkspaceOverlays.tsx");
   const PANEL = read("../components/radiology/ReportComposerAssistant.tsx");
   const MY_COLLECTION = read("../pages/MyCollection.tsx");
 
@@ -129,8 +129,11 @@ describe("the verdict reaches the panel, and one rule serves both screens", () =
     expect(QUEUE).toContain("matchDecision?: string | null;");
   });
 
-  it("11. the rail feeds the live panel, and the panel really renders the strip", () => {
-    expect(RAIL).toContain("identityConflict={composerIdentityConflict(workflow.currentRow)}");
+  it("11. the dock feeds the live panel, and the panel really renders the strip", () => {
+    // The panel's mount moved out of Reporting Tools → AI into the sticky
+    // bottom-right assistant dock (`WorkspaceOverlays.tsx`), so this binds the
+    // file that actually mounts it now.
+    expect(DOCK).toContain("identityConflict={composerIdentityConflict(workflow.currentRow)}");
 
     // The gate, not just the markup. A strip wrapped in `{false && …}` still
     // contains every string below and passes every assertion about them, so the
