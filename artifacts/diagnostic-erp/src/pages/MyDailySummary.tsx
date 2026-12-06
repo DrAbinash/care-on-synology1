@@ -11,6 +11,7 @@ import { Link } from "wouter";
 import { SummaryExportToolbar, formatExportAmount } from "@/components/SummaryExport";
 import type { ExportConfig, ExportSection, ExportTable } from "@/components/SummaryExport";
 import { buildReconciliationLedger, simpleLedgerRows } from "@/lib/reconciliationLedger";
+import { explainBackdatedReturns, returnOriginLabel } from "@/lib/backdatedReturnLabels";
 import { SummaryDrilldownModal, type DrilldownType } from "@/components/SummaryDrilldownModal";
 import BillingVsPacsKpi from "@/components/BillingVsPacsKpi";
 import ModalityBillingKpi from "@/components/ModalityBillingKpi";
@@ -74,6 +75,40 @@ type MyDailySummarySummary = {
   suspensePaymentAmount?: number;
   suspenseRefundCount?: number;
   suspenseRefundAmount?: number;
+  /**
+   * Returns made AFTER this period on bills raised INSIDE it — the rows behind the
+   * amber difference. Labels only: none of the figures above is built from them.
+   * Split by settlement because a UPI return cannot empty a cash drawer, yet it
+   * moves the billing side exactly as a cash one does.
+   */
+  laterReturnCount?: number;
+  laterReturnTotal?: number;
+  laterReturnCash?: number;
+  laterReturnDigital?: number;
+  laterReturnUnknown?: number;
+};
+
+/** A return made after the viewed period, as the server sends it. */
+type LaterReturn = {
+  paymentId: number;
+  billId: number;
+  billNumber: string;
+  /** Negative, exactly as stored. */
+  amount: number;
+  absAmount: number;
+  method: string;
+  settlement: "cash" | "digital" | "unknown";
+  refundKind?: string;
+  reason?: string | null;
+  /** Who physically handed the money back. */
+  recordedBy: string | null;
+  /** Who raised the bill — whose closed day is showing the difference. */
+  billCreator?: string | null;
+  createdAt: string;
+  billCreatedAt: string;
+  /** IST day strings: the return's own day, and the bill's. */
+  returnDay: string;
+  billDay: string;
 };
 
 /** Billing collectible follows who cancelled, not who created. */
@@ -228,9 +263,25 @@ type MyDailySummaryData = {
     refundKind?: "cancellation" | "test-cancel" | "test-swap" | "refund" | "other";
     /** The reason typed at the counter, or null when none was recorded. */
     reason?: string | null;
+    /**
+     * Whose collection this money is going back to, from the server's own reading
+     * of the bill's earlier payments. `backdatedReturn` is the badge: today's drawer
+     * is paying for an earlier clinic day's transaction.
+     */
+    collectedBy?: string | null;
+    collectedAmount?: number;
+    collectedDay?: string;
+    collectedExtraDays?: number;
+    otherCollectors?: number;
+    backdatedReturn?: boolean;
     createdAt: string;
     billCreatedAt: string;
   }[];
+  /**
+   * Returns made after this period on bills raised inside it — the rows behind the
+   * amber difference. Presentation only; no figure above is derived from them.
+   */
+  laterReturns?: LaterReturn[];
   cancelledByMe: {
     id: number;
     billNumber: string;
@@ -1311,6 +1362,12 @@ function ExpandableReconRow({
 //   physicalCashInHand, that's a bug in this cross-check, not a real cash
 //   shortage — treat physicalCashInHand as correct.
 //
+//   One disagreement is not a bug. A return made on a LATER day against a bill
+//   raised inside this period shrinks the billing side here while the money leaves
+//   the drawer of whoever paid it out today. Owner ruling 2026-12-06: that figure
+//   stays, because it is the only signal that a back-date return happened at all —
+//   so it is labelled, never netted. See lib/backdatedReturnLabels.ts.
+//
 //   OWNERSHIP: cancellation belongs to whoever cancelled (cancelledByName),
 //   not whoever created the bill. Vijay creates+collects ₹3400; Abinash
 //   cancels and pays the refund → Abinash's Cancelled Bills / expected cash,
@@ -1333,6 +1390,7 @@ function UnifiedReconciliationPanel({
   outstandingBills,
   cancelledByMe,
   refunds,
+  laterReturns,
   cashExpenseItems,
   isOwner,
   exportConfig,
@@ -1346,6 +1404,7 @@ function UnifiedReconciliationPanel({
   outstandingBills: MyDailySummaryData["outstandingBills"];
   cancelledByMe: MyDailySummaryData["cancelledByMe"];
   refunds: MyDailySummaryData["refunds"];
+  laterReturns: NonNullable<MyDailySummaryData["laterReturns"]>;
   cashExpenseItems: NonNullable<MyDailySummaryData["cashExpenseItems"]>;
   isOwner: boolean;
   exportConfig: ExportConfig | null;
@@ -1370,6 +1429,16 @@ function UnifiedReconciliationPanel({
   // The billing-side calculation and the payment-side calculation converge here.
   const mismatch       = expectedCash - s.physicalCashInHand;
   const balanced       = Math.abs(mismatch) <= 0.01;
+
+  // What the amber figure is made of. This reads `mismatch` and changes nothing:
+  // a labelled difference and an unlabelled one are the same rupees. The owner
+  // keeps the figure on purpose — it is how a back-date return becomes visible on
+  // a day that has already closed — so the job here is to say which returns caused
+  // it and how much of it could possibly be cash missing from a counter.
+  const returnStory = useMemo(
+    () => explainBackdatedReturns(laterReturns, mismatch),
+    [laterReturns, mismatch],
+  );
 
   const simpleLedger = useMemo(() => buildReconciliationLedger({
     staffName,
@@ -1420,6 +1489,15 @@ function UnifiedReconciliationPanel({
       .filter((r) => !cancelledIds.has(r.billId))
       .map((r) => ({ ...r, absAmount: Math.abs(Number(r.amount)) }));
   }, [refunds, cancelledIds]);
+
+  // How much of this staff's refund total is money somebody else collected on an
+  // earlier day. Read off the server's badge, not recomputed from dates.
+  const backdatedRefunds = useMemo(
+    () => refundsForPanel.filter((r) => r.backdatedReturn),
+    [refundsForPanel],
+  );
+  const backdatedRefundCount = backdatedRefunds.length;
+  const backdatedRefundAmount = backdatedRefunds.reduce((t, r) => t + r.absAmount, 0);
 
   const duesByStaff = useMemo(
     () => (isOwner ? aggregateByKey(duesBills, (b) => b.createdByName ?? "Unknown", (b) => b.duesCollected) : []),
@@ -1494,21 +1572,75 @@ function UnifiedReconciliationPanel({
               <CheckCircle2 size={10} /> Balanced · ₹0
             </span>
           ) : (
-            <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-red-500/25 text-red-300 text-[11px] font-bold shrink-0">
+            <span
+              className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-red-500/25 text-red-300 text-[11px] font-bold shrink-0"
+              data-testid="cash-mismatch-badge"
+              title={returnStory.count > 0 ? `${returnStory.headline}. ${returnStory.verify}` : "Expected Cash ≠ Actual Cash"}
+            >
               <AlertTriangle size={10} />
               {mismatch > 0 ? "Surplus" : "Short"} ₹{Math.abs(mismatch).toFixed(0)}
+              {returnStory.count > 0 && (
+                <span className="font-semibold normal-case tracking-normal opacity-80">
+                  · {returnStory.count} return{returnStory.count > 1 ? "s" : ""} on later days
+                </span>
+              )}
             </span>
           )}
         </div>
       </div>
 
-      {/* ── Mismatch alert strip ── */}
+      {/* ── Mismatch alert strip ──
+          The figure itself is never repaired here. Owner ruling 2026-12-06: a return
+          made on a later day must keep showing on the closed day it refunds, because
+          that difference is the only signal that a back-date return happened. What
+          this adds is which returns they were, and how much of the difference could
+          possibly be money missing from a counter. */}
       {!balanced && (
-        <div className="px-4 py-1.5 bg-red-50 dark:bg-red-900/20 border-b border-red-200 dark:border-red-800 flex items-center gap-2">
-          <AlertTriangle size={12} className="text-red-600 dark:text-red-400 shrink-0" />
-          <span className="text-[12px] font-semibold text-red-700 dark:text-red-300">
-            Expected Cash ≠ Actual Cash — verify counter before close
-          </span>
+        <div
+          data-testid="cash-mismatch-alert"
+          className={`px-4 py-1.5 border-b flex items-start gap-2 ${
+            returnStory.count > 0 && returnStory.counterClear
+              ? "bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800"
+              : "bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800"
+          }`}
+        >
+          <AlertTriangle
+            size={12}
+            className={`shrink-0 mt-0.5 ${
+              returnStory.count > 0 && returnStory.counterClear
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-red-600 dark:text-red-400"
+            }`}
+          />
+          <div className="min-w-0">
+            <span
+              className={`block text-[12px] font-semibold ${
+                returnStory.count > 0 && returnStory.counterClear
+                  ? "text-amber-700 dark:text-amber-300"
+                  : "text-red-700 dark:text-red-300"
+              }`}
+            >
+              Expected Cash ≠ Actual Cash
+              {returnStory.count > 0
+                ? ` — ${returnStory.headline}`
+                : " — verify counter before close"}
+            </span>
+            {returnStory.count > 0 && (
+              <>
+                <span className="block text-[11px] text-gray-600 dark:text-gray-400 mt-0.5">
+                  {returnStory.verify}
+                </span>
+                <span className="block text-[11px] font-semibold tabular-nums text-gray-700 dark:text-gray-300 mt-0.5">
+                  {returnStory.splitLine}
+                </span>
+                {returnStory.lines.map((line) => (
+                  <span key={line} className="block text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">
+                    · {line}
+                  </span>
+                ))}
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -1666,9 +1798,14 @@ function UnifiedReconciliationPanel({
           value={refundsForCollectible}
           sign="−"
           note={
-            refundsExcludedFromCollectible > 0
-              ? `· excl. ${fmt(refundsExcludedFromCollectible)} already in Cancelled`
-              : "· not already in Cancelled Bills"
+            [
+              refundsExcludedFromCollectible > 0
+                ? `· excl. ${fmt(refundsExcludedFromCollectible)} already in Cancelled`
+                : "· not already in Cancelled Bills",
+              backdatedRefundCount > 0
+                ? `· ${backdatedRefundCount} of them, totalling ${fmt(backdatedRefundAmount)}, collected by someone else on an earlier day`
+                : "",
+            ].filter(Boolean).join(" ")
           }
           accent="red"
           expanded={refundsExpanded}
@@ -1682,7 +1819,7 @@ function UnifiedReconciliationPanel({
             billNumber: r.billNumber ?? `#${r.billId}`,
             primary: r.patientName ?? r.recordedBy ?? "Refund",
             amount: r.absAmount,
-            meta: r.method,
+            meta: returnOriginLabel(r) ? `${r.method} · ${returnOriginLabel(r)}` : r.method,
           }))}
           indent
         />
@@ -1805,6 +1942,14 @@ function UnifiedReconciliationPanel({
             {!balanced && (
               <span className="block text-[11px] tabular-nums font-semibold text-red-600 dark:text-red-400 mt-0.5">
                 {mismatch > 0 ? "+" : "−"}₹{Math.abs(mismatch).toFixed(0)} vs payment records
+              </span>
+            )}
+            {!balanced && returnStory.count > 0 && (
+              <span
+                className="block text-[10px] font-semibold text-amber-700 dark:text-amber-400 mt-0.5"
+                data-testid="cash-mismatch-split"
+              >
+                {returnStory.splitLine || `${returnStory.count} later-day return${returnStory.count > 1 ? "s" : ""}`}
               </span>
             )}
           </div>
@@ -3020,6 +3165,7 @@ export default function MyDailySummary() {
             outstandingBills={data.outstandingBills}
             cancelledByMe={data.cancelledByMe}
             refunds={data.refunds}
+            laterReturns={data.laterReturns ?? []}
             cashExpenseItems={data.cashExpenseItems ?? []}
             isOwner={isOwner}
             exportConfig={exportConfig}
