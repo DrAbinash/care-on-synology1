@@ -15,6 +15,9 @@ export interface ElectronicFilmSettings {
   pollIntervalSeconds: number;
   bridgeUrl: string;
   bridgeSecretConfigured: boolean;
+  orthancImportEnabled: boolean;
+  orthancLookbackDays: number;
+  orthancPageMaxSidePx: number;
 }
 
 const DEFAULTS: ElectronicFilmSettings = {
@@ -25,6 +28,9 @@ const DEFAULTS: ElectronicFilmSettings = {
   pollIntervalSeconds: 120,
   bridgeUrl: "",
   bridgeSecretConfigured: false,
+  orthancImportEnabled: true,
+  orthancLookbackDays: 3,
+  orthancPageMaxSidePx: 1600,
 };
 
 async function readSetting(key: string): Promise<string | null> {
@@ -50,15 +56,6 @@ async function writeSetting(key: string, value: string, isSecret = false): Promi
 }
 
 export async function getElectronicFilmSettings(): Promise<ElectronicFilmSettings> {
-  const keys = [
-    "integration_enabled",
-    "auto_import",
-    "auto_send_hope",
-    "import_enabled_at",
-    "poll_interval_seconds",
-    "bridge_url",
-    "bridge_secret",
-  ];
   const rows = await db
     .select({ key: pacsSettingsTable.key, value: pacsSettingsTable.value, isSecret: pacsSettingsTable.isSecret })
     .from(pacsSettingsTable)
@@ -68,19 +65,37 @@ export async function getElectronicFilmSettings(): Promise<ElectronicFilmSetting
   const envUrl = (process.env.PRINT_BRIDGE_URL || "").replace(/\/+$/, "");
   const envSecret = process.env.PRINT_BRIDGE_SECRET || "";
 
+  // An absent key takes the default; a key that exists takes what it says. The
+  // previous reading OR-ed every value against DEFAULTS, which are all true for
+  // the two switches, so `auto_import=false` was indistinguishable from unset and
+  // the operator's toggles could not turn the poller off.
+  const boolOf = (key: string, fallback: boolean): boolean => {
+    const raw = map.get(key)?.value;
+    if (raw === undefined || raw === "") return fallback;
+    return raw === "true" || raw === "1";
+  };
+  const numOf = (key: string, fallback: number, min: number, max: number): number => {
+    const n = Number(map.get(key)?.value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(n)));
+  };
+
   return {
-    integrationEnabled: map.get("integration_enabled")?.value === "true" || map.get("integration_enabled")?.value === "1" || DEFAULTS.integrationEnabled,
-    autoImport: map.get("auto_import")?.value === "true" || map.get("auto_import")?.value === "1" || DEFAULTS.autoImport,
-    autoSendHope: map.get("auto_send_hope")?.value === "true" || map.get("auto_send_hope")?.value === "1",
+    integrationEnabled: boolOf("integration_enabled", DEFAULTS.integrationEnabled),
+    autoImport: boolOf("auto_import", DEFAULTS.autoImport),
+    autoSendHope: boolOf("auto_send_hope", DEFAULTS.autoSendHope),
     importEnabledAt: map.get("import_enabled_at")?.value ?? DEFAULTS.importEnabledAt,
-    pollIntervalSeconds: Number(map.get("poll_interval_seconds")?.value) || DEFAULTS.pollIntervalSeconds,
+    pollIntervalSeconds: numOf("poll_interval_seconds", DEFAULTS.pollIntervalSeconds, 30, 3600),
     bridgeUrl: map.get("bridge_url")?.value || envUrl,
     bridgeSecretConfigured: !!(map.get("bridge_secret")?.value || envSecret),
+    orthancImportEnabled: boolOf("orthanc_import_enabled", DEFAULTS.orthancImportEnabled),
+    orthancLookbackDays: numOf("orthanc_lookback_days", DEFAULTS.orthancLookbackDays, 0, 14),
+    orthancPageMaxSidePx: numOf("orthanc_page_max_side_px", DEFAULTS.orthancPageMaxSidePx, 512, 4096),
   };
 }
 
 export async function updateElectronicFilmSettings(
-  patch: Partial<Pick<ElectronicFilmSettings, "integrationEnabled" | "autoImport" | "autoSendHope" | "importEnabledAt" | "pollIntervalSeconds" | "bridgeUrl">>,
+  patch: Partial<Pick<ElectronicFilmSettings, "integrationEnabled" | "autoImport" | "autoSendHope" | "importEnabledAt" | "pollIntervalSeconds" | "bridgeUrl" | "orthancImportEnabled" | "orthancLookbackDays" | "orthancPageMaxSidePx">>,
   bridgeSecret?: string,
 ): Promise<ElectronicFilmSettings> {
   if (patch.integrationEnabled !== undefined) await writeSetting("integration_enabled", patch.integrationEnabled ? "true" : "false");
@@ -89,6 +104,9 @@ export async function updateElectronicFilmSettings(
   if (patch.importEnabledAt !== undefined) await writeSetting("import_enabled_at", patch.importEnabledAt ?? "");
   if (patch.pollIntervalSeconds !== undefined) await writeSetting("poll_interval_seconds", String(patch.pollIntervalSeconds));
   if (patch.bridgeUrl !== undefined) await writeSetting("bridge_url", patch.bridgeUrl);
+  if (patch.orthancImportEnabled !== undefined) await writeSetting("orthanc_import_enabled", patch.orthancImportEnabled ? "true" : "false");
+  if (patch.orthancLookbackDays !== undefined) await writeSetting("orthanc_lookback_days", String(patch.orthancLookbackDays));
+  if (patch.orthancPageMaxSidePx !== undefined) await writeSetting("orthanc_page_max_side_px", String(patch.orthancPageMaxSidePx));
   if (bridgeSecret) await writeSetting("bridge_secret", bridgeSecret, true);
   return getElectronicFilmSettings();
 }

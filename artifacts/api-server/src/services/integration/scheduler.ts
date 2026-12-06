@@ -16,6 +16,7 @@ import { reconcileResults } from "./resultsEmitter";
 import { reconcileStatuses } from "./statusReconciler";
 import { escalateCriticalResults } from "./criticalEscalation";
 import { pollElectronicFilmJobs } from "../electronicFilm/poller";
+import { pollOrthancFilmJobs } from "../electronicFilm/orthancImporter";
 import { getElectronicFilmSettings } from "../electronicFilm/settings";
 
 let flagCache: { value: boolean; at: number } | null = null;
@@ -75,12 +76,30 @@ export async function tickElectronicFilmPoll(): Promise<void> {
   }
 }
 
+/**
+ * The UIH console writes its electronic films into Orthanc after reconstruction, so
+ * the films are already on this network. The sweep is one date-bounded `tools/find`
+ * per swept day — measured 16-64 ms each on the live PACS, versus 112 s for the same
+ * wildcard unbounded, which is why the lookback stays a setting and not a full scan.
+ */
+export async function tickOrthancFilmPoll(): Promise<void> {
+  try {
+    const r = await pollOrthancFilmJobs();
+    if (r.discovered || r.imported || r.matchRequired || r.errors) console.log("[electronic-film] orthanc sweep", r);
+  } catch (e) {
+    console.error("[electronic-film] orthanc sweep failed:", (e as Error)?.message);
+  }
+}
+
 let started = false;
 export function startIntegrationScheduler(): void {
   if (started) return;
   started = true;
   cron.schedule("* * * * *", tickOutbox); // outbox dispatch — every minute
   cron.schedule("*/5 * * * *", tickReconcile); // results reconcile — every 5 min
-  cron.schedule("*/2 * * * *", tickElectronicFilmPoll); // electronic film poll — every 2 min
+  cron.schedule("*/2 * * * *", async () => {
+    await tickElectronicFilmPoll();
+    await tickOrthancFilmPoll();
+  }); // electronic film: bridge jobs, then the Orthanc sweep
   console.log("[integration] scheduler started (outbox dispatch + results reconcile + electronic film poll)");
 }

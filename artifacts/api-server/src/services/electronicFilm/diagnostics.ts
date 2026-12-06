@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { getElectronicFilmSettings, resolveBridgeCredentials } from "./settings";
 import { electronicFilmUploadDir } from "./storage";
 import { integrationEnabled } from "../integration/scheduler";
+import { getOrthancBaseUrl } from "../../lib/ai/studyImageFetch";
+import { findElectronicFilmSeries, planFilmSweepDates } from "./orthancImporter";
 
 export type SelfTestStatus = "PASS" | "FAIL" | "NOT_TESTED" | "NEEDS_REAL_FILM";
 
@@ -26,11 +28,35 @@ export async function runElectronicFilmPipelineSelfTest(): Promise<{
   const t0 = Date.now();
   const creds = await resolveBridgeCredentials();
   stages.push({
-    stage: "DicomToWindows reachable",
+    stage: "Bridge URL and secret configured",
     status: creds ? "PASS" : "FAIL",
     detail: creds ? creds.url : "PRINT_BRIDGE_URL/secret not configured",
     ms: Date.now() - t0,
   });
+
+  // The films the MRI console produces live in Orthanc, not on the print PC, so
+  // this is the stage that says whether films can reach CARE at all. A date-bounded
+  // find is what the sweep runs; the unbounded wildcard was measured at 112 s and
+  // is never issued.
+  const tOrthanc = Date.now();
+  try {
+    const base = await getOrthancBaseUrl();
+    if (!base) {
+      stages.push({ stage: "Orthanc film series readable", status: "FAIL", detail: "no Orthanc URL resolved" });
+    } else {
+      const series = await findElectronicFilmSeries(base, planFilmSweepDates(new Date(), settings.orthancLookbackDays));
+      stages.push({
+        stage: "Orthanc film series readable",
+        status: series.length ? "PASS" : "NOT_TESTED",
+        detail: series.length
+          ? `${series.length} film series found — orthanc import ${settings.orthancImportEnabled ? "ON" : "OFF"}`
+          : `query OK, no film series in the swept ${settings.orthancLookbackDays + 1} day(s)`,
+        ms: Date.now() - tOrthanc,
+      });
+    }
+  } catch (e) {
+    stages.push({ stage: "Orthanc film series readable", status: "FAIL", detail: (e as Error).message, ms: Date.now() - tOrthanc });
+  }
 
   if (creds) {
     const t1 = Date.now();
@@ -143,7 +169,8 @@ export async function runElectronicFilmPipelineSelfTest(): Promise<{
   stages.push({
     stage: "Identifier lineage / settings",
     status: settings.integrationEnabled ? "PASS" : "NOT_TESTED",
-    detail: `autoImport=${settings.autoImport} autoSendHope=${settings.autoSendHope} cutover=${settings.importEnabledAt ?? "unset"}`,
+    detail: `autoImport=${settings.autoImport} autoSendHope=${settings.autoSendHope} cutover=${settings.importEnabledAt ?? "unset"} `
+      + `orthanc=${settings.orthancImportEnabled} lookbackDays=${settings.orthancLookbackDays} pageMaxSidePx=${settings.orthancPageMaxSidePx}`,
   });
 
   const summary = {
