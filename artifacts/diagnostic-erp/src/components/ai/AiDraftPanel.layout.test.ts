@@ -38,12 +38,30 @@ describe("AI Draft placement in reporting workspace", () => {
     expect(src).toMatch(/stage === "orient" && <>[\s\S]*?<AiDraftPanel variant="rail"/);
   });
 
-  it("ReportingWorkspace wires AI Draft into Orient and does not float it bottom-right", () => {
+  it("ReportingWorkspace wires AI Draft into Orient and floats no draft panel", () => {
     const src = readWorkspaceSrc();
     expect(src).toContain("aiDraftStudyInstanceUid=");
     expect(src).toContain("onStageAiProposal={stageAiProposal}");
+    // Positive control: without it, "nothing in the tree floats a draft panel"
+    // would still pass on a tree where the rail mount had been deleted entirely.
+    expect(src).toContain("<CopilotRail");
     expect(src).not.toMatch(/<AiDraftPanel[\s\S]*?composerReviewOnly/);
-    expect(src).not.toContain("fixed bottom-4 right-4");
+    expect(src).not.toMatch(/<AiDraftPanel/);
+    // This used to read `expect(src).not.toContain("fixed bottom-4 right-4")`.
+    // The corner is no longer empty: the sticky AI Report Assistant dock mounts
+    // there on purpose, so a CSS-string ban would forbid the assistant rather
+    // than the AI Draft overlay this guard is about. The invariant is the mount,
+    // and the assistant is pinned positively below.
+    const overlays = read("components/radiology/workspace/WorkspaceOverlays.tsx");
+    expect(overlays).toMatch(/fixed bottom-4 right-4 z-40[\s\S]*?<ReportComposerAssistant/);
+    // Comments stripped: this file's own history note quotes the pattern textually.
+    // A mount behind `{false && …}` renders nowhere while every string above still
+    // matches, so the dead-gate ban is what makes the placement assertion mean
+    // "the radiologist sees it" rather than "the source mentions it".
+    const overlaysLive = overlays
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^[ \t]*\/\/.*$/gm, "");
+    expect(overlaysLive).not.toMatch(/\{\s*false\s*&&/);
   });
 
   it("Reporting Tools AI pane is isolated so a draft crash cannot blank the workspace", () => {

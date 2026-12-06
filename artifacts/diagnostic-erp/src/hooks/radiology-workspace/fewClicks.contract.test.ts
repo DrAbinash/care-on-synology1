@@ -81,10 +81,13 @@ const EDITOR = read("components/radiology/zai-workspace/findings-editor.tsx");
 const EXPORT_SHARE = read("hooks/radiology-workspace/useWorkspaceExportShare.ts");
 const WORKLIST_PAGE = read("pages/RadiologyWorklist.tsx");
 // The AI accept lane: the image viewer's drawer is where AI text is made, the
-// workspace is the only thing that owns a report body, and the rail's staged bar is
-// the one control that writes it. Section 12 pins all three halves.
+// workspace is the only thing that owns a report body, and the assistant dock's
+// staged bar is the one control that writes it. Section 12 pins all three halves.
+// The bar and the panel moved out of Reporting Tools → AI into the sticky
+// bottom-right dock (`WorkspaceOverlays.tsx`), so this reads the file that mounts
+// them now — the guard is about the live control, not about a particular file.
 const VIEWER = read("pages/DicomViewer.tsx");
-const RAIL = read("components/radiology/workspace/ReportingToolsRail.tsx");
+const DOCK = read("components/radiology/workspace/WorkspaceOverlays.tsx");
 
 /** Slice between two anchors (exclusive end), for order pins inside a region. */
 function between(src: string, startAnchor: string, endAnchor: string): string {
@@ -366,7 +369,7 @@ describe("12 — AI text reaches the report queue in one press, and an open tab 
   //      clinic actually runs, a draft sent from the viewer arrived nowhere, silently,
   //      while the toast that followed the send said "open the reporting workspace".
   const viewerCode = stripComments(VIEWER);
-  const railCode = stripComments(RAIL);
+  const dockCode = stripComments(DOCK);
   const uiCode = stripComments(CLINICAL_UI);
 
   /** Slice, but never silently empty: an empty slice passes every `not.toContain`. */
@@ -432,8 +435,8 @@ describe("12 — AI text reaches the report queue in one press, and an open tab 
     const clearAt = discard.indexOf("setStagedAiProposals([])");
     expect(dismissAt).toBeGreaterThan(0);
     expect(clearAt).toBeGreaterThan(dismissAt);
-    expect(railCode).toContain("onClick={discardStagedAiProposals}");
-    expect(railCode).not.toContain("onClick={() => setStagedAiProposals([])}");
+    expect(dockCode).toContain("onClick={discardStagedAiProposals}");
+    expect(dockCode).not.toContain("onClick={() => setStagedAiProposals([])}");
   });
 
   it("the read kept every safety filter it had before it could run twice", () => {

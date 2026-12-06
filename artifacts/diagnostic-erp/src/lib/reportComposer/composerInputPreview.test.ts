@@ -549,11 +549,13 @@ describe("AI input preview is wired into the existing panel, not a second surfac
     );
   });
 
-  it("both mount points pass the preview through", () => {
-    for (const file of [rail, overlays]) {
-      expect(file).toContain("inputPreview={reportComposer.inputPreview}");
-      expect(file).toContain("onPreview={() => void reportComposer.previewInput()}");
-    }
+  it("the live mount passes the preview through", () => {
+    // The assistant mounts once now — the sticky bottom-right dock in
+    // `WorkspaceOverlays` — so the rail is the NEGATIVE here: a second mount would
+    // render a second Preview button over the same job.
+    expect(overlays).toContain("inputPreview={reportComposer.inputPreview}");
+    expect(overlays).toContain("onPreview={() => void reportComposer.previewInput()}");
+    expect(rail).not.toContain("inputPreview={reportComposer.inputPreview}");
   });
 
   it("the existing composer controls the radiologist relies on are untouched", () => {
